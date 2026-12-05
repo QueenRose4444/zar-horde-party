@@ -1,0 +1,26 @@
+[package]
+name = "zar-more-players"
+version = "0.1.0"
+edition = "2024"
+description = "Drop-in winhttp.dll proxy mod for Zombies Aren't Real adding 3-8 player co-op and configurable money scaling"
+
+[lib]
+name = "winhttp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+minhook = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "debuginfo"
+panic = "abort"

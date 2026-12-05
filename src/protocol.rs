@@ -1,0 +1,332 @@
+//! Pure-Rust wire protocol framing, mod control messages, and multi-player lockstep math.
+//! Fully unit-tested with `cargo test`.
+
+use crate::config::{ModConfig, MoneyMode, OwnershipMode};
+
+/// Magic 2-byte prefix for mod-framed packets: `'Z', 'M'` (0x5A, 0x4D).
+/// Vanilla Zombies Aren't Real packets always begin with Msg_Kind `0x01..=0x19`,
+/// so `0x5A` unambiguously identifies a modded peer.
+pub const MOD_MAGIC: [u8; 2] = [0x5A, 0x4D];
+pub const MOD_PROTO_VERSION: u8 = 1;
+
+/// Vanilla wire message kinds (verified from `sub_14033e2e0` cases `1..=0x19`).
+pub mod vanilla_msg {
+    pub const HELLO: u8 = 0x01;
+    pub const READY: u8 = 0x02;
+    pub const SEAL: u8 = 0x03;
+    pub const CMD: u8 = 0x04;
+    pub const HASH: u8 = 0x05;
+    pub const BYE: u8 = 0x06;
+    pub const START_BATTLE: u8 = 0x07;
+    pub const SPEED: u8 = 0x08;
+    pub const RESUME: u8 = 0x09;
+    pub const PING: u8 = 0x0A;
+    pub const PONG: u8 = 0x0B;
+    pub const RETRY_OR_CONTINUE: u8 = 0x0C;
+    pub const PLAN: u8 = 0x0D;
+    pub const PLAN_EDIT: u8 = 0x0E;
+    pub const PLAN_WANT: u8 = 0x0F;
+    pub const WHERE: u8 = 0x10;
+    pub const RULES: u8 = 0x11;
+    pub const LOADOUT_MODE: u8 = 0x12;
+    pub const CURSOR: u8 = 0x13;
+    pub const MARK: u8 = 0x14;
+    pub const MENU_OFF: u8 = 0x15;
+    pub const MAP_WANT: u8 = 0x16;
+    pub const MAP_HEAD: u8 = 0x17;
+    pub const MAP_PART: u8 = 0x18;
+    pub const MAP_ACK: u8 = 0x19;
+}
+
+/// Mod-only control message kinds (always carried inside a `MOD_MAGIC` envelope).
+pub mod mod_msg {
+    pub const ASSIGN_SLOT: u8 = 0x81;
+    pub const ROSTER_UPDATE: u8 = 0x82;
+    pub const PLAYER_LOADOUT: u8 = 0x84;
+    pub const PLAYER_LEFT: u8 = 0x88;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Envelope<'a> {
+    pub sender_id: u8,
+    pub flags: u8,
+    pub payload: &'a [u8],
+}
+
+/// Wrap any vanilla or mod payload with `[0x5A, 0x4D, sender_id, flags, payload...]`.
+pub fn wrap_envelope(sender_id: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MOD_MAGIC);
+    out.push(sender_id);
+    out.push(flags);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Parse a `MOD_MAGIC` envelope if present; returns `None` for vanilla-unwrapped packets.
+pub fn unwrap_envelope(data: &[u8]) -> Option<Envelope<'_>> {
+    if data.len() >= 4 && data[0] == MOD_MAGIC[0] && data[1] == MOD_MAGIC[1] {
+        Some(Envelope {
+            sender_id: data[2],
+            flags: data[3],
+            payload: &data[4..],
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignSlotMsg {
+    pub proto_version: u8,
+    pub your_player_id: u8,
+    pub max_players: u8,
+    pub money_mode: MoneyMode,
+    pub extra_player_bonus: f32,
+    pub fixed_per_player_share: f32,
+    pub money_multiplier: f32,
+    pub ownership_mode: OwnershipMode,
+}
+
+impl AssignSlotMsg {
+    pub fn from_config(your_player_id: u8, cfg: &ModConfig) -> Self {
+        Self {
+            proto_version: MOD_PROTO_VERSION,
+            your_player_id,
+            max_players: cfg.max_players as u8,
+            money_mode: cfg.money_mode,
+            extra_player_bonus: cfg.extra_player_bonus,
+            fixed_per_player_share: cfg.fixed_per_player_share,
+            money_multiplier: cfg.money_multiplier,
+            ownership_mode: cfg.ownership_mode,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20);
+        out.push(mod_msg::ASSIGN_SLOT);
+        out.push(self.proto_version);
+        out.push(self.your_player_id);
+        out.push(self.max_players);
+        out.push(match self.money_mode {
+            MoneyMode::Scaled => 0,
+            MoneyMode::EqualSplit => 1,
+            MoneyMode::FixedPerPlayer => 2,
+        });
+        out.push(match self.ownership_mode {
+            OwnershipMode::PerPlayer => 0,
+            OwnershipMode::Shared => 1,
+        });
+        out.extend_from_slice(&self.extra_player_bonus.to_le_bytes());
+        out.extend_from_slice(&self.fixed_per_player_share.to_le_bytes());
+        out.extend_from_slice(&self.money_multiplier.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < 18 || data[0] != mod_msg::ASSIGN_SLOT {
+            return None;
+        }
+        let money_mode = match data[4] {
+            1 => MoneyMode::EqualSplit,
+            2 => MoneyMode::FixedPerPlayer,
+            _ => MoneyMode::Scaled,
+        };
+        let ownership_mode = match data[5] {
+            1 => OwnershipMode::Shared,
+            _ => OwnershipMode::PerPlayer,
+        };
+        let extra_player_bonus = f32::from_le_bytes(data[6..10].try_into().ok()?);
+        let fixed_per_player_share = f32::from_le_bytes(data[10..14].try_into().ok()?);
+        let money_multiplier = f32::from_le_bytes(data[14..18].try_into().ok()?);
+        Some(Self {
+            proto_version: data[1],
+            your_player_id: data[2],
+            max_players: data[3],
+            money_mode,
+            extra_player_bonus,
+            fixed_per_player_share,
+            money_multiplier,
+            ownership_mode,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub player_id: u8,
+    pub ready: bool,
+    pub name: String,
+}
+
+pub fn encode_roster(entries: &[RosterEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(mod_msg::ROSTER_UPDATE);
+    out.push(entries.len().min(255) as u8);
+    for e in entries.iter().take(255) {
+        out.push(e.player_id);
+        out.push(u8::from(e.ready));
+        let nb = e.name.as_bytes();
+        let nlen = nb.len().min(64);
+        out.push(nlen as u8);
+        out.extend_from_slice(&nb[..nlen]);
+    }
+    out
+}
+
+pub fn decode_roster(data: &[u8]) -> Option<Vec<RosterEntry>> {
+    if data.len() < 2 || data[0] != mod_msg::ROSTER_UPDATE {
+        return None;
+    }
+    let count = data[1] as usize;
+    let mut pos = 2;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 3 > data.len() {
+            return None;
+        }
+        let player_id = data[pos];
+        let ready = data[pos + 1] != 0;
+        let nlen = data[pos + 2] as usize;
+        pos += 3;
+        if pos + nlen > data.len() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&data[pos..pos + nlen]).into_owned();
+        pos += nlen;
+        out.push(RosterEntry {
+            player_id,
+            ready,
+            name,
+        });
+    }
+    Some(out)
+}
+
+pub fn encode_player_loadout(player_id: u8, loadout: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + loadout.len());
+    out.push(mod_msg::PLAYER_LOADOUT);
+    out.push(player_id);
+    out.extend_from_slice(&(loadout.len() as u16).to_le_bytes());
+    out.extend_from_slice(loadout);
+    out
+}
+
+pub fn decode_player_loadout(data: &[u8]) -> Option<(u8, &[u8])> {
+    if data.len() < 4 || data[0] != mod_msg::PLAYER_LOADOUT {
+        return None;
+    }
+    let pid = data[1];
+    let len = u16::from_le_bytes([data[2], data[3]]) as usize;
+    if data.len() < 4 + len {
+        return None;
+    }
+    Some((pid, &data[4..4 + len]))
+}
+
+pub fn encode_player_left(player_id: u8) -> Vec<u8> {
+    vec![mod_msg::PLAYER_LEFT, player_id]
+}
+
+pub fn decode_player_left(data: &[u8]) -> Option<u8> {
+    if data.len() >= 2 && data[0] == mod_msg::PLAYER_LEFT {
+        Some(data[1])
+    } else {
+        None
+    }
+}
+
+/// Which vanilla messages should Host automatically relay to all *other* guests when received from `sender_id`?
+pub fn should_host_relay_to_other_guests(msg_kind: u8) -> bool {
+    matches!(
+        msg_kind,
+        vanilla_msg::SEAL
+            | vanilla_msg::CMD
+            | vanilla_msg::HASH
+            | vanilla_msg::SPEED
+            | vanilla_msg::RESUME
+            | vanilla_msg::RETRY_OR_CONTINUE
+            | vanilla_msg::CURSOR
+            | vanilla_msg::MARK
+            | vanilla_msg::MENU_OFF
+    )
+}
+
+/// Extract the `name` string from a vanilla `Hello` (`0x01`) packet if well-formed.
+/// Layout verified in `sub_14033e2e0` case 1:
+/// `[0]=0x01, [1..5]=ver(u32), [5..9]=flags_lo(u32), [9..13]=flags_hi(u32), [13..17]=name_len(u32), [17..17+len]=name`.
+pub fn parse_vanilla_hello_name(payload: &[u8]) -> Option<String> {
+    if payload.len() < 17 || payload[0] != vanilla_msg::HELLO {
+        return None;
+    }
+    let len = u32::from_le_bytes(payload[13..17].try_into().ok()?) as usize;
+    if len > 256 || payload.len() < 17 + len {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&payload[17..17 + len]).into_owned())
+}
+
+/// Format a concise co-op peer display string for the HUD/globe when >2 players are connected.
+pub fn format_roster_display(my_player_id: u8, entries: &[RosterEntry]) -> String {
+    let others: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.player_id != my_player_id && !e.name.is_empty())
+        .map(|e| e.name.as_str())
+        .collect();
+    let total = entries.len().max(1);
+    if others.is_empty() {
+        return String::new();
+    }
+    if others.len() == 1 {
+        others[0].to_string()
+    } else {
+        format!("{} ({total}P)", others.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrip() {
+        let raw = vec![vanilla_msg::SEAL, 1, 2, 3, 4];
+        let wrapped = wrap_envelope(2, 0, &raw);
+        let env = unwrap_envelope(&wrapped).expect("valid envelope");
+        assert_eq!(env.sender_id, 2);
+        assert_eq!(env.payload, raw.as_slice());
+        assert!(unwrap_envelope(&raw).is_none());
+    }
+
+    #[test]
+    fn assign_slot_roundtrip() {
+        let cfg = ModConfig::default();
+        let msg = AssignSlotMsg::from_config(2, &cfg);
+        let enc = msg.encode();
+        let dec = AssignSlotMsg::decode(&enc).expect("decode assign_slot");
+        assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn roster_roundtrip_and_display() {
+        let roster = vec![
+            RosterEntry { player_id: 0, ready: true, name: "Rose".into() },
+            RosterEntry { player_id: 1, ready: false, name: "Ryla".into() },
+            RosterEntry { player_id: 2, ready: true, name: "Alex".into() },
+        ];
+        let dec = decode_roster(&encode_roster(&roster)).expect("decode roster");
+        assert_eq!(dec, roster);
+        assert_eq!(format_roster_display(0, &dec), "Ryla, Alex (3P)");
+        assert_eq!(format_roster_display(2, &dec), "Rose, Ryla (3P)");
+    }
+
+    #[test]
+    fn parse_hello_name() {
+        let mut p = vec![vanilla_msg::HELLO];
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&4u32.to_le_bytes());
+        p.extend_from_slice(b"Ryla");
+        assert_eq!(parse_vanilla_hello_name(&p).as_deref(), Some("Ryla"));
+    }
+}
