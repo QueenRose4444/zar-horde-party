@@ -124,7 +124,7 @@ pub fn is_in_coop_leave() -> bool {
 /// normal backlog: vanilla's largest message is capped at 0x100040 bytes.
 const TCP_SEND_BUF_LIMIT: usize = 16 << 20;
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 
@@ -455,6 +455,9 @@ unsafe fn host_ensure_steam_vanilla_peer() {
             if p.last_rx_ms == 0 {
                 p.last_rx_ms = now_ms();
             }
+            if p.since_ms == 0 {
+                p.since_ms = now_ms();
+            }
             newly
         };
         drop(st);
@@ -584,7 +587,8 @@ unsafe fn host_start_battle(start_payload: &[u8]) {
         let mut targets = Vec::new();
         let mut spectators = Vec::new();
         for p in &st.peers[1..] {
-            if !p.active {
+            // A connection that has not said Hello is not in the game (review finding 7).
+            if !state::ModState::is_player(p) {
                 continue;
             }
             if !p.ready {
@@ -727,6 +731,7 @@ unsafe fn host_steam_discover(members: &[u64]) {
             }
             if let Some((pid, true)) = st.find_or_alloc_steam_guest(sid) {
                 st.peers[pid as usize].last_rx_ms = now_ms();
+                st.peers[pid as usize].since_ms = now_ms();
                 newly_added.push((pid, sid));
             }
         }
@@ -801,6 +806,7 @@ unsafe fn host_poll_tcp_accept() {
             let pid = st.alloc_tcp_guest(client as usize);
             if let Some(pid) = pid {
                 st.peers[pid as usize].last_rx_ms = now_ms();
+                st.peers[pid as usize].since_ms = now_ms();
             }
             pid
         };
@@ -847,6 +853,10 @@ unsafe fn host_on_unmodded_hello(pid: u8, name: &str) -> bool {
     };
     let who = if name.is_empty() { format!("Player {}", pid + 1) } else { name.to_string() };
     if vpeer && !others_onboarded {
+        // A roster label may already be in `peer_name` (an earlier joiner was refused and the
+        // roster went out): vanilla's Hello is about to free `peer_name`, so give it its own
+        // buffer back before the session turns vanilla (review finding 1).
+        unsafe { ui::restore_hud_peer_name() };
         state::set_vanilla_session(true);
         mod_log!(
             "Host: {who} (slot {pid}) has no More Players mod (or another version): plain vanilla 2-player co-op; {} other connecting guest(s) dropped.",
@@ -884,6 +894,16 @@ unsafe fn process_incoming_packet(
     {
         let mut st = state::lock();
         let idx = transport_sender_id as usize;
+        // Host: frames polled together with ones that got this guest refused or dropped earlier
+        // in the same poll are not processed (review finding 9): the slot is gone (or, on Steam,
+        // a late message must not act for a slot that is empty now).
+        if is_host && (idx == 0 || idx >= MAX_SUPPORTED_PLAYERS || !st.peers[idx].active) {
+            drop(st);
+            if crate::logger::verbose() {
+                mod_log!("Host: dropped a {}-byte frame from slot {transport_sender_id}, which is no longer connected.", raw.len());
+            }
+            return None;
+        }
         if idx < MAX_SUPPORTED_PLAYERS {
             st.peers[idx].last_rx_ms = now_ms();
         }
@@ -980,8 +1000,10 @@ unsafe fn process_incoming_packet(
                     st.session_config.money_rescale = msg.money_rescale;
                     st.session_config.carry_share = msg.carry_share;
                     st.peers[0].active = true;
+                    st.peers[0].joined = true;
                     if (msg.your_player_id as usize) < MAX_SUPPORTED_PLAYERS {
                         st.peers[msg.your_player_id as usize].active = true;
+                        st.peers[msg.your_player_id as usize].joined = true;
                     }
                 }
             }
@@ -991,11 +1013,14 @@ unsafe fn process_incoming_packet(
                         let mut st = state::lock();
                         for p in &mut st.peers {
                             p.active = false;
+                            p.joined = false;
                         }
+                        // The host's roster lists the players in the game only (review finding 7).
                         for e in &entries {
                             let idx = e.player_id as usize;
                             if idx < MAX_SUPPORTED_PLAYERS {
                                 st.peers[idx].active = true;
+                                st.peers[idx].joined = true;
                                 st.peers[idx].ready = e.ready;
                                 st.peers[idx].name = e.name.clone();
                             }
@@ -1018,6 +1043,11 @@ unsafe fn process_incoming_packet(
                         mod_log!("Planning loadout from player {pid} recorded.");
                     }
                 }
+            }
+            // Must stay in order with this guest's PLAN_EDITs, which are queued at dispatch
+            // (after this poll's frames are read): handed on with them (review finding 2).
+            mod_msg::MONEY_FRAME if is_host && protocol::decode_money_frame(&payload).is_some() => {
+                return Some((sender_id, payload));
             }
             mod_msg::BATTLE_TABLE => {
                 if !is_host {
@@ -1078,8 +1108,16 @@ unsafe fn process_incoming_packet(
             (first, p.is_modded, p.sent_initial_sync)
         };
         if first && !modded {
-            return unsafe { host_on_unmodded_hello(sender_id, &name) }.then_some((sender_id, payload));
+            let accepted = unsafe { host_on_unmodded_hello(sender_id, &name) };
+            if accepted {
+                // Plain vanilla 2P: this guest is the one player besides the host.
+                state::lock().peers[idx].joined = true;
+            }
+            return accepted.then_some((sender_id, payload));
         }
+        // A modded guest is a player from its Hello on (review finding 7): it now counts for the
+        // money split and the READY gate, and the roster below lists it.
+        state::lock().peers[idx].joined = true;
         if !onboarded {
             unsafe { host_onboard_new_guest(sender_id) };
         } else {
@@ -1097,35 +1135,34 @@ unsafe fn process_incoming_packet(
     Some((sender_id, payload))
 }
 
+/// Logged once per battle: a player still loading it after this long (they are not timed out).
+const SLOW_LOAD_WARN_MS: u64 = 60_000;
+/// Bit per player already logged as a slow loader this battle.
+static SLOW_LOAD_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
 /// During a battle: players this machine is waiting on (their last seal is at or below the current
 /// battle tick) from whom nothing arrived for `battle_stall_timeout_ms` (review item 5). The host
-/// checks its guests; a guest checks only the host (the host times out the other guests).
+/// checks its guests; a guest checks only the host (the host times out the other guests). A
+/// player that has sealed nothing of this battle yet is still loading it: only
+/// `battle_load_timeout_ms` applies to it (0 = never, the default; review finding 13).
 fn stalled_players(is_host: bool) -> Vec<u8> {
     if state::vanilla_session() || unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } == 0 {
+        SLOW_LOAD_LOGGED.store(0, Ordering::Relaxed);
         return Vec::new();
     }
     let tick = unsafe { *game::ptr_at::<i64>(rva::COOP_TICK) };
     let now = now_ms();
     let st = state::lock();
-    let timeout = u64::from(st.local_config.battle_stall_timeout_ms);
-    if timeout == 0 || !st.battle_active {
-        return Vec::new();
-    }
+    let stall = u64::from(st.local_config.battle_stall_timeout_ms);
+    let load = u64::from(st.local_config.battle_load_timeout_ms);
     let me = lockstep::local_player_id(&st);
-    st.peers
-        .iter()
-        .filter(|p| {
-            p.active
-                && p.battle_member
-                && p.player_id != me
-                && p.left_final.is_none()
-                && (if is_host { p.player_id != 0 } else { p.player_id == 0 })
-                && p.sealed_tick <= tick
-                && p.last_rx_ms != 0
-                && now.saturating_sub(p.last_rx_ms) > timeout
-        })
-        .map(|p| p.player_id)
-        .collect()
+    for pid in st.slow_loaders(me, now, SLOW_LOAD_WARN_MS) {
+        let bit = 1usize << pid;
+        if SLOW_LOAD_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            mod_log!("Player {pid} is still loading the battle after {} s; waiting for it.", SLOW_LOAD_WARN_MS / 1000);
+        }
+    }
+    st.stalled_players(is_host, me, tick, now, stall, load)
 }
 
 /// Poll `mods/configs/zar-more-players.ini` (~1s interval) for live hot-reload without restarting the game.
@@ -1426,6 +1463,10 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
     // Dispatch all vanilla payloads directly into `coop_handle_msg` with exact `current_msg_sender`!
     if !IN_COOP_LEAVE.load(Ordering::Relaxed) {
         for (sender_id, mut payload) in to_dispatch {
+            if is_host && let Some(n) = protocol::decode_money_frame(&payload) {
+                plan_host::queue_money_frame(sender_id, n);
+                continue;
+            }
             unsafe {
                 planning::dispatch_vanilla_msg(sender_id, &mut payload, ctx);
             }
@@ -1450,6 +1491,21 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
         } else if unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) } == 2 {
             mod_log!("Guest: nothing from the host for {secs} s while the battle waited on it: link lost.");
             unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) = 3 };
+        }
+    }
+
+    // Host: connections that took a slot but never said Hello (review finding 7). They are not
+    // players (no money split, no READY gate), but would keep the slot forever.
+    if is_host && !state::vanilla_session() {
+        let (overdue, secs) = {
+            let st = state::lock();
+            let t = u64::from(st.local_config.hello_timeout_ms);
+            (st.hello_overdue(now_ms(), t), t / 1000)
+        };
+        for pid in overdue {
+            if !host_departures.iter().any(|(p, _)| *p == pid) {
+                host_departures.push((pid, format!("timed out: no Hello within {secs} s of connecting")));
+            }
         }
     }
 

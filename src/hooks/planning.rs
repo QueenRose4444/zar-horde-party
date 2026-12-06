@@ -133,6 +133,45 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
     out
 }
 
+/// Vanilla's own `calc_stage_money` (not the detour): the money a stage grants for these shares.
+///
+/// # Safety
+/// Game thread only, after the hooks are installed; `ctx` is the game's context pointer.
+pub unsafe fn orig_calc_stage_money(grant: f32, carry: f32, ctx: *mut c_void) -> f32 {
+    let addr = ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed);
+    if addr == 0 {
+        return 0.0;
+    }
+    let calc: FnCalcStageMoney = unsafe { std::mem::transmute(addr) };
+    unsafe { calc(grant, carry, ctx) }
+}
+
+/// Every machine, every coop tick: see `money_rescale_tick_inner`. A guest then tells the host
+/// when the player count its money is for changed (MONEY_FRAME, in order with its edits), so the
+/// host can move the money of edits sent before or after the change into its own count (review
+/// finding 2: an edit sent before this guest's rescale but handled after the host's own).
+///
+/// # Safety
+/// Game thread only (the coop tick), after the hooks are installed; `ctx` is the game's context.
+pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
+    unsafe { money_rescale_tick_inner(ctx) };
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) } == 0 || state::vanilla_session() {
+        return;
+    }
+    let (n, my_id) = {
+        let mut st = state::lock();
+        let Some(n) = st.money_n else { return };
+        if st.host_modded != Some(true) || st.money_frame_sent == Some(n) {
+            return;
+        }
+        st.money_frame_sent = Some(n);
+        (n, lockstep::local_player_id(&st))
+    };
+    let pkt = wrap_envelope(my_id, 0, &crate::protocol::encode_money_frame(n));
+    unsafe { transport::guest_send_raw_to_host(&pkt) };
+    mod_log!("Told the host: my stage money is now for {n} players.");
+}
+
 /// Every machine, every coop tick: when the player count changes during planning, rescale this
 /// player's stage money to the new count through vanilla's own delta path (`sub_1401e7600`, which
 /// also updates the stage totals), so the team total matches the formula (T2-09).
@@ -142,7 +181,7 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
 /// moves too, and a retry (`sub_14023e780`, money set from `0x723940` after its own stage-cash
 /// call) gets the money for the players there. A new stage's cash is worked out for the players
 /// then (`detour_stage_cash`), so the count is taken from it, not rescaled again.
-pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
+unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
     if unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0 {
         return;
     }
@@ -236,12 +275,18 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
     }
 
     if state::vanilla_session() {
-        // Plain 2P with an unmodded game: vanilla handles every message itself.
+        // Plain 2P with an unmodded game: vanilla handles every message itself. Its Hello frees
+        // `peer_name`, which may still hold the roster label from before the session became
+        // vanilla (a refused second joiner): put vanilla's own buffer back first, or vanilla frees
+        // ours and `coop_leave`/`reset_session` free it again (review finding 1).
         let orig_addr = ORIG_COOP_HANDLE_MSG.load(Ordering::Acquire);
         if orig_addr != 0 {
             let slice = OdinSlice { data: payload.as_mut_ptr(), len: payload.len() as isize };
             let orig: FnCoopHandleMsg = unsafe { std::mem::transmute(orig_addr) };
-            unsafe { orig(&slice, ctx) };
+            unsafe {
+                crate::hooks::ui::restore_hud_peer_name();
+                orig(&slice, ctx);
+            }
         }
         return;
     }
@@ -351,6 +396,7 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
                 // its sealed tick is final (B8).
                 unsafe { transport::host_handle_departure(sender_id, "sent Bye") };
                 let remaining = {
+                    // Connections, not only players: a guest still joining keeps the session.
                     let st = state::lock();
                     st.peers[1..].iter().filter(|p| p.active).count()
                 };
@@ -432,7 +478,12 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
                 };
                 let orig: FnCoopHandleMsg =
                     unsafe { std::mem::transmute(ORIG_COOP_HANDLE_MSG.load(Ordering::Relaxed)) };
-                unsafe { orig(&slice, ctx) };
+                // Same rule as every other call into vanilla's handler: its own `peer_name` in place.
+                unsafe {
+                    crate::hooks::ui::restore_hud_peer_name();
+                    orig(&slice, ctx);
+                    crate::hooks::ui::reapply_hud_peer_name();
+                }
                 {
                     let mut st = state::lock();
                     st.send_target_override = None;

@@ -6,6 +6,10 @@ use crate::state;
 /// Safely update `g_coop.peer_name` (`0x733f70`) to show all connected co-op players (e.g. `Ryla, Alex (3P)`),
 /// saving Odin's original heap-allocated slice so `restore_hud_peer_name()` puts it back before `coop_leave` frees it!
 pub unsafe fn set_hud_peer_name(display: &str) {
+    // Plain vanilla 2P: vanilla owns `peer_name` and frees it itself (review finding 1).
+    if state::vanilla_session() {
+        return;
+    }
     let mut st = state::lock();
     let peer_name_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::COOP_PEER_NAME) };
     let cur = unsafe { *peer_name_ptr };

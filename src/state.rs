@@ -42,6 +42,40 @@ pub struct PlanBatch {
     pub last: SaleBase,
     /// Coop ticks it has waited for vanilla (for the log).
     pub waited: u32,
+    /// When it was opened (GetTickCount64 ms), for the stuck-queue watchdog (review finding 11).
+    pub opened_ms: u64,
+    /// The sender left before the batch finished (review finding 4): its slot may already hold a
+    /// newcomer, who must not get this batch's lines, refusals, balance or money moves.
+    pub orphaned: bool,
+    /// Host rescales applied to the sender's cash mirror while the batch was open. Vanilla sets
+    /// the mirror from the batch's edits when it processes them (in the frame they were fed in),
+    /// which drops these; `finish_batch` adds them back (review finding 2).
+    pub cash_moved: f32,
+    /// Edits handed to vanilla (0 = all refused by the host: vanilla never touched the mirror).
+    pub fed: usize,
+    /// Watchdog WARN lines written so far.
+    pub warned: u64,
+}
+
+impl PlanBatch {
+    pub fn new(sender: u8, before: Vec<String>, now_ms: u64) -> Self {
+        Self {
+            sender,
+            before,
+            adds: Vec::new(),
+            removes: Vec::new(),
+            transfers: Vec::new(),
+            mod_refused: Vec::new(),
+            edit_bases: Vec::new(),
+            last: SaleBase::default(),
+            waited: 0,
+            opened_ms: now_ms,
+            orphaned: false,
+            cash_moved: 0.0,
+            fed: 0,
+            warned: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +92,12 @@ pub struct PeerSlot {
     pub gets_vanilla: bool,
     /// Host: this guest's vanilla Hello was handled.
     pub hello_seen: bool,
+    /// In the game as a player: on the host, a guest whose Hello was handled (onboarded or
+    /// accepted as plain vanilla 2P); on a guest, everyone in the host's roster and itself. A
+    /// connection that has not said Hello yet is not a player (review finding 7).
+    pub joined: bool,
+    /// Host: when this slot was taken (GetTickCount64 ms), for the Hello timeout.
+    pub since_ms: u64,
     /// Last time anything arrived from this player (GetTickCount64 ms; 0 = never).
     pub last_rx_ms: u64,
     /// Host: a send to this guest failed or its send buffer overflowed: drop it on the next poll.
@@ -101,6 +141,8 @@ impl PeerSlot {
             is_modded: false,
             gets_vanilla: false,
             hello_seen: false,
+            joined: false,
+            since_ms: 0,
             last_rx_ms: 0,
             send_failed: false,
             name: String::new(),
@@ -227,6 +269,8 @@ pub struct ModState {
     /// next rescale check decides whether the money is that cash (review finding 12, see
     /// `planning::money_rescale_tick`).
     pub stage_cash_n: Option<usize>,
+    /// Guest: the `money_n` last sent to the host as MONEY_FRAME (review finding 2).
+    pub money_frame_sent: Option<usize>,
     /// (grant share, carry share) of the last co-op money calculation. Kept across `reset_session`:
     /// vanilla removes the old co-op share after leaving co-op (T2-10).
     pub last_coop_shares: Option<(f32, f32)>,
@@ -297,6 +341,7 @@ impl ModState {
             host_tick_snap: None,
             money_n: None,
             stage_cash_n: None,
+            money_frame_sent: None,
             last_coop_shares: None,
             logged_share_skip: false,
             host_modded: None,
@@ -330,6 +375,7 @@ impl ModState {
         self.reset_planning();
         self.money_n = None;
         self.stage_cash_n = None;
+        self.money_frame_sent = None;
         self.host_modded = None;
         self.departed_sids.clear();
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
@@ -361,7 +407,10 @@ impl ModState {
         for p in &mut self.planners {
             p.stage_reset();
         }
-        self.plan_edits.clear();
+        // The held-back edits go with vanilla's; a guest's money-frame notes stay (its money is
+        // still for the count it said, review finding 2).
+        self.plan_edits.retain(|(_, p)| crate::protocol::decode_money_frame(p).is_some());
+        self.apply_ready_frames();
         // Vanilla emptied its edit queue: a batch still open there is gone (its money moves too).
         self.plan_batch = None;
         self.start_deferred = false;
@@ -382,6 +431,10 @@ impl ModState {
         self.planners[idx] = PlannerSlot::default();
         self.plan_edits.retain(|(s, _)| *s != pid);
         self.owners.orphan_player(pid);
+        // Its batch may still be open in vanilla: it finishes as nobody's (review finding 4).
+        if let Some(b) = self.plan_batch.as_mut().filter(|b| b.sender == pid) {
+            b.orphaned = true;
+        }
         if self.plan_resident == Some(pid) {
             // Its live values are discarded; the next guest made resident overwrites them.
             self.plan_resident = None;
@@ -391,9 +444,112 @@ impl ModState {
         self.start_deferred = true;
     }
 
-    /// Active guests (not the host), in player-id order.
+    /// Guests in the game (not the host, not a connection still before its Hello), in id order.
     pub fn active_guests(&self) -> Vec<u8> {
-        self.peers[1..].iter().filter(|p| p.active).map(|p| p.player_id).collect()
+        self.peers[1..].iter().filter(|p| Self::is_player(p)).map(|p| p.player_id).collect()
+    }
+
+    /// A player in the game: connected, and the host or joined (review finding 7). Slot 0 is the
+    /// host on every machine (on the host itself, the local player).
+    pub fn is_player(p: &PeerSlot) -> bool {
+        p.active && (p.player_id == 0 || p.joined)
+    }
+
+    /// Host: a guest's MONEY_FRAME (its money is now for `n` players). It belongs between the
+    /// guest's edits: behind any of its edits still held back, else it applies at once.
+    pub fn queue_money_frame(&mut self, pid: u8, n: usize) {
+        let idx = pid as usize;
+        if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
+            return;
+        }
+        if self.plan_edits.iter().any(|(s, _)| *s == pid) {
+            self.plan_edits.push_back((pid, crate::protocol::encode_money_frame(n)));
+        } else {
+            self.planners[idx].money_n = Some(n);
+        }
+    }
+
+    /// Apply every held-back MONEY_FRAME that no held-back edit of the same guest is ahead of.
+    pub fn apply_ready_frames(&mut self) {
+        let mut blocked = [false; MAX_SUPPORTED_PLAYERS];
+        let mut keep = VecDeque::with_capacity(self.plan_edits.len());
+        while let Some((s, p)) = self.plan_edits.pop_front() {
+            let idx = (s as usize).min(MAX_SUPPORTED_PLAYERS - 1);
+            match crate::protocol::decode_money_frame(&p) {
+                Some(n) if !blocked[idx] => self.planners[idx].money_n = Some(n),
+                Some(_) => keep.push_back((s, p)),
+                None => {
+                    blocked[idx] = true;
+                    keep.push_back((s, p));
+                }
+            }
+        }
+        self.plan_edits = keep;
+    }
+
+    /// Host: guests whose READY carried another settings hash than `current` (vanilla's start
+    /// refuses to start then, 0x140363f19; review finding 6). A guest that never sent one is not
+    /// ready, so it is not listed.
+    pub fn settings_mismatch(&self, current: u64) -> Vec<u8> {
+        self.active_guests()
+            .into_iter()
+            .filter(|&g| self.planners[g as usize].settings_hash.is_some_and(|h| h != current))
+            .collect()
+    }
+
+    /// Host: connections that took a slot `timeout_ms` ago or more and never said Hello (0 = off).
+    pub fn hello_overdue(&self, now_ms: u64, timeout_ms: u64) -> Vec<u8> {
+        if timeout_ms == 0 {
+            return Vec::new();
+        }
+        self.peers[1..]
+            .iter()
+            .filter(|p| p.active && !p.joined && p.since_ms != 0 && now_ms.saturating_sub(p.since_ms) >= timeout_ms)
+            .map(|p| p.player_id)
+            .collect()
+    }
+
+    /// During a battle: the players this machine waits on (their last seal is at or below `tick`)
+    /// from whom nothing arrived for too long. The host checks its guests, a guest only the host.
+    /// A player that has not sealed any tick of this battle yet is still loading it: it is
+    /// timed out only by `load_ms` (0 = never), not by the stall limit (review finding 13).
+    pub fn stalled_players(&self, is_host: bool, me: u8, tick: i64, now_ms: u64, stall_ms: u64, load_ms: u64) -> Vec<u8> {
+        if stall_ms == 0 || !self.battle_active {
+            return Vec::new();
+        }
+        self.peers
+            .iter()
+            .filter(|p| {
+                let limit = if p.sealed_tick < 0 { load_ms } else { stall_ms };
+                p.active
+                    && p.battle_member
+                    && p.player_id != me
+                    && p.left_final.is_none()
+                    && (if is_host { p.player_id != 0 } else { p.player_id == 0 })
+                    && p.sealed_tick <= tick
+                    && p.last_rx_ms != 0
+                    && limit != 0
+                    && now_ms.saturating_sub(p.last_rx_ms) > limit
+            })
+            .map(|p| p.player_id)
+            .collect()
+    }
+
+    /// Players whose battle load has taken longer than `warn_ms` (for one log line each).
+    pub fn slow_loaders(&self, me: u8, now_ms: u64, warn_ms: u64) -> Vec<u8> {
+        self.peers
+            .iter()
+            .filter(|p| {
+                p.active
+                    && p.battle_member
+                    && p.player_id != me
+                    && p.left_final.is_none()
+                    && p.sealed_tick < 0
+                    && p.last_rx_ms != 0
+                    && now_ms.saturating_sub(p.last_rx_ms) > warn_ms
+            })
+            .map(|p| p.player_id)
+            .collect()
     }
 
     /// Mirror of vanilla's lockstep reset (`sub_1400685e0`), run on every machine right after it.
@@ -440,9 +596,10 @@ impl ModState {
         changed
     }
 
-    /// Total active player count (including local player), at least 2 when in active co-op.
+    /// Players in the game (including the local player), at least 2 in co-op. A connection
+    /// before its Hello does not count (review finding 7): it does not rescale anyone's money.
     pub fn active_player_count(&self) -> usize {
-        let count = self.peers.iter().filter(|p| p.active).count();
+        let count = self.peers.iter().filter(|p| Self::is_player(p)).count();
         count.max(2)
     }
 
@@ -549,7 +706,7 @@ impl ModState {
     pub fn build_roster(&self) -> Vec<RosterEntry> {
         self.peers
             .iter()
-            .filter(|p| p.active)
+            .filter(|p| Self::is_player(p))
             .map(|p| RosterEntry {
                 player_id: p.player_id,
                 ready: p.ready,
@@ -585,11 +742,12 @@ impl ModState {
             .min()
     }
 
-    /// Check if ALL active guests (slots `1..N-1`) are ready.
+    /// Check if ALL guests in the game (slots `1..N-1`) are ready. A connection that has not said
+    /// Hello yet does not hold the start up (review finding 7).
     pub fn all_guests_ready(&self) -> bool {
         let mut any = false;
         for p in &self.peers[1..] {
-            if p.active {
+            if Self::is_player(p) {
                 any = true;
                 if !p.ready {
                     return false;
@@ -697,6 +855,121 @@ mod tests {
         st.reset_session();
         assert!(st.roster_display_buf.is_empty() && st.saved_vanilla_peer_name.is_none());
         assert!(st.host_modded.is_none() && !vanilla_session());
+    }
+
+    #[test]
+    fn connections_before_hello_are_not_players() {
+        // Review finding 7: host + two joined guests, and a third connection still before Hello.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.peers[0].active = true;
+        for g in [1usize, 2] {
+            st.peers[g].active = true;
+            st.peers[g].joined = true;
+            st.peers[g].ready = true;
+        }
+        assert_eq!(st.alloc_tcp_guest(7), Some(3));
+        assert_eq!(st.active_player_count(), 3); // no early rescale for the newcomer
+        assert!(st.all_guests_ready()); // it does not hold the start up
+        assert_eq!(st.active_guests(), vec![1, 2]);
+        assert_eq!(st.build_roster().iter().map(|e| e.player_id).collect::<Vec<_>>(), vec![0, 1, 2]);
+        st.peers[3].joined = true; // its Hello
+        assert_eq!(st.active_player_count(), 4);
+        assert!(!st.all_guests_ready());
+        // A refused join never counted, so the count never moved (no double rescale).
+        st.mark_departed(3, None, false);
+        assert_eq!(st.active_player_count(), 3);
+    }
+
+    #[test]
+    fn hello_timeout_drops_only_connections_that_never_joined() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.alloc_tcp_guest(5);
+        st.alloc_tcp_guest(6);
+        st.peers[1].since_ms = 1_000;
+        st.peers[2].since_ms = 1_000;
+        st.peers[2].joined = true;
+        assert!(st.hello_overdue(100_000, 120_000).is_empty());
+        assert_eq!(st.hello_overdue(121_000, 120_000), vec![1]);
+        assert!(st.hello_overdue(500_000, 0).is_empty()); // 0 = off
+    }
+
+    #[test]
+    fn a_player_still_loading_the_battle_is_not_stalled() {
+        // Review finding 13: player 2 has sent nothing since the battle started (still loading).
+        let mut st = state(0, &[0, 1, 2]);
+        st.peers[1].sealed_tick = 3;
+        st.peers[1].last_rx_ms = 1_000;
+        st.peers[2].sealed_tick = -1;
+        st.peers[2].last_rx_ms = 1_000;
+        assert_eq!(st.stalled_players(true, 0, 5, 40_000, 30_000, 0), vec![1]);
+        assert_eq!(st.slow_loaders(0, 70_000, 60_000), vec![2]);
+        // With a load limit set, a load longer than it counts.
+        assert_eq!(st.stalled_players(true, 0, 5, 40_000, 30_000, 120_000), vec![1]);
+        assert_eq!(st.stalled_players(true, 0, 5, 130_000, 30_000, 120_000), vec![1, 2]);
+        // A guest checks only the host.
+        let mut g = state(1, &[0, 1, 2]);
+        g.peers[0].sealed_tick = -1;
+        g.peers[0].last_rx_ms = 1_000;
+        assert!(g.stalled_players(false, 1, 0, 40_000, 30_000, 0).is_empty());
+        g.peers[0].sealed_tick = 0;
+        assert_eq!(g.stalled_players(false, 1, 0, 40_000, 30_000, 0), vec![0]);
+    }
+
+    #[test]
+    fn start_needs_every_guest_ready_with_the_hosts_settings() {
+        // Review finding 6.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        for g in [1usize, 2, 3] {
+            st.peers[g].active = true;
+            st.peers[g].joined = true;
+        }
+        st.planners[1].settings_hash = Some(7);
+        st.planners[2].settings_hash = Some(9);
+        assert_eq!(st.settings_mismatch(7), vec![2]); // 3 never sent one: not ready, not listed
+        assert!(st.settings_mismatch(7).iter().all(|g| *g != 3));
+        assert_eq!(st.settings_mismatch(9), vec![1]);
+    }
+
+    #[test]
+    fn money_frames_keep_their_place_between_a_guests_edits() {
+        // Review finding 2: a guest's MONEY_FRAME belongs after its edits that are still held back.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.queue_money_frame(1, 4); // nothing held back: applies at once
+        assert_eq!(st.planners[1].money_n, Some(4));
+        st.plan_edits.push_back((1, vec![0x0e, 1]));
+        st.plan_edits.push_back((2, vec![0x0e, 2]));
+        st.queue_money_frame(1, 3); // behind player 1's held-back edit
+        st.queue_money_frame(2, 3); // behind player 2's
+        st.queue_money_frame(3, 3); // player 3 has none held back
+        assert_eq!((st.planners[1].money_n, st.planners[3].money_n), (Some(4), Some(3)));
+        assert_eq!(st.plan_edits.len(), 4);
+        // Player 1's edit goes to vanilla (taken out of the queue): its frame note applies next.
+        st.plan_edits.retain(|(s, p)| !(*s == 1 && p[0] == 0x0e));
+        st.apply_ready_frames();
+        assert_eq!(st.planners[1].money_n, Some(3));
+        assert_eq!(st.planners[2].money_n, None); // still behind player 2's edit
+        // A stage reset drops the held-back edits but not the frame notes.
+        st.stage_reset_planning();
+        assert_eq!(st.planners[2].money_n, Some(3));
+        assert!(st.plan_edits.is_empty());
+    }
+
+    #[test]
+    fn a_batch_whose_sender_leaves_is_orphaned_for_good() {
+        // Review finding 4: player 2's batch is open in vanilla when player 2 leaves; a newcomer
+        // takes slot 2 before the batch finishes.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.alloc_tcp_guest(5);
+        st.alloc_tcp_guest(6);
+        st.plan_batch = Some(PlanBatch::new(2, Vec::new(), 0));
+        st.mark_departed(2, None, false);
+        assert!(st.plan_batch.as_ref().unwrap().orphaned);
+        assert_eq!(st.alloc_tcp_guest(7), Some(2)); // the newcomer
+        assert!(st.plan_batch.as_ref().unwrap().orphaned);
+        // Another guest's batch is not touched by someone else leaving.
+        st.plan_batch = Some(PlanBatch::new(1, Vec::new(), 0));
+        st.mark_departed(2, None, false);
+        assert!(!st.plan_batch.as_ref().unwrap().orphaned);
     }
 
     #[test]

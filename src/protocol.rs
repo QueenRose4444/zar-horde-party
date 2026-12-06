@@ -57,7 +57,24 @@ pub mod mod_msg {
     pub const PLAYER_LOADOUT: u8 = 0x84;
     /// Host -> each battle member, just before START_BATTLE: the agreed loadout of every member.
     pub const BATTLE_TABLE: u8 = 0x85;
+    /// Guest -> host, in order with its PLAN_EDITs: `[0x86, n]` = "my stage money is now for `n`
+    /// players" (sent whenever that count changes: a planning rescale, a new stage's cash). The
+    /// host moves the money of this guest's later edits into its own count (review finding 2).
+    /// An older host ignores it.
+    pub const MONEY_FRAME: u8 = 0x86;
     pub const PLAYER_LEFT: u8 = 0x88;
+}
+
+/// `MONEY_FRAME{n}` (unwrapped form; it travels in an envelope like every mod message).
+pub fn encode_money_frame(n: usize) -> Vec<u8> {
+    vec![mod_msg::MONEY_FRAME, n.min(255) as u8]
+}
+
+pub fn decode_money_frame(data: &[u8]) -> Option<usize> {
+    match data {
+        [mod_msg::MONEY_FRAME, n, ..] if *n >= 1 => Some(*n as usize),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

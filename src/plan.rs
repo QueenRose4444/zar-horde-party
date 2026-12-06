@@ -156,6 +156,10 @@ pub struct PlannerSlot {
     /// the guest took between two edits is not counted as a sale refund.
     pub seen_gtook: f32,
     pub seen_rtook: f32,
+    /// The player count this guest's money is for, as of the last of its held-back messages the
+    /// host processed (MONEY_FRAME; None = not said, taken as the host's own count). Kept across
+    /// a stage reset: the guest's money stays in that count (review finding 2).
+    pub money_n: Option<usize>,
 }
 
 impl Default for PlannerSlot {
@@ -178,6 +182,7 @@ impl Default for PlannerSlot {
             sale_base: None,
             seen_gtook: 0.0,
             seen_rtook: 0.0,
+            money_n: None,
         }
     }
 }
@@ -604,9 +609,121 @@ pub enum EditDecision {
     Refuse(&'static str),
 }
 
+/// The kind of a board line without the guest-side `p ` prefix (`p zone = ..` -> `zone`).
+fn base_kind(line: &str) -> &str {
+    let k = line_kind(line);
+    k.strip_prefix("p ").unwrap_or(k)
+}
+
+/// What a board line is worth next to another of the same kind, from its text alone: a zone's
+/// area (vanilla prices zones by the grid cells they cover, `sub_1401348c0`), a garrison's unit
+/// count. None for kinds whose worth the text does not show.
+pub fn line_size(line: &str) -> Option<f64> {
+    let vals: Vec<f64> =
+        line.split(" = ").nth(1)?.split_whitespace().map(|t| t.parse::<f64>()).collect::<Result<_, _>>().ok()?;
+    match base_kind(line) {
+        "zone" => {
+            let n = *vals.first()? as usize;
+            if n < 3 || vals.len() < 1 + 2 * n {
+                return None;
+            }
+            let p = &vals[1..1 + 2 * n];
+            let twice: f64 = (0..n).map(|i| p[2 * i] * p[2 * ((i + 1) % n) + 1] - p[2 * ((i + 1) % n)] * p[2 * i + 1]).sum();
+            Some(twice.abs() / 2.0)
+        }
+        "garrison" => vals.get(2).copied().filter(|v| *v >= 0.0),
+        _ => None,
+    }
+}
+
+/// What each removed line lost: its size minus the sizes of the new lines made from it (a cut
+/// zone leaves pieces: same kind, shared corner numbers). None when a size is not known.
+pub fn lost_sizes(removed: &[String], added: &[String]) -> Vec<Option<f64>> {
+    let mut pieces: Vec<Vec<usize>> = vec![Vec::new(); removed.len()];
+    for (ai, a) in added.iter().enumerate() {
+        let best = removed
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| line_kind(r) == line_kind(a))
+            .map(|(ri, r)| (ri, similarity(r, a)))
+            .filter(|(_, s)| *s > 0)
+            .max_by_key(|(_, s)| *s);
+        if let Some((ri, _)) = best {
+            pieces[ri].push(ai);
+        }
+    }
+    removed
+        .iter()
+        .zip(&pieces)
+        .map(|(r, ps)| {
+            let kept: Option<f64> = ps.iter().map(|&i| line_size(&added[i])).sum();
+            Some((line_size(r)? - kept?).max(0.0))
+        })
+        .collect()
+}
+
+/// Weights for splitting one money total over the removed lines `idx` (indices into `removed`):
+/// what each lost (`lost_sizes`) when they are all one kind with a known size and something was
+/// lost, else one equal share each (T-27, review finding 3).
+pub fn split_weights(removed: &[String], added: &[String], idx: &[usize]) -> Vec<f64> {
+    let equal = vec![1.0; idx.len()];
+    let Some(&first) = idx.first() else { return equal };
+    if idx.iter().any(|&i| base_kind(&removed[i]) != base_kind(&removed[first])) {
+        return equal;
+    }
+    let lost = lost_sizes(removed, added);
+    match idx.iter().map(|&i| lost[i]).collect::<Option<Vec<f64>>>() {
+        Some(v) if v.iter().sum::<f64>() > 1e-9 => v,
+        _ => equal,
+    }
+}
+
+/// Whether vanilla on `sender` was shown `line` (a removed line of its edit) as its partner's, so
+/// it counted that line's loss in its `owed`: the host's plain lines and every `p ` line, not the
+/// sender's own `g ` lines (see `guest_line_prefix`).
+fn shown_as_partner(line: &str, sender: u8, owners: &OwnerBook, shared: bool) -> bool {
+    if !line.starts_with("p ") {
+        return true;
+    }
+    match owners.get(line) {
+        Some(o) if o == sender => false,
+        Some(ORPHAN) => true,
+        _ => !shared,
+    }
+}
+
+/// Split the refund vanilla gives "the partner" (one total, `gift`) for guest builds the host's
+/// own edit removed (T-27): over every removed guest line by what it lost (`split_weights`). The
+/// share of a line whose builder is an active guest goes to that guest; a departed or unknown
+/// builder's share goes to nobody, except that with no builder known at all and one guest, that
+/// guest gets it all (vanilla 2P, a restored save). Returns (guest, fraction of the total).
+pub fn host_refund_shares(removed: &[(String, Option<u8>)], added: &[String], guests: &[u8]) -> Vec<(u8, f64)> {
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    if guests.len() == 1 && removed.iter().all(|(_, o)| o.is_none()) {
+        return vec![(guests[0], 1.0)];
+    }
+    let lines: Vec<String> = removed.iter().map(|(l, _)| l.clone()).collect();
+    let idx: Vec<usize> = (0..lines.len()).collect();
+    let w = split_weights(&lines, added, &idx);
+    let total: f64 = w.iter().sum();
+    let mut out: Vec<(u8, f64)> = Vec::new();
+    for ((_, o), wi) in removed.iter().zip(&w) {
+        let Some(o) = o.filter(|o| guests.contains(o)) else { continue };
+        match out.iter_mut().find(|(p, _)| *p == o) {
+            Some(e) => e.1 += wi / total,
+            None => out.push((o, wi / total)),
+        }
+    }
+    out
+}
+
 /// Work out what one edit from `sender` moves between wallets (T2-11, T2-16).
-/// - `owed` from a cut of other guests' builds goes to those guests by the number of cut lines;
-///   the host keeps the share of its own lines in `owed`, a departed builder's share is dropped.
+/// - `owed` (what vanilla on the sender counted for the partner lines its edit cut or removed)
+///   is split over exactly those lines, by what each lost (review finding 3): another guest's
+///   share goes to that guest, the host keeps the share of its own lines (and of lines nobody
+///   knows the builder of), a departed builder's share is dropped.
 /// - In shared mode a sale of another guest's build refunds the builder: the seller's own refund
 ///   (its money rise minus the gift it took plus the reprice it paid since its last edit) is
 ///   charged back and given to the builders. If that refund cannot be told apart (no known base,
@@ -631,20 +748,26 @@ pub fn decide_edit(
         None => out.push((o, v)),
     };
     if let Some(owed) = info.owed.filter(|v| *v > 0.0) {
-        let n = info.removed.len().max(1) as f32;
-        let each = owed / n;
+        let counted: Vec<usize> =
+            (0..info.removed.len()).filter(|&i| shown_as_partner(&info.removed[i], sender, owners, shared)).collect();
+        if counted.is_empty() {
+            // Nothing here vanilla can have counted (texts that did not match): the host keeps it.
+            return EditDecision::Plain;
+        }
+        let w = split_weights(&info.removed, &info.added, &counted);
+        let total: f64 = w.iter().sum();
         let mut credit = Vec::new();
-        let mut host_lines = 0usize;
-        for l in &info.removed {
-            match owner_of(l) {
-                o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), each),
+        let mut host_share = 0.0f32;
+        for (&i, wi) in counted.iter().zip(&w) {
+            let share = (f64::from(owed) * wi / total) as f32;
+            match owner_of(&info.removed[i]) {
+                o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), share),
                 // Not in the book: the host's own line (or one nobody knows the builder of).
-                None => host_lines += 1,
-                // The cutter's own line or a departed player's: nobody is owed for it.
+                None => host_share += share,
+                // A departed player's line: nobody is owed for it.
                 Some(_) => {}
             }
         }
-        let host_share = each * host_lines as f32;
         let text = if host_share > 0.0 { set_owed(text, host_share) } else { strip_owed(text) };
         return EditDecision::Move { transfer: Transfer { seq, charge: None, credit }, text: Some(text) };
     }
@@ -733,20 +856,86 @@ pub fn host_change_lists(
 
 /// The base an open batch is measured from after the host's change (`host_before` ->
 /// `host_after`, from `host_change_lists`, with `owners` already updated for it): the lines the
-/// host removed leave it, so they are not the sender's. A line the host's change brought in joins
-/// only when the book knows its builder (a guest line the host reshaped); one with no builder is
-/// left for the batch, and a line kept out once stays out on later ticks.
+/// host removed leave it, so they are not the sender's. A line the host's change brought in
+/// joins when the book knows its builder (a guest line the host reshaped), or when it is a piece
+/// of a line the host's change removed (same kind, shared corner numbers): a cut of two builders'
+/// lines leaves pieces nobody is known to own, and they are the host's change, not the sender's
+/// (review finding 5). Any other new line with no builder is left for the batch (one of its
+/// queued lines whose text did not match), and a line kept out once stays out on later ticks.
 pub fn batch_base_after_host_tick(
     old_base: &[String],
     host_before: &[String],
     host_after: &[String],
     owners: &OwnerBook,
 ) -> Vec<String> {
+    let host_removed: Vec<&String> = host_before.iter().filter(|l| !host_after.contains(l)).collect();
+    let piece_of_removed =
+        |l: &String| host_removed.iter().any(|r| line_kind(r) == line_kind(l) && similarity(r, l) > 0);
     host_after
         .iter()
-        .filter(|l| if host_before.contains(l) { old_base.contains(l) } else { owners.get(l).is_some() })
+        .filter(|l| {
+            if host_before.contains(l) {
+                old_base.contains(l)
+            } else {
+                owners.get(l).is_some() || piece_of_removed(l)
+            }
+        })
         .cloned()
         .collect()
+}
+
+/// Replace the `money = ` value of an edit text.
+pub fn set_money(text: &str, money: f32) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    for line in text.lines() {
+        if value_of(line, "money").is_some() {
+            out.push_str(&format!("money = {}\n", money_to_text(money)));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// What to add to a guest's edit money, said for `guest_n` players, to have it for the host's
+/// `host_n` (review finding 2). `cash_for(n)` = the stage-cash term of a guest's money for `n`
+/// players (vanilla's `calc_stage_money(grant share for n, 1.0)`); the rest of the money is the
+/// same in both counts. Nothing when either count is not known.
+pub fn frame_offset(host_n: Option<usize>, guest_n: Option<usize>, cash_for: &dyn Fn(usize) -> f32) -> f32 {
+    match (host_n, guest_n) {
+        (Some(h), Some(g)) if h != g => cash_for(h) - cash_for(g),
+        _ => 0.0,
+    }
+}
+
+/// Which of a guest's planning values a money move changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoneyField {
+    Gift,
+    Reprice,
+}
+
+/// The money moves of a finished batch's accepted transfers, for the guests in the game. When the
+/// sender left before the batch finished (`sender_present` false), its slot may already hold a
+/// newcomer: nothing is charged there (review finding 4). Refunds owed to other guests for their
+/// builds the sender's edits removed still stand; the board kept those edits.
+pub fn batch_money_moves(transfers: &[Transfer], sender: u8, sender_present: bool, guests: &[u8]) -> Vec<(u8, MoneyField, f32)> {
+    let mut out = Vec::new();
+    for t in transfers {
+        if let Some((p, amt)) = t.charge
+            && guests.contains(&p)
+            && (sender_present || p != sender)
+        {
+            out.push((p, MoneyField::Reprice, amt));
+        }
+        for &(o, amt) in &t.credit {
+            if o != HOST && guests.contains(&o) && (sender_present || o != sender) {
+                out.push((o, MoneyField::Gift, amt));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1081,6 +1270,172 @@ mod tests {
         assert!(base2.is_empty());
         owners.apply_change(&base, &lines(&[ZA]), 1);
         assert_eq!(owners.get(ZA), Some(1));
+    }
+
+    // 100 x 100 zone of player 1; the cut leaves the lower 100 x 80 piece (lost 2000).
+    const A_BIG: &str = "p zone = 4 1000.5 1000.5 1100.5 1000.5 1100.5 1100.5 1000.5 1100.5 1 1 1 1";
+    const A_PIECE: &str = "p zone = 4 1000.5 1000.5 1100.5 1000.5 1100.5 1080.5 1000.5 1080.5 1 1 1 1";
+    // 40 x 25 zone of player 2, removed whole (lost 1000).
+    const B_SMALL: &str = "p zone = 4 2000.25 2000.25 2040.25 2000.25 2040.25 2025.25 2000.25 2025.25 1 1 1 1";
+    // 40 x 25 zone of a player who left (lost 1000).
+    const GONE: &str = "p zone = 4 3000.75 3000.75 3040.75 3000.75 3040.75 3025.75 3000.75 3025.75 1 1 1 1";
+    // The cutter's (player 3's) own zone, removed too, and its new zone.
+    const C_OWN: &str = "p zone = 4 4000.125 4000.125 4010.125 4000.125 4010.125 4010.125 4000.125 4010.125 1 1 1 1";
+    const C_NEW: &str = "p zone = 4 5000.625 5000.625 5300.625 5000.625 5300.625 5300.625 5000.625 5300.625 1 1 1 1";
+
+    fn cut_book() -> OwnerBook {
+        let mut b = OwnerBook::default();
+        b.set(A_BIG, 1);
+        b.set(B_SMALL, 2);
+        b.set(GONE, ORPHAN);
+        b.set(C_OWN, 3);
+        b
+    }
+
+    #[test]
+    fn line_sizes_from_text() {
+        assert_eq!(line_size(A_BIG), Some(10_000.0));
+        assert_eq!(line_size(A_PIECE), Some(8_000.0));
+        assert_eq!(line_size("zone = 3 0.0 0.0 4.0 0.0 0.0 3.0 1 1 1"), Some(6.0)); // host line, no `p `
+        assert_eq!(line_size(GB), Some(1.0));
+        assert_eq!(line_size("p wall = 1 2 3 4"), None);
+        assert_eq!(line_size("p zone = 9 1 2"), None);
+        let lost = lost_sizes(&lines(&[A_BIG, B_SMALL]), &lines(&[A_PIECE, C_NEW]));
+        assert_eq!(lost, vec![Some(2_000.0), Some(1_000.0)]);
+    }
+
+    #[test]
+    fn owed_is_split_by_what_each_counted_line_lost() {
+        // Review finding 3: player 3's zone cuts A's zone, removes B's and a departed player's
+        // zone, and replaces its own zone. Vanilla on player 3 counted A, B and the departed
+        // player's lines (shown as its partner's), not its own: owed 40 = 2000 + 1000 + 1000 lost.
+        let b = cut_book();
+        let text = format!(
+            "money = 1\n- {A_BIG}\n- {B_SMALL}\n- {GONE}\n- {C_OWN}\n+ {A_PIECE}\n+ {C_NEW}\nowed = {}\n",
+            money_to_text(40.0)
+        );
+        let e = parse_edit_text(&text);
+        match decide_edit(11, 3, &e, &text, &b, SaleBase::default(), false) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert_eq!(transfer.credit, vec![(1, 20.0), (2, 10.0)]); // the departed share (10) goes to nobody
+                assert!(!t.contains("owed")); // no host line was cut
+            }
+            d => panic!("{d:?}"),
+        }
+        // Mixed kinds cannot be compared: one share per counted line, never the cutter's own.
+        let text = format!("money = 1\n- {A_BIG}\n- {C_OWN}\n- p wall = 1 2 3 4\nowed = {}\n", money_to_text(30.0));
+        let e = parse_edit_text(&text);
+        match decide_edit(12, 3, &e, &text, &b, SaleBase::default(), false) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert_eq!(transfer.credit, vec![(1, 15.0)]);
+                assert!(t.contains(&format!("owed = {}", money_to_text(15.0)))); // the unknown wall's share stays with the host
+            }
+            d => panic!("{d:?}"),
+        }
+        // Shared mode: other guests' lines are shown to the cutter as its own, so vanilla did not
+        // count them; the owed is the host's.
+        let host_zone = "zone = 4 6000.5 6000.5 6010.5 6000.5 6010.5 6010.5 6000.5 6010.5 1 1 1 1";
+        let text = format!("money = 1\n- {A_BIG}\n- {host_zone}\nowed = {}\n", money_to_text(8.0));
+        let e = parse_edit_text(&text);
+        match decide_edit(13, 3, &e, &text, &b, base(100.0), true) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert!(transfer.credit.is_empty());
+                assert!(t.contains(&format!("owed = {}", money_to_text(8.0))));
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn host_tick_refund_split_by_value_over_every_removed_guest_line() {
+        // T-27: the host's edit cut A's zone and removed B's and a departed player's zone; vanilla
+        // gave one total. A lost 2000, B 1000, the departed player 1000.
+        let removed = vec![
+            (A_BIG.to_string(), Some(1)),
+            (B_SMALL.to_string(), Some(2)),
+            (GONE.to_string(), Some(ORPHAN)),
+        ];
+        let shares = host_refund_shares(&removed, &lines(&[A_PIECE]), &[1, 2]);
+        assert_eq!(shares, vec![(1, 0.5), (2, 0.25)]);
+        // Two lines of one guest and one of another: by value (10000 + 1000 vs 1000), not one
+        // equal share per line (the old split gave player 1 two thirds).
+        let removed = vec![
+            (A_BIG.to_string(), Some(1)),
+            (B_SMALL.to_string(), Some(1)),
+            (GONE.to_string(), Some(2)),
+        ];
+        let s = host_refund_shares(&removed, &[], &[1, 2]);
+        assert_eq!(s.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert!((s[0].1 - 11.0 / 12.0).abs() < 1e-9 && (s[1].1 - 1.0 / 12.0).abs() < 1e-9);
+        // Unknown builder, one guest: vanilla 2P gives it all to that guest.
+        let removed = vec![(A_BIG.to_string(), None)];
+        assert_eq!(host_refund_shares(&removed, &[], &[2]), vec![(2, 1.0)]);
+        assert!(host_refund_shares(&removed, &[], &[1, 2]).is_empty());
+        // A kind with no size: equal shares.
+        let removed = vec![("p wall = 1 2 3 4".to_string(), Some(1)), (B_SMALL.to_string(), Some(2))];
+        assert_eq!(host_refund_shares(&removed, &[], &[1, 2]), vec![(1, 0.5), (2, 0.5)]);
+    }
+
+    #[test]
+    fn host_cut_of_two_builders_during_open_batch_is_not_the_senders() {
+        // Review finding 5: player 3's batch is open; the host's edit cuts A's zone in two and
+        // removes B's zone. One piece pairs with A's zone; the other has two builders' lines
+        // removed beside it, so the book knows no builder for it.
+        let mut owners = book();
+        let p1 = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11070.100 11500.200 1 1 1";
+        let p2 = "p zone = 3 11135.242 11452.659 11080.300 11470.400 11090.500 11460.600 1 1 1";
+        let base = lines(&[ZA, ZB]);
+        let tick_after = lines(&[p1, p2, ZB_NEW]);
+        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[ZB_NEW]), &[]);
+        let removed = owners.apply_change(&hb, &ha, HOST);
+        assert_eq!(removed.len(), 2);
+        assert_eq!((owners.get(p1), owners.get(p2)), (Some(1), None));
+        let base = batch_base_after_host_tick(&base, &hb, &ha, &owners);
+        assert_eq!(base, lines(&[p1, p2])); // the host's unowned piece is in the batch's base
+        // The batch finishes: only the sender's queued zone is its change.
+        let removed = owners.apply_change(&base, &tick_after, 3);
+        assert!(removed.is_empty());
+        assert_eq!(owners.get(ZB_NEW), Some(3));
+        assert_eq!(owners.get(p2), None); // still nobody's, not the sender's
+        // Before the fix the piece was left out of the base and became the sender's.
+        let mut old = book();
+        old.apply_change(&hb, &ha, HOST);
+        old.apply_change(&lines(&[p1]), &tick_after, 3);
+        assert_eq!(old.get(p2), Some(3));
+    }
+
+    #[test]
+    fn orphaned_batch_moves_nothing_to_the_senders_slot() {
+        // Review finding 4: player 3 sold A's build (shared) and cut B's zone, then left; a
+        // newcomer has slot 3 before the batch finished.
+        let t = vec![
+            Transfer { seq: 1, charge: Some((3, 50.0)), credit: vec![(1, 50.0)] },
+            Transfer { seq: 2, charge: None, credit: vec![(2, 10.0), (HOST, 4.0)] },
+        ];
+        let guests = [1, 2, 3];
+        assert_eq!(
+            batch_money_moves(&t, 3, false, &guests),
+            vec![(1, MoneyField::Gift, 50.0), (2, MoneyField::Gift, 10.0)]
+        );
+        assert_eq!(
+            batch_money_moves(&t, 3, true, &guests),
+            vec![(3, MoneyField::Reprice, 50.0), (1, MoneyField::Gift, 50.0), (2, MoneyField::Gift, 10.0)]
+        );
+        // A guest who left gets nothing either way.
+        assert_eq!(batch_money_moves(&t, 3, true, &[3]), vec![(3, MoneyField::Reprice, 50.0)]);
+    }
+
+    #[test]
+    fn money_frames_move_an_edit_into_the_hosts_count() {
+        let cash_for = |n: usize| 1200.0 / n as f32;
+        assert_eq!(frame_offset(Some(3), Some(4), &cash_for), 100.0);
+        assert_eq!(frame_offset(Some(3), Some(3), &cash_for), 0.0);
+        assert_eq!(frame_offset(Some(3), None, &cash_for), 0.0);
+        assert_eq!(frame_offset(None, Some(4), &cash_for), 0.0);
+        let t = format!("money = {}\nitem = 0 0\n+ {GB}\n", money_to_text(5.0));
+        let out = set_money(&t, 105.0);
+        assert_eq!(parse_edit_text(&out).money, Some(105.0));
+        assert!(out.contains(&format!("+ {GB}\n")));
     }
 
     #[test]

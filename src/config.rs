@@ -88,6 +88,13 @@ pub struct ModConfig {
     /// arrived for this long is treated as gone (0 = off). Catches a frozen or silently dropped
     /// player that TCP keepalive misses because the other side keeps sending.
     pub battle_stall_timeout_ms: u32,
+    /// During a battle: a player that has not sealed any tick of it yet is still loading it. It
+    /// is not held to `battle_stall_timeout_ms`, only to this (0 = wait as long as it takes; its
+    /// connection dropping still ends the wait). Review finding 13.
+    pub battle_load_timeout_ms: u32,
+    /// Host: a connection that took a player slot and has not said Hello after this long is
+    /// dropped, so a stuck join does not keep the slot (0 = never). Review finding 7.
+    pub hello_timeout_ms: u32,
 }
 
 impl Default for ModConfig {
@@ -116,6 +123,8 @@ impl Default for ModConfig {
             keepalive_idle_ms: 5000,
             keepalive_interval_ms: 1000,
             battle_stall_timeout_ms: 30_000,
+            battle_load_timeout_ms: 0,
+            hello_timeout_ms: 120_000,
         }
     }
 }
@@ -188,6 +197,12 @@ keepalive_interval_ms = 1000
 # During a battle, a player everyone is waiting on who has sent nothing for this many ms is
 # treated as having left, so the others can play on (direct and Steam co-op). 0 turns it off.
 battle_stall_timeout_ms = 30000
+# A player still loading the battle (nothing of it sent yet) is waited for this many ms before it
+# is treated as having left. 0 = wait as long as it takes (a dropped connection still counts).
+battle_load_timeout_ms = 0
+# Host: a connection that has not finished joining (no Hello from its game) after this many ms is
+# dropped, so it does not keep a player slot. 0 = never.
+hello_timeout_ms = 120000
 
 [debug]
 # Write a diagnostic log to mods/logs/zar-more-players-<pid>.log (the newest 10 are kept)
@@ -317,6 +332,16 @@ impl ModConfig {
                         cfg.battle_stall_timeout_ms = if n == 0 { 0 } else { n.clamp(5_000, 600_000) };
                     }
                 }
+                ("network", "battle_load_timeout_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.battle_load_timeout_ms = if n == 0 { 0 } else { n.clamp(30_000, 3_600_000) };
+                    }
+                }
+                ("network", "hello_timeout_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hello_timeout_ms = if n == 0 { 0 } else { n.clamp(10_000, 3_600_000) };
+                    }
+                }
                 ("network", "keepalive_interval_ms") => {
                     if let Ok(n) = val.parse::<u32>() {
                         cfg.keepalive_interval_ms = n.clamp(100, 60_000);
@@ -394,5 +419,20 @@ carry_share = keep_all
         let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
         assert_eq!(shipped.money_rescale, MoneyRescale::Recompute);
         assert_eq!(shipped.carry_share, CarryShare::VanillaHalf);
+        assert_eq!((shipped.battle_load_timeout_ms, shipped.hello_timeout_ms), (0, 120_000));
+    }
+
+    #[test]
+    fn load_and_hello_timeouts() {
+        let c = ModConfig::parse("[network]
+battle_load_timeout_ms = 90000
+hello_timeout_ms = 0
+");
+        assert_eq!((c.battle_load_timeout_ms, c.hello_timeout_ms), (90_000, 0));
+        let c = ModConfig::parse("[network]
+battle_load_timeout_ms = 5
+hello_timeout_ms = 5
+");
+        assert_eq!((c.battle_load_timeout_ms, c.hello_timeout_ms), (30_000, 10_000));
     }
 }
