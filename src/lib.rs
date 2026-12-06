@@ -1,6 +1,7 @@
 pub mod build_check;
 pub mod charges;
 pub mod config;
+pub mod coop_book;
 pub mod early_init;
 pub mod game;
 pub mod hashbook;
