@@ -1235,12 +1235,23 @@ unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
 // ---------------------------------------------------------------- T-76: away builders' reprice share
 
 /// One side of a bracket around a vanilla own-value credit (T-76, v0.1.5).
+/// Number of live units (entity type 4..=10) in the entity arrays.
+unsafe fn live_unit_count() -> i64 {
+    let n: i64 = unsafe { rd(rva::UNIT_COUNT) };
+    let types = unsafe { *game::ptr_at::<*const u8>(rva::UNIT_TYPES) };
+    if types.is_null() || !(0..=0x100_0000).contains(&n) {
+        return -1;
+    }
+    (0..n as usize).filter(|&i| (4..=10).contains(&unsafe { *types.add(i) })).count() as i64
+}
+
 struct AwaySnap {
     /// `LOCAL_MONEY`.
     money: f32,
     /// `FN_OWN_UNITS_VALUE` with the live (away-hiding) partner index: the number vanilla uses.
     own: f64,
-    /// `UNIT_COUNT`.
+    /// Live units (entity type 4..=10). `UNIT_COUNT` is the entity array length, which a removal
+    /// inside the zone rebuild does not change (v0.1.5 review finding 1).
     units: i64,
     /// Unit value of each parked (away) owner key, from `unit_values_by_builder`.
     parked: Vec<(u8, f32)>,
@@ -1265,7 +1276,7 @@ unsafe fn away_snap(ctx: *mut c_void) -> AwaySnap {
     AwaySnap {
         money: unsafe { rd(rva::LOCAL_MONEY) },
         own: unsafe { own(ctx) },
-        units: unsafe { rd(rva::UNIT_COUNT) },
+        units: unsafe { live_unit_count() },
         parked,
         parked_lines,
     }
@@ -1403,7 +1414,8 @@ unsafe extern "C" fn detour_zone_rebuild(ctx: *mut c_void) {
         );
     }
     let money_delta = f64::from(b1.money) - f64::from(b0.money);
-    unsafe { settle_away_credit("zone rebuild", &b0, &b1, money_delta, b0.units == b1.units, &[]) };
+    let units_same = b0.units >= 0 && b0.units == b1.units;
+    unsafe { settle_away_credit("zone rebuild", &b0, &b1, money_delta, units_same, &[]) };
 }
 
 /// `sub_1403ee1f0(amount, ctx)`, the reprice flash: records the amount when called from the host
@@ -1473,7 +1485,8 @@ unsafe fn coop_away_bracket_close(b0: AwaySnap, ctx: *mut c_void) {
             b1.parked
         );
     }
-    unsafe { settle_away_credit("guest batch credit", &b0, &b1, -paid, true, &excluded) };
+    let units_same = b0.units >= 0 && b0.units == b1.units;
+    unsafe { settle_away_credit("guest batch credit", &b0, &b1, -paid, units_same, &excluded) };
 }
 
 unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {

@@ -435,6 +435,8 @@ pub mod rva {
     /// the ownership check `sub_1403c7fb0` (0x1403c7ffc, 0x1403c7fdc).
     pub const UNIT_POS: usize = 0x71d100;
     pub const UNIT_COUNT: usize = 0x71d2b8; // i64
+    /// Pointer to the entity type bytes (`UNIT_COUNT` entries); a unit is type 4..=10.
+    pub const UNIT_TYPES: usize = 0x71d150;
     /// i64 game state: 1..=2 while a stage is loaded (planning, battle or its results), 0 no
     /// scene, 3 the map editor, 4 the main menu (`players::is_stage_state` has the writers).
     pub const GAME_STATE: usize = 0x7228f0;
