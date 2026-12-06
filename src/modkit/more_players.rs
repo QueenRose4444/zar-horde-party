@@ -55,8 +55,8 @@ pub fn settings() -> Vec<SettingDef> {
 /// values are what `ModConfig::parse` accepts in `[saves]`.
 pub fn saves_settings() -> Vec<SettingDef> {
     vec![
-        row("saves", "player_ids", "Match players by ID", Kind::Choice(parse_choices("on=ON|off=OFF (JOIN ORDER)")), "on"),
-        row("saves", "unknown_players", "New player in a saved game", Kind::Choice(parse_choices("take_over=TAKES A FREE SLOT|fresh=STARTS FRESH")), "take_over"),
+        row("saves", "player_ids", "Match players by ID", Kind::Choice(parse_choices("on=ON|off=BY JOIN ORDER")), "on"),
+        row("saves", "unknown_players", "New player in a saved game", Kind::Choice(parse_choices("take_over=TAKE OVER|fresh=START FRESH")), "take_over"),
         row(
             "saves",
             "absent_builds",
@@ -68,7 +68,7 @@ pub fn saves_settings() -> Vec<SettingDef> {
             "saves",
             "absent_money",
             "Away players' money",
-            Kind::Choice(parse_choices("wait=WAITS FOR THEM|share_with_team=SHARE WITH TEAM")),
+            Kind::Choice(parse_choices("wait=WAITS FOR THEM|share_with_team=SPLIT TO TEAM")),
             "wait",
         ),
         row("saves", "start_save_solo", "Stage-start save without mod", Kind::Choice(parse_choices("vanilla_2p=HOST'S OWN|fair=WHOLE TEAM")), "vanilla_2p"),

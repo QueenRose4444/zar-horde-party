@@ -287,16 +287,20 @@ impl RecipientVals {
     }
 }
 
-/// Canonical `"p ..."` key for a board line (adds `"p "` to a carried plain line).
+/// Canonical `"p ..."` key for a board line (adds `"p "` to a carried plain line and converts a
+/// Plan `"g ..."` line to `"p ..."`).
 pub fn canonical_p_line(line: &str) -> String {
-    if line.starts_with("p ") {
-        line.to_string()
+    let trimmed = line.trim_end_matches('\r');
+    if let Some(rest) = trimmed.strip_prefix("g ") {
+        format!("p {rest}")
+    } else if trimmed.starts_with("p ") {
+        trimmed.to_string()
     } else {
-        format!("p {line}")
+        format!("p {trimmed}")
     }
 }
 
-/// Extract every board build line from `LAST_BOARD` text in canonical `"p ..."` form.
+/// Extract every board build line from `LAST_BOARD` or Plan text in canonical `"p ..."` form.
 pub fn board_lines_of_text(board: &str) -> Vec<String> {
     board
         .lines()
@@ -315,6 +319,8 @@ pub struct HostChange {
     pub parked_removed: Vec<(String, u8)>,
     /// Parked lines that were upgraded or moved by the host: `(old_line, new_line, parked_owner)`.
     pub parked_updated: Vec<(String, String, u8)>,
+    /// True when the board lines (or owned list) changed during this tick.
+    pub board_changed: bool,
 }
 
 /// Host: which player built each guest-side board line (keyed by the owned-list text, `p ...`).
@@ -363,6 +369,32 @@ impl OwnerBook {
     /// (e.g. a D-24 host-upgraded/moved away build, before or after its owner rejoins).
     pub fn has_board_tracked(&self) -> bool {
         !self.board_tracked.is_empty()
+    }
+
+    /// Effective `before` list for `finish_batch`: includes any `board_tracked` line listed in
+    /// `b_removes` that is missing from `b_before` (vanilla dropped it from `OWNED_LINES` on an
+    /// earlier host upgrade/move) and has now left `board_now`, so `apply_change` sees the removal
+    /// and can preserve ownership on cuts/upgrades in shared mode.
+    pub fn batch_effective_before(
+        &self,
+        b_before: &[String],
+        b_removes: &[String],
+        board_now: &[String],
+    ) -> Vec<String> {
+        let mut out = b_before.to_vec();
+        if self.board_tracked.is_empty() {
+            return out;
+        }
+        for r in b_removes {
+            let canon = canonical_p_line(r);
+            if self.board_tracked.contains(&canon)
+                && !out.contains(&canon)
+                && (board_now.is_empty() || !board_now.contains(&canon))
+            {
+                out.push(canon);
+            }
+        }
+        out
     }
 
     /// True when `line` is tracked against `LAST_BOARD` independently of `OWNED_LINES`.
@@ -587,7 +619,10 @@ impl OwnerBook {
             if !board_after.is_empty() && !self.board_tracked.is_empty() {
                 self.prune_to_board(owned_after, board_after);
             }
-            let mut out = HostChange::default();
+            let mut out = HostChange {
+                board_changed: board_before != board_after || owned_before != owned_after,
+                ..HostChange::default()
+            };
             for (l, o) in removed {
                 if let Some(po) = o.filter(|v| parked_slot(*v).is_some()) {
                     out.parked_removed.push((l, po));
@@ -607,11 +642,13 @@ impl OwnerBook {
         for l in board_after {
             *after_counts.entry(l.as_str()).or_insert(0) += 1;
         }
+        let board_changed = before_counts != after_counts || owned_before != owned_after;
         // Leave lines added by an open guest batch out of `b_added` for parked matching.
         let mut batch_add_counts: HashMap<String, usize> = HashMap::new();
         for l in batch_adds {
             *batch_add_counts.entry(canonical_p_line(l)).or_insert(0) += 1;
         }
+        let batch_add_set: HashSet<String> = batch_add_counts.keys().cloned().collect();
         let mut b_added: Vec<String> = Vec::new();
         let mut seen_before = before_counts.clone();
         for l in board_after {
@@ -645,10 +682,27 @@ impl OwnerBook {
         }
 
         let mut used_added = vec![false; b_added.len()];
-        let mut matched: Vec<Option<usize>> = vec![None; gone_parked.len()];
+        let mut matched: Vec<Option<String>> = vec![None; gone_parked.len()];
 
-        // Pass 1: same kind + shared coordinate/numeric tokens (catches upgrades and zone cuts).
+        // Pass 1a: same kind + same exact position / footprint (catches all unit upgrades and
+        // same-footprint zone edits, even with short coordinates or 0.001 rounding jitter).
         for (gi, (old, _)) in gone_parked.iter().enumerate() {
+            if let Some(ai) = b_added
+                .iter()
+                .enumerate()
+                .find(|&(ai, new)| !used_added[ai] && same_build_place(old, new))
+                .map(|(ai, _)| ai)
+            {
+                used_added[ai] = true;
+                matched[gi] = Some(b_added[ai].clone());
+            }
+        }
+
+        // Pass 1b: same kind + shared coordinate/numeric tokens (catches zone cuts and reshapes).
+        for (gi, (old, _)) in gone_parked.iter().enumerate() {
+            if matched[gi].is_some() {
+                continue;
+            }
             let mut best: Option<(usize, usize)> = None;
             for (ai, new) in b_added.iter().enumerate() {
                 if used_added[ai] || line_kind(new) != line_kind(old) {
@@ -661,7 +715,29 @@ impl OwnerBook {
             }
             if let Some((ai, _)) = best {
                 used_added[ai] = true;
-                matched[gi] = Some(ai);
+                matched[gi] = Some(b_added[ai].clone());
+            }
+        }
+
+        // Pass 1c (belt-and-suspenders): if `LAST_BOARD` was already updated before `snap.board`
+        // was captured (`b_added` empty) and the host did not receive a refund (`allow_move_fallback`),
+        // pair a missing non-zone away unit with an unowned line at the exact same position on
+        // `board_after` (two units cannot share a building anchor).
+        if allow_move_fallback {
+            let mut claimed_existing: HashSet<String> = HashSet::new();
+            for (gi, (old, _)) in gone_parked.iter().enumerate() {
+                if matched[gi].is_some() || base_kind(old) == "zone" {
+                    continue;
+                }
+                if let Some(cand) = board_after.iter().find(|cand| {
+                    !self.map.contains_key(cand.as_str())
+                        && !batch_add_set.contains(cand.as_str())
+                        && !claimed_existing.contains(cand.as_str())
+                        && same_build_place(old, cand)
+                }) {
+                    claimed_existing.insert(cand.clone());
+                    matched[gi] = Some(cand.clone());
+                }
             }
         }
 
@@ -695,12 +771,12 @@ impl OwnerBook {
                 }
                 if let Some((ai, _)) = best {
                     used_added[ai] = true;
-                    matched[gi] = Some(ai);
+                    matched[gi] = Some(b_added[ai].clone());
                 }
             }
         }
 
-        let mut out = HostChange::default();
+        let mut out = HostChange { board_changed, ..HostChange::default() };
         let mut parked_excluded: HashSet<String> = HashSet::new();
         for (l, _) in &kept_parked {
             parked_excluded.insert(l.clone());
@@ -710,8 +786,7 @@ impl OwnerBook {
             self.map.remove(&old);
             self.board_tracked.remove(&old);
             match m {
-                Some(ai) => {
-                    let new = b_added[ai].clone();
+                Some(new) => {
                     parked_excluded.insert(new.clone());
                     // A cut zone that shrank lost area and generated a partial refund.
                     if base_kind(&old) == "zone"
@@ -754,46 +829,191 @@ impl OwnerBook {
     }
 }
 
+/// Maximum host planning ticks a pending away-build refund may wait for its board diff before
+/// expiring as stale (D-24).
+pub const PARKED_REFUND_TTL_TICKS: u8 = 8;
+
+/// Host (D-24): away-build refund captured outside `detour_local_tick` (e.g. `refund_selection` or
+/// confirmed zone deletion), waiting for `finish_host_tick` to see the matching board removal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParkedRefundPending {
+    pub stage: i64,
+    pub amount: f32,
+    pub ticks_left: u8,
+}
+
 /// Record an away-build refund captured by Refund (X) / delete-zone for `stage`, keeping any
 /// already-pending amount for the same stage and discarding stale amounts from older stages.
-pub fn record_parked_refund(pending: &mut Option<(i64, f32)>, stage: i64, amount: f32) {
+pub fn record_parked_refund(pending: &mut Option<ParkedRefundPending>, stage: i64, amount: f32) {
     if amount <= 0.5 {
         return;
     }
     match pending {
-        Some((s, total)) if *s == stage => *total += amount,
-        _ => *pending = Some((stage, amount)),
+        Some(p) if p.stage == stage => {
+            p.amount += amount;
+            p.ticks_left = PARKED_REFUND_TTL_TICKS;
+        }
+        _ => {
+            *pending = Some(ParkedRefundPending {
+                stage,
+                amount,
+                ticks_left: PARKED_REFUND_TTL_TICKS,
+            });
+        }
     }
 }
 
 /// Resolve the away-build refund amount to split when `dg == 0` in `finish_host_tick` (D-24).
 ///
-/// - Discards `pending` if it belongs to an earlier stage (sane expiry at stage end).
-/// - When `parked_removed` is false, leaves `pending` untouched so a board change arriving on a
-///   later tick still sees it.
-/// - When `parked_removed` is true, consumes `pending` if `> 0.5`, else uses `tick_money_delta`
-///   (the current host tick's own `LOCAL_MONEY` rise) if `> 0.5`, else returns `None` (caller logs
-///   and does not split; never falls back to a cross-tick host money diff).
+/// - Clears `pending` whenever `!host_controls` or `pending.stage != stage`.
+/// - When `parked_removed` is false: expires `pending` immediately if `!has_parked` or
+///   `board_changed` (first board diff with no parked removal), else decrements `ticks_left` and
+///   clears once it reaches zero.
+/// - When `parked_removed` is true: consumes `pending` and returns `Some(from_pending)` if
+///   `from_pending > 0.5` (never capped by `tick_money_delta`, which measures a different
+///   interval), else uses `tick_money_delta` if `> 0.5`, else returns `None`.
 pub fn resolve_parked_refund(
-    pending: &mut Option<(i64, f32)>,
+    pending: &mut Option<ParkedRefundPending>,
     stage: i64,
+    host_controls: bool,
+    has_parked: bool,
+    board_changed: bool,
     parked_removed: bool,
     tick_money_delta: f32,
 ) -> Option<f32> {
-    if pending.is_some_and(|(s, _)| s != stage) {
+    if !host_controls || pending.is_some_and(|p| p.stage != stage) {
         *pending = None;
     }
-    if !parked_removed {
+    if !host_controls {
         return None;
     }
-    let from_pending = pending.take().map_or(0.0, |(_, a)| a);
+    if !parked_removed {
+        if !has_parked || board_changed {
+            *pending = None;
+        } else if let Some(p) = pending.as_mut() {
+            if p.ticks_left <= 1 {
+                *pending = None;
+            } else {
+                p.ticks_left -= 1;
+            }
+        }
+        return None;
+    }
+    let from_pending = pending.take().map_or(0.0, |p| p.amount);
     if from_pending > 0.5 {
-        // A stale pending amount must never split more than this tick actually refunded.
-        Some(if tick_money_delta > 0.5 { from_pending.min(tick_money_delta) } else { from_pending })
+        Some(from_pending)
     } else if tick_money_delta > 0.5 {
         Some(tick_money_delta)
     } else {
         None
+    }
+}
+
+/// Host (D-24, B3): armed when `FN_CONFIRM_DELETE_ZONES` opens the "Refund this safe zone?"
+/// confirmation dialog for a selection containing at least one away (parked) player's zone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingZoneConfirm {
+    pub stage: i64,
+    pub last_money: f32,
+    /// `ZONES_LEN` when the confirmation dialog opened; once it drops, `last_money` is frozen so a
+    /// 1-frame lag before `LAST_BOARD` updates cannot overwrite the pre-refund baseline.
+    pub zones_len: i64,
+    /// Canonical `"p zone = ..."` lines of the away zones in the confirm dialog.
+    pub parked_lines: Vec<String>,
+    /// Share of the confirmed zone refund belonging to away zones (`0.0..=1.0`).
+    pub parked_fraction: f64,
+    /// Once `zones_len` drops, remaining host ticks to wait for `parked_removed` before expiring.
+    pub deleted_ticks_left: u8,
+}
+
+/// Share of a mixed host + away zone confirmation refund belonging to the away zones (area-weighted
+/// when areas are known, falling back to zone counts; `1.0` when no host zone is selected).
+pub fn zone_confirm_fraction(parked_count: usize, host_count: usize, parked_area: f64, host_area: f64) -> f64 {
+    if parked_count == 0 {
+        return 0.0;
+    }
+    if host_count == 0 {
+        return 1.0;
+    }
+    if parked_area > 0.0 && host_area > 0.0 {
+        parked_area / (parked_area + host_area)
+    } else {
+        parked_count as f64 / (parked_count + host_count) as f64
+    }
+}
+
+/// Maintain or resolve `PendingZoneConfirm` on each host planning tick (D-24, B3).
+///
+/// - Clears immediately when `!host_controls` or `stage` changed.
+/// - When `parked_removed` contains a canonical line from `parked_lines`, consumes the pending
+///   confirm and returns `Some((money_now - last_money) * parked_fraction)` if `> 0.5`.
+/// - While the zone is still present (`zones_len_now >= c.zones_len`): clears if `!has_parked` or
+///   `board_changed` (dialog was dismissed and another board edit happened), else refreshes
+///   `last_money = money_now` so unrelated money changes while the dialog is open are ignored.
+/// - Once `zones_len_now < c.zones_len` (YES deleted the zone, waiting for the board diff): keeps
+///   `last_money` frozen for up to `PARKED_REFUND_TTL_TICKS` ticks.
+pub fn resolve_zone_confirm(
+    pending: &mut Option<PendingZoneConfirm>,
+    stage: i64,
+    host_controls: bool,
+    has_parked: bool,
+    board_changed: bool,
+    parked_removed: &[(String, u8)],
+    money_now: f32,
+    zones_len_now: i64,
+) -> Option<f32> {
+    let c = pending.as_mut()?;
+    if !host_controls || c.stage != stage {
+        *pending = None;
+        return None;
+    }
+    let matched_removed = parked_removed
+        .iter()
+        .any(|(l, _)| c.parked_lines.iter().any(|pl| pl == l));
+    if matched_removed {
+        let delta = (money_now - c.last_money).max(0.0);
+        let frac = c.parked_fraction.clamp(0.0, 1.0);
+        *pending = None;
+        let refund = (f64::from(delta) * frac) as f32;
+        return (refund > 0.5).then_some(refund);
+    }
+    if !has_parked {
+        *pending = None;
+        return None;
+    }
+    if zones_len_now < c.zones_len {
+        // Zone was deleted by YES; wait a few ticks for its board diff without moving `last_money`.
+        if c.deleted_ticks_left <= 1 {
+            *pending = None;
+        } else {
+            c.deleted_ticks_left -= 1;
+        }
+        return None;
+    }
+    if board_changed {
+        *pending = None;
+        return None;
+    }
+    c.last_money = money_now;
+    None
+}
+
+/// True when two board lines represent the same build kind at the same map position/footprint
+/// (unit coordinates or zone corners within 0.05), e.g. an upgrade of a garrison or turret.
+fn same_build_place(old: &str, new: &str) -> bool {
+    if line_kind(old) != line_kind(new) {
+        return false;
+    }
+    if base_kind(old) == "zone" {
+        match (crate::players::zone_points(old), crate::players::zone_points(new)) {
+            (Some(a), Some(b)) => crate::players::same_polygon(&a, &b, 0.05),
+            _ => false,
+        }
+    } else {
+        match (crate::players::unit_point(old), crate::players::unit_point(new)) {
+            (Some((ax, ay)), Some((bx, by))) => (ax - bx).abs() <= 0.05 && (ay - by).abs() <= 0.05,
+            _ => false,
+        }
     }
 }
 
@@ -2288,30 +2508,225 @@ mod tests {
         let mut pending = None;
         // Refund (X) records 240 on stage 3.
         record_parked_refund(&mut pending, 3, 240.0);
-        // Tick 1: board change not seen yet -> pending is KEPT, not dropped.
-        assert_eq!(resolve_parked_refund(&mut pending, 3, false, 0.0), None);
-        assert_eq!(pending, Some((3, 240.0)));
-        // A second away build sold before board diff accumulates on the same stage.
+        // Tick 1 (no board change yet): pending stays alive with TTL decremented.
+        assert_eq!(resolve_parked_refund(&mut pending, 3, true, true, false, false, 0.0), None);
+        assert_eq!(
+            pending,
+            Some(ParkedRefundPending { stage: 3, amount: 240.0, ticks_left: PARKED_REFUND_TTL_TICKS - 1 })
+        );
+        // A second away build sold before board diff accumulates on the same stage and refreshes TTL.
         record_parked_refund(&mut pending, 3, 60.0);
-        assert_eq!(pending, Some((3, 300.0)));
+        assert_eq!(
+            pending,
+            Some(ParkedRefundPending { stage: 3, amount: 300.0, ticks_left: PARKED_REFUND_TTL_TICKS })
+        );
         // Tick 2: board change arrives -> consumes and returns 300.0.
-        assert_eq!(resolve_parked_refund(&mut pending, 3, true, 0.0), Some(300.0));
+        assert_eq!(resolve_parked_refund(&mut pending, 3, true, true, true, true, 0.0), Some(300.0));
         assert_eq!(pending, None);
 
         // Expiry on stage advance: pending from stage 3 is discarded on stage 4.
         record_parked_refund(&mut pending, 3, 200.0);
-        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 0.0), None);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, true, true, 0.0), None);
         assert_eq!(pending, None);
 
         // Same-tick LOCAL_MONEY delta works when pending wasn't set, and unknown refund returns None.
-        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 150.0), Some(150.0));
-        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 0.0), None);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, true, true, 150.0), Some(150.0));
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, true, true, 0.0), None);
 
-        // A stale accumulated pending is capped by the tick's real refund (never over-splits).
+        // Smaller, unrelated tick_money_delta must NOT cut from_pending (they measure different intervals).
         record_parked_refund(&mut pending, 4, 300.0);
-        record_parked_refund(&mut pending, 4, 200.0);
-        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 200.0), Some(200.0));
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, true, true, 50.0), Some(300.0));
         assert_eq!(pending, None);
+
+        // Selling the LAST parked build (has_parked == false after apply_host_change, parked_removed == true)
+        // must still split from_pending.
+        record_parked_refund(&mut pending, 4, 205.2);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, false, true, true, 0.0), Some(205.2));
+        assert_eq!(pending, None);
+
+        // Expiry within one stage:
+        // (a) First board diff with NO parked removal clears pending immediately.
+        record_parked_refund(&mut pending, 4, 180.0);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, true, false, 0.0), None);
+        assert_eq!(pending, None);
+
+        // (b) Idle ticks expire pending after PARKED_REFUND_TTL_TICKS ticks.
+        record_parked_refund(&mut pending, 4, 180.0);
+        for _ in 0..PARKED_REFUND_TTL_TICKS - 1 {
+            assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, false, false, 0.0), None);
+            assert!(pending.is_some());
+        }
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, true, false, false, 0.0), None);
+        assert_eq!(pending, None);
+
+        // (c) Cleared immediately when host_controls is false or no parked builds remain (and none removed).
+        record_parked_refund(&mut pending, 4, 180.0);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, false, true, false, false, 0.0), None);
+        assert_eq!(pending, None);
+        record_parked_refund(&mut pending, 4, 180.0);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, false, false, false, 0.0), None);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn away_zone_confirm_tracks_dialog_and_splits_on_matching_removal() {
+        let away_zone = ZA.to_string();
+        let mut confirm = Some(PendingZoneConfirm {
+            stage: 2,
+            last_money: 5552.70,
+            zones_len: 5,
+            parked_lines: vec![away_zone.clone()],
+            parked_fraction: zone_confirm_fraction(1, 0, 1000.0, 0.0),
+            deleted_ticks_left: PARKED_REFUND_TTL_TICKS,
+        });
+        assert!((confirm.as_ref().unwrap().parked_fraction - 1.0).abs() < 1e-9);
+
+        // While dialog sits open for seconds and unrelated money shifts occur, last_money tracks them.
+        assert_eq!(resolve_zone_confirm(&mut confirm, 2, true, true, false, &[], 5600.00, 5), None);
+        assert_eq!(confirm.as_ref().unwrap().last_money, 5600.00);
+
+        // Host clicks YES: ZONES_LEN drops (5 -> 4) and LOCAL_MONEY rises by +930.37.
+        // Even if the board diff arrives 1 tick later, last_money stays frozen at 5600.00.
+        assert_eq!(resolve_zone_confirm(&mut confirm, 2, true, true, false, &[], 6530.37, 4), None);
+        assert_eq!(confirm.as_ref().unwrap().last_money, 5600.00);
+
+        // Next tick sees the away zone removed in parked_removed -> splits exact 930.37 and clears.
+        let got = resolve_zone_confirm(
+            &mut confirm,
+            2,
+            true,
+            false,
+            true,
+            &[(away_zone.clone(), parked_owner(3))],
+            6530.37,
+            4,
+        );
+        assert!((got.unwrap() - 930.37).abs() < 0.02, "got={got:?}");
+        assert_eq!(confirm, None);
+
+        // Mixed selection (away area 300, host area 100) splits only the 75% away share.
+        let frac = zone_confirm_fraction(1, 1, 300.0, 100.0);
+        assert!((frac - 0.75).abs() < 1e-9);
+        assert!((zone_confirm_fraction(1, 3, 0.0, 0.0) - 0.25).abs() < 1e-9);
+        let mut mixed = Some(PendingZoneConfirm {
+            stage: 2,
+            last_money: 1000.0,
+            zones_len: 4,
+            parked_lines: vec![away_zone.clone()],
+            parked_fraction: frac,
+            deleted_ticks_left: PARKED_REFUND_TTL_TICKS,
+        });
+        let split = resolve_zone_confirm(
+            &mut mixed,
+            2,
+            true,
+            true,
+            true,
+            &[(away_zone.clone(), parked_owner(3))],
+            1400.0,
+            2,
+        );
+        assert!((split.unwrap() - 300.0).abs() < 0.02);
+        assert_eq!(mixed, None);
+
+        // Dialog dismissed and host edits something else (board_changed without removing away_zone): expires.
+        let mut dismissed = Some(PendingZoneConfirm {
+            stage: 2,
+            last_money: 1000.0,
+            zones_len: 4,
+            parked_lines: vec![away_zone],
+            parked_fraction: 1.0,
+            deleted_ticks_left: PARKED_REFUND_TTL_TICKS,
+        });
+        assert_eq!(resolve_zone_confirm(&mut dismissed, 2, true, true, true, &[], 900.0, 4), None);
+        assert_eq!(dismissed, None);
+    }
+
+    #[test]
+    fn host_upgrade_of_away_garrison_stays_parked_and_rejoin_owns_it() {
+        let mut owners = OwnerBook::default();
+        let old = "p garrison = 13707.162 9996.553 1".to_string();
+        let new_up = "p garrison = 13707.162 9996.553 2".to_string();
+        let guest1 = ZB.to_string();
+        owners.set(&old, parked_owner(3));
+        owners.set(&guest1, 1);
+
+        // Real Plan text sent inside FN_PLAN_LOCAL_TICK before LAST_BOARD updates:
+        // upgraded garrison appears as a plain host line (`garrison = ... 2`), guest 1 as `g ...`.
+        let plan_after = format!("money = 1153593344\nitem = 0 0\ngarrison = 13707.162 9996.553 2\ng {}\n", &guest1[2..]);
+        let board_before = vec![old.clone(), guest1.clone()];
+        let board_after = board_lines_of_text(&plan_after);
+        assert_eq!(board_after, vec![new_up.clone(), guest1.clone()]);
+
+        // Host upgrades the away garrison (pays $127.80 -> allow_move_fallback = true).
+        let ch = owners.apply_host_change(
+            &[old.clone(), guest1.clone()],
+            &[guest1.clone()],
+            &board_before,
+            &board_after,
+            &[],
+            true,
+            true,
+        );
+        assert!(ch.parked_removed.is_empty(), "upgrade must not be treated as removal: {ch:?}");
+        assert_eq!(ch.parked_updated, vec![(old.clone(), new_up.clone(), parked_owner(3))]);
+        assert_eq!(owners.get(&new_up), Some(parked_owner(3)));
+        assert!(owners.is_board_tracked(&new_up));
+
+        // Plan rewritten for guest 1 keeps the upgraded garrison as `p ` (away), never plain host!
+        let p_guest1 = rewrite_plan_text(&plan_after, 1, &owners, false, &RecipientVals::default());
+        assert!(p_guest1.contains(&format!("{new_up}\n")), "{p_guest1}");
+        assert!(!p_guest1.contains("\ngarrison = 13707.162 9996.553 2\n"), "{p_guest1}");
+
+        // Short coordinates and 0.001 float jitter also match via Pass 1a same_build_place.
+        let short_old = "p garrison = 50 80 1".to_string();
+        let short_new = "p garrison = 50.001 80 2".to_string();
+        owners.set(&short_old, parked_owner(4));
+        let ch_short = owners.apply_host_change(
+            &[short_old.clone(), guest1.clone()],
+            &[guest1.clone()],
+            &[short_old.clone(), new_up.clone(), guest1.clone()],
+            &[short_new.clone(), new_up.clone(), guest1.clone()],
+            &[],
+            true,
+            false, // even with allow_move_fallback == false, Pass 1a matches exact position
+        );
+        assert!(ch_short.parked_removed.is_empty());
+        assert_eq!(ch_short.parked_updated, vec![(short_old, short_new.clone(), parked_owner(4))]);
+
+        // Belt-and-suspenders Pass 1c: even if board_before already held the upgraded line (b_added empty),
+        // allow_move_fallback == true still pairs the gone parked unit at the exact same position.
+        let t_old = "p turret = 100.000 200.000 1".to_string();
+        let t_new = "p turret = 100.000 200.000 2".to_string();
+        owners.set(&t_old, parked_owner(5));
+        let ch_same = owners.apply_host_change(
+            &[guest1.clone()],
+            &[guest1.clone()],
+            &[t_new.clone(), new_up.clone(), short_new.clone(), guest1.clone()],
+            &[t_new.clone(), new_up.clone(), short_new.clone(), guest1.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(ch_same.parked_removed.is_empty());
+        assert_eq!(ch_same.parked_updated, vec![(t_old, t_new, parked_owner(5))]);
+
+        // On rejoin of slot 3 as player 3:
+        assert_eq!(owners.reassign(parked_owner(3), 3), 1);
+        // 1) Plan sends `g garrison = ... 2` so player 3 can select & refund it.
+        let p_owner = rewrite_plan_text(&plan_after, 3, &owners, false, &RecipientVals::default());
+        assert!(p_owner.contains("g garrison = 13707.162 9996.553 2\n"), "{p_owner}");
+        // 2) Effective vanilla owned lines include `new_up` in `extra` for partner index & touch guard.
+        let (_, extra) = owners.effective_vanilla_owned_lines(&[guest1.clone()], &board_after, true);
+        assert_eq!(extra, vec![new_up.clone()]);
+        // 3) When player 3 sells `new_up`, batch_effective_before exposes it to apply_change.
+        let board_after_sell = vec![guest1.clone()];
+        let eff_before = owners.batch_effective_before(&[guest1.clone()], &[new_up.clone()], &board_after_sell);
+        assert!(eff_before.contains(&new_up));
+        let removed = owners.apply_change(&eff_before, &[guest1.clone()], 3);
+        assert_eq!(removed, vec![(new_up.clone(), Some(3))]);
+        assert_eq!(owners.get(&new_up), None);
+        assert!(!owners.is_board_tracked(&new_up));
     }
 
     #[test]

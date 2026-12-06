@@ -137,7 +137,7 @@ const NON_BOARD_KEYS: [&str; 11] =
 /// A board line (a build), not money or loadout.
 pub fn is_board_line(line: &str) -> bool {
     let Some((key, _)) = line.split_once(" = ") else { return false };
-    let key = key.strip_prefix("p ").unwrap_or(key);
+    let key = key.strip_prefix("p ").or_else(|| key.strip_prefix("g ")).unwrap_or(key);
     !key.is_empty() && !NON_BOARD_KEYS.contains(&key)
 }
 
@@ -202,11 +202,11 @@ pub fn touched_owners(removed: &[&str], me: u8, lookup: &dyn Fn(&str) -> Option<
     count.into_iter().map(|(p, _)| p).collect()
 }
 
-/// The corners of a zone line (`[p ]zone = n x1 y1 .. xn yn flags..`). Walls are 2-point zone
+/// The corners of a zone line (`[p |g ]zone = n x1 y1 .. xn yn flags..`). Walls are 2-point zone
 /// lines (`zone = 2 x1 y1 x2 y2 1 1`), so 2 points count too.
 pub fn zone_points(line: &str) -> Option<Vec<(f32, f32)>> {
     let (key, rest) = line.split_once(" = ")?;
-    if key.strip_prefix("p ").unwrap_or(key) != "zone" {
+    if key.strip_prefix("p ").or_else(|| key.strip_prefix("g ")).unwrap_or(key) != "zone" {
         return None;
     }
     let mut it = rest.split_whitespace();
@@ -238,9 +238,19 @@ pub fn zone_lines(board: &str) -> Vec<(&str, Vec<(f32, f32)>)> {
         .collect()
 }
 
+/// The matching board zone line and its builder over lines from `zone_lines`.
+pub fn zone_line_and_owner_in<'a>(
+    pts: &[(f32, f32)],
+    lines: &[(&'a str, Vec<(f32, f32)>)],
+    lookup: &dyn Fn(&str) -> Option<u8>,
+) -> Option<(&'a str, u8)> {
+    let (l, _) = lines.iter().find(|(_, z)| same_polygon(z, pts, 0.05))?;
+    Some((*l, line_owner(l, lookup)?))
+}
+
 /// `zone_owner` over lines from `zone_lines`.
 pub fn zone_owner_in(pts: &[(f32, f32)], lines: &[(&str, Vec<(f32, f32)>)], lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
-    lines.iter().find(|(_, z)| same_polygon(z, pts, 0.05)).and_then(|(l, _)| line_owner(l, lookup))
+    zone_line_and_owner_in(pts, lines, lookup).map(|(_, o)| o)
 }
 
 /// The board line of a zone whose corners are `pts` (in board coordinates), and its builder.
@@ -248,11 +258,11 @@ pub fn zone_owner(pts: &[(f32, f32)], board: &str, lookup: &dyn Fn(&str) -> Opti
     zone_owner_in(pts, &zone_lines(board), lookup)
 }
 
-/// Where a unit's line puts it (`[p ]<kind> = x y ...`, any build but a zone): its first two
+/// Where a unit's line puts it (`[p |g ]<kind> = x y ...`, any build but a zone): its first two
 /// numbers, in board coordinates.
 pub fn unit_point(line: &str) -> Option<(f32, f32)> {
     let (key, rest) = line.split_once(" = ")?;
-    if key.strip_prefix("p ").unwrap_or(key) == "zone" || !is_board_line(line) {
+    if key.strip_prefix("p ").or_else(|| key.strip_prefix("g ")).unwrap_or(key) == "zone" || !is_board_line(line) {
         return None;
     }
     let mut it = rest.split_whitespace();

@@ -95,6 +95,9 @@ pub mod mod_msg {
     /// Host -> one guest: `[0x8E, u32 serial, f32 delta]`: add `delta` to your planning money (a
     /// provisional save takeover was reclaimed by the slot's owner). Applied once per serial.
     pub const CASH_ADJUST: u8 = 0x8E;
+    /// Host -> guests, when saved slot names change (B4): `[0x8F, count, (slot, name_len, name)...]`
+    /// so guests display `"<Name> (away)"` instead of `"Player N (away)"` on parked builds.
+    pub const AWAY_NAMES: u8 = 0x8F;
 }
 
 /// MOD_HELLO identity block (`[5] = HELLO_IDENTITY_VERSION`): this player's own 128-bit ID for
@@ -216,6 +219,52 @@ pub fn decode_cash_adjust(data: &[u8]) -> Option<(u32, f32)> {
     let serial = u32::from_le_bytes(data[1..5].try_into().ok()?);
     let delta = f32::from_le_bytes(data[5..9].try_into().ok()?);
     (delta.is_finite() && delta.abs() < 1.0e8).then_some((serial, delta))
+}
+
+/// `AWAY_NAMES{count, (slot, name_len, name)...}` (B4: saved slot names for away build labels).
+pub fn encode_away_names(entries: &[(u8, String)]) -> Vec<u8> {
+    let n = entries.len().min(crate::config::MAX_SUPPORTED_PLAYERS);
+    let mut out = Vec::with_capacity(2 + 24 * n);
+    out.push(mod_msg::AWAY_NAMES);
+    out.push(n as u8);
+    for (slot, name) in entries.iter().take(n) {
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let nb = &name.as_bytes()[..end];
+        out.push(*slot);
+        out.push(nb.len() as u8);
+        out.extend_from_slice(nb);
+    }
+    out
+}
+
+/// Decode `AWAY_NAMES`; entries with a slot outside `0..MAX_SUPPORTED_PLAYERS` are dropped.
+pub fn decode_away_names(data: &[u8]) -> Option<Vec<(u8, String)>> {
+    if data.len() < 2 || data[0] != mod_msg::AWAY_NAMES {
+        return None;
+    }
+    let count = data[1] as usize;
+    let mut pos = 2;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let slot = data[pos];
+        let nlen = data[pos + 1] as usize;
+        pos += 2;
+        if pos + nlen > data.len() {
+            return None;
+        }
+        let name = sanitize_name(&String::from_utf8_lossy(&data[pos..pos + nlen]));
+        pos += nlen;
+        if (slot as usize) < crate::config::MAX_SUPPORTED_PLAYERS {
+            out.push((slot, name));
+        }
+    }
+    Some(out)
 }
 
 /// `PLAYER_COLORS{(pid, r, g, b)...}`.
@@ -1051,5 +1100,18 @@ mod tests {
         let dec = decode_mod_hello_identity(&enc).unwrap();
         assert_eq!(dec.name, "Alicecash = 999999!");
         assert!(!dec.name.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn away_names_roundtrip() {
+        let entries = vec![(0u8, "ZAR-P1".to_string()), (3u8, "ZAR-P4".to_string())];
+        let enc = encode_away_names(&entries);
+        assert!(!is_vanilla_packet(&enc));
+        assert_eq!(decode_away_names(&enc), Some(entries));
+        assert_eq!(decode_away_names(&encode_away_names(&[])), Some(vec![]));
+        assert!(decode_away_names(&enc[..enc.len() - 1]).is_none());
+        // Out-of-range slot is dropped; control characters are stripped.
+        let mixed = vec![(9u8, "BadSlot".to_string()), (2u8, "P3\n\r!".to_string())];
+        assert_eq!(decode_away_names(&encode_away_names(&mixed)), Some(vec![(2, "P3!".to_string())]));
     }
 }

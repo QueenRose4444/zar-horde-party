@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use crate::config::{ModConfig, MAX_SUPPORTED_PLAYERS};
 use crate::game::{PlayerStockSnapshot, LOADOUT_BYTES};
 use crate::hashbook::HashBook;
-use crate::plan::{OwnerBook, PlannerSlot, SaleBase, Transfer};
+use crate::plan::{OwnerBook, ParkedRefundPending, PendingZoneConfirm, PlannerSlot, SaleBase, Transfer};
 use crate::protocol::{BattleTable, RosterEntry};
 use std::collections::VecDeque;
 
@@ -201,12 +201,18 @@ impl PeerSlot {
     }
 }
 
-/// Host (F4 / stage terms): a guest whose save-slot assignment is held until planning returns
+/// Host (F4 / B1 / stage terms): a guest whose save-slot assignment is held until planning returns
 /// (joined during battle/results) or until this stage's money terms exist (`wait_for_terms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingSaveJoin {
     pub pid: u8,
     pub wait_for_terms: bool,
+    /// `CAMPAIGN_STAGE` when the join was deferred (B1: if the stage advances before flush, wait
+    /// until the guest loads the new stage and sends its `CASH_REPORT` for that stage).
+    pub joined_stage: i64,
+    /// True when held because the guest joined during battle/results (deferred delivery semantics);
+    /// false when joined in planning and held only because stage money terms were not ready yet.
+    pub from_battle_or_results: bool,
 }
 
 pub struct ModState {
@@ -284,8 +290,13 @@ pub struct ModState {
     pub owner_map_checked_ms: u64,
     /// Host: the colour table changed (a guest's colour arrived, a guest joined): send it out.
     pub colors_dirty: bool,
-    /// Guest: the own colour last sent to the host.
-    pub my_color_sent: Option<crate::config::Rgb>,
+    /// Guest: the own colour pick last sent to the host (`None` = not sent yet, `Some(None)` =
+    /// sent `auto` so colour follows the assigned save slot, `Some(Some(rgb))` = explicit pick).
+    pub my_color_sent: Option<Option<crate::config::Rgb>>,
+    /// Guest (B4): saved slot names synced from the host (`AWAY_NAMES`), for `"<Name> (away)"`.
+    pub away_names: [String; MAX_SUPPORTED_PLAYERS],
+    /// Host (B4): last `AWAY_NAMES` snapshot sent to modded guests.
+    pub away_names_sent: Option<Vec<(u8, String)>>,
     /// Guest: the colour-clash note last told to the player (`my_colour_note`).
     pub colour_note_told: Option<String>,
     /// Guest: its own pick changed after the host's last colour table, so that table's `shown`
@@ -344,17 +355,24 @@ pub struct ModState {
     pub saves: Option<crate::coop_save::SaveSession>,
     /// Guest: the last CASH_REPORT sent to the host (so it is sent only on a change).
     pub cash_report_sent: Option<crate::protocol::CashReport>,
+    /// Guest (B1): the `CAMPAIGN_STAGE` and timestamp (`GetTickCount64` ms) of the last
+    /// `detour_stage_cash` call on this machine, so `guest_cash_report_tick` never reports a new
+    /// stage before stage cash has been computed and settled.
+    pub stage_cash_stage: Option<i64>,
+    pub stage_cash_at_ms: u64,
     /// Host (F15): skip moving `restore_cash` on the single initial continue rescale tick (where
     /// `restore_cash` was already computed for `n_now`), then move it on every later rescale.
     pub skip_next_restore_move: bool,
     /// Host (F4): guests whose save-slot assignment / reclaim / unpark is held until planning
     /// returns (and, when `wait_for_terms` is true, until this stage's money terms are ready).
     pub pending_save_joins: Vec<PendingSaveJoin>,
-    /// Host (D-24): `(CAMPAIGN_STAGE, refund)` added directly to `LOCAL_MONEY` when the host sold
-    /// away players' build(s) in `refund_selection` / `confirm_delete_zones`. Kept across ticks
-    /// for the same stage until its board change is seen in `finish_host_tick`, and expires on
-    /// stage advance / reset / battle start.
-    pub parked_refund_pending: Option<(i64, f32)>,
+    /// Host (D-24): refund added directly to `LOCAL_MONEY` when the host sold away players'
+    /// build(s) outside `detour_local_tick`. Expires after a few host ticks, on the first board
+    /// diff with no parked removal, on `!host_controls`/`!has_parked`, or on stage end.
+    pub parked_refund_pending: Option<ParkedRefundPending>,
+    /// Host (D-24, B3): armed when `FN_CONFIRM_DELETE_ZONES` opens the zone-refund confirm dialog
+    /// for a selection containing an away player's zone.
+    pub pending_zone_confirm: Option<PendingZoneConfirm>,
 }
 
 /// The session is plain vanilla 2-player co-op with an unmodded (or other-version) game: every hook
@@ -410,6 +428,8 @@ impl ModState {
             owner_map_checked_ms: 0,
             colors_dirty: false,
             my_color_sent: None,
+            away_names: std::array::from_fn(|_| String::new()),
+            away_names_sent: None,
             colour_note_told: None,
             colour_pick_unconfirmed: false,
             cursors_changed: false,
@@ -433,9 +453,12 @@ impl ModState {
             departed_sids: Vec::new(),
             saves: None,
             cash_report_sent: None,
+            stage_cash_stage: None,
+            stage_cash_at_ms: 0,
             skip_next_restore_move: false,
             pending_save_joins: Vec::new(),
             parked_refund_pending: None,
+            pending_zone_confirm: None,
         }
     }
 
@@ -471,9 +494,12 @@ impl ModState {
         self.departed_sids.clear();
         self.saves = None;
         self.cash_report_sent = None;
+        self.stage_cash_stage = None;
+        self.stage_cash_at_ms = 0;
         self.skip_next_restore_move = false;
         self.pending_save_joins.clear();
         self.parked_refund_pending = None;
+        self.pending_zone_confirm = None;
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
         // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
         self.roster_display_buf = Vec::new();
@@ -485,6 +511,8 @@ impl ModState {
         self.owner_map_checked_ms = 0;
         self.colors_dirty = false;
         self.my_color_sent = None;
+        self.away_names = std::array::from_fn(|_| String::new());
+        self.away_names_sent = None;
         self.colour_note_told = None;
         self.colour_pick_unconfirmed = false;
         // The Ownership View's builder colours belong to the session that ended (review T-49
@@ -510,6 +538,7 @@ impl ModState {
         self.host_tick_snap = None;
         self.logged_share_skip = false;
         self.parked_refund_pending = None;
+        self.pending_zone_confirm = None;
     }
 
     /// Vanilla's stage reset (`sub_140398670`) cleared its partner slots and edit queue: do the same
@@ -532,6 +561,7 @@ impl ModState {
         self.logged_share_skip = false;
         self.skip_next_restore_move = false;
         self.parked_refund_pending = None;
+        self.pending_zone_confirm = None;
     }
 
     /// True when guest `pid` currently has a deferred save-slot join queued.
@@ -540,15 +570,31 @@ impl ModState {
     }
 
     /// Queue a deferred save-slot join for `pid`. Returns `true` if newly added or updated.
-    pub fn queue_pending_save_join(&mut self, pid: u8, wait_for_terms: bool) -> bool {
+    pub fn queue_pending_save_join(
+        &mut self,
+        pid: u8,
+        wait_for_terms: bool,
+        joined_stage: i64,
+        from_battle_or_results: bool,
+    ) -> bool {
         if let Some(j) = self.pending_save_joins.iter_mut().find(|j| j.pid == pid) {
+            let mut changed = false;
             if wait_for_terms && !j.wait_for_terms {
                 j.wait_for_terms = true;
-                return true;
+                changed = true;
             }
-            return false;
+            if from_battle_or_results && !j.from_battle_or_results {
+                j.from_battle_or_results = true;
+                changed = true;
+            }
+            return changed;
         }
-        self.pending_save_joins.push(PendingSaveJoin { pid, wait_for_terms });
+        self.pending_save_joins.push(PendingSaveJoin {
+            pid,
+            wait_for_terms,
+            joined_stage,
+            from_battle_or_results,
+        });
         true
     }
 
@@ -835,30 +881,60 @@ impl ModState {
 
     /// The name shown for player `pid` (`plan::ORPHAN`: a player who left).
     pub fn name_of(&self, pid: u8) -> String {
-        if let Some(slot) = crate::plan::parked_slot(pid)
-            && let Some(name) = self.saves.as_ref().and_then(|s| s.slot_name(slot))
-        {
-            return format!("{name} (away)");
+        if let Some(slot) = crate::plan::parked_slot(pid) {
+            if let Some(name) = self.saves.as_ref().and_then(|s| s.slot_name(slot)) {
+                return format!("{name} (away)");
+            }
+            if let Some(name) = self.away_names.get(slot as usize).filter(|n| !n.trim().is_empty()) {
+                return format!("{name} (away)");
+            }
         }
         let name = self.peers.get(pid as usize).map(|p| p.name.as_str()).unwrap_or("");
         crate::players::display_name(pid, name)
     }
 
+    /// Host (B4): saved slot names from `st.saves` to broadcast to modded guests (`AWAY_NAMES`).
+    pub fn away_name_entries(&self) -> Vec<(u8, String)> {
+        let Some(s) = self.saves.as_ref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(u8, String)> = s
+            .book
+            .slots
+            .iter()
+            .filter(|r| (r.slot as usize) < MAX_SUPPORTED_PLAYERS && !r.name.trim().is_empty())
+            .map(|r| (r.slot, r.name.clone()))
+            .collect();
+        out.sort_by_key(|(slot, _)| *slot);
+        out
+    }
+
+    /// Slot index whose default colour player `pid` uses when set to `auto`: their assigned save
+    /// slot when a co-op save session is active (so colours follow save slots across continues and
+    /// reclaims, B5), else their session slot `pid`.
+    pub fn effective_color_slot(&self, pid: u8) -> u8 {
+        self.saves.as_ref().and_then(|s| s.slot_of(pid)).unwrap_or(pid)
+    }
+
     /// Player `pid`'s colour on this machine: the one it picked (heard over the network, or this
-    /// machine's own), else its slot's default from this machine's ini.
+    /// machine's own), else its save/session slot's default from this machine's ini.
     pub fn color_of(&self, pid: u8) -> crate::config::Rgb {
         self.peers
             .get(pid as usize)
             .and_then(|p| p.shown.or(p.color))
-            .unwrap_or_else(|| self.local_config.slot_color(pid))
+            .unwrap_or_else(|| self.local_config.slot_color(self.effective_color_slot(pid)))
     }
 
     /// Host: the colour each player wants, in the order clashes are settled: the host first, then
-    /// the guests in the order they joined (`since_ms`, then slot).
+    /// the guests in the order they joined (`since_ms`, then slot). Players set to `auto`
+    /// (`p.color == None`) derive their wanted colour from their save slot (`effective_color_slot`).
     pub fn wanted_colors(&self) -> Vec<(u8, crate::config::Rgb)> {
         let mut guests: Vec<&PeerSlot> = self.peers[1..].iter().filter(|p| Self::is_player(p)).collect();
         guests.sort_by_key(|p| (p.since_ms, p.player_id));
-        let want = |p: &PeerSlot| p.color.unwrap_or_else(|| self.local_config.slot_color(p.player_id));
+        let want = |p: &PeerSlot| {
+            p.color
+                .unwrap_or_else(|| self.local_config.slot_color(self.effective_color_slot(p.player_id)))
+        };
         std::iter::once(&self.peers[0]).chain(guests).map(|p| (p.player_id, want(p))).collect()
     }
 
@@ -1268,5 +1344,54 @@ mod tests {
         assert!(st.peers[1].battle_member);
         assert!(st.clear_ready_all());
         assert!(!st.clear_ready_all());
+    }
+
+    #[test]
+    fn away_names_sync_to_guest_and_colours_follow_save_slots_after_reclaim() {
+        use crate::coop_book::{AssignConfig, Joiner, PlayerId, UnknownPlayers};
+        use crate::coop_save::SaveSession;
+
+        // B4: guest without st.saves shows synced away name instead of "Player 4 (away)".
+        let mut guest = ModState::new(ModConfig::default(), PathBuf::from("."));
+        assert_eq!(guest.name_of(crate::plan::parked_owner(3)), "Player 4 (away)");
+        guest.away_names[3] = "ZAR-P4".into();
+        assert_eq!(guest.name_of(crate::plan::parked_owner(3)), "ZAR-P4 (away)");
+        guest.reset_session();
+        assert_eq!(guest.name_of(crate::plan::parked_owner(3)), "Player 4 (away)");
+
+        // B5: after reclaim, ZAR-P4 (session 4 -> save slot 3) gets slot-4 purple and
+        // ZAR-LATE (session 3 -> displaced to save slot 4) gets slot-5 gold/yellow.
+        let mut host = ModState::new(ModConfig::default(), PathBuf::from("."));
+        for pid in 0..=4usize {
+            host.peers[pid].active = true;
+            host.peers[pid].joined = true;
+            host.peers[pid].since_ms = (pid as u64) * 1000;
+            host.peers[pid].color = None; // everyone on `auto`
+        }
+        let cfg = AssignConfig { player_ids: true, unknown: UnknownPlayers::TakeOver, fresh_cash: 0.0 };
+        let j = |s, id, name: &str| Joiner { session_slot: s, id: Some(PlayerId::Steam(id)), name: name.into(), provisional: false };
+        let mut sess = SaveSession::new("Miami__FL", &j(0, 1, "ZAR-P1"), cfg);
+        sess.add_slot(1, &j(1, 2, "ZAR-P2"), 1);
+        sess.add_slot(2, &j(2, 3, "ZAR-P3"), 2);
+        // Save slot 3 belongs to ZAR-P4; ZAR-LATE provisionally took it at session 3, then ZAR-P4
+        // joined at session 4 and reclaimed save slot 3 while ZAR-LATE got fresh save slot 4.
+        sess.add_slot(4, &j(4, 4, "ZAR-P4"), 3);
+        sess.add_slot(3, &j(3, 5, "ZAR-LATE"), 4);
+        host.saves = Some(sess);
+
+        assert_eq!(host.away_name_entries().iter().find(|(s, _)| *s == 3).map(|(_, n)| n.as_str()), Some("ZAR-P4"));
+        assert!(host.resolve_shown_colors());
+        let purple = host.local_config.slot_color(3);
+        let gold = host.local_config.slot_color(4);
+        assert_ne!(purple, gold);
+        assert_eq!(host.color_of(4), purple, "reclaiming ZAR-P4 must show in save slot 3's purple");
+        assert_eq!(host.color_of(3), gold, "displaced ZAR-LATE must show in save slot 4's gold");
+
+        // An explicit manual colour pick still overrides the save slot default.
+        let cyan = crate::config::PALETTE[5].2;
+        host.peers[3].color = Some(cyan);
+        assert!(host.resolve_shown_colors());
+        assert_eq!(host.color_of(3), cyan);
+        assert_eq!(host.color_of(4), purple);
     }
 }

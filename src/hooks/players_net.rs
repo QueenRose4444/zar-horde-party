@@ -32,16 +32,19 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
             if let Some(entries) = protocol::decode_player_colors(payload) {
                 let mut st = state::lock();
                 if is_host {
-                    // A guest announces only its own colour (the host trusts the transport id).
+                    // A guest announces only its own colour (empty = `auto`, follow assigned slot;
+                    // the host trusts the transport id).
                     let idx = sender_id as usize;
-                    if let Some(&(_, c)) = entries.iter().find(|(pid, _)| *pid == sender_id)
-                        && idx > 0
-                        && idx < MAX_SUPPORTED_PLAYERS
-                        && st.peers[idx].color != Some(c)
-                    {
-                        st.peers[idx].color = Some(c);
-                        st.colors_dirty = true;
-                        mod_log!("Player {sender_id} picked colour {},{},{}.", c.r, c.g, c.b);
+                    if idx > 0 && idx < MAX_SUPPORTED_PLAYERS {
+                        let pick = entries.iter().find(|(pid, _)| *pid == sender_id).map(|&(_, c)| c);
+                        if st.peers[idx].color != pick {
+                            st.peers[idx].color = pick;
+                            st.colors_dirty = true;
+                            match pick {
+                                Some(c) => mod_log!("Player {sender_id} picked colour {},{},{}.", c.r, c.g, c.b),
+                                None => mod_log!("Player {sender_id} switched to auto (slot) colour."),
+                            }
+                        }
                     }
                 } else if sender_id == 0 {
                     // The host's table: the colour each player shows as (clashes settled there,
@@ -96,14 +99,30 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
             }
             true
         }
+        Some(mod_msg::AWAY_NAMES) => {
+            if !is_host
+                && sender_id == 0
+                && let Some(entries) = protocol::decode_away_names(payload)
+            {
+                let mut st = state::lock();
+                st.away_names = std::array::from_fn(|_| String::new());
+                for (slot, name) in entries {
+                    if (slot as usize) < MAX_SUPPORTED_PLAYERS {
+                        st.away_names[slot as usize] = name;
+                    }
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
 
-/// Host: a guest was onboarded; it needs the colour table and the owner map.
+/// Host: a guest was onboarded; it needs the colour table, away slot names, and the owner map.
 pub fn on_guest_onboarded() {
     let mut st = state::lock();
     st.colors_dirty = true;
+    st.away_names_sent = None;
     st.owner_map_digest_sent = None;
     st.owner_map_checked_ms = 0;
 }
@@ -125,11 +144,11 @@ fn any_modded_guest(st: &ModState) -> bool {
 }
 
 unsafe fn host_tick(now: u64) {
-    let (colors, cursors, owners) = {
+    let (colors, away_names, cursors, owners) = {
         let mut st = state::lock();
-        let mine = st.local_config.my_rgb(0);
-        if st.peers[0].color != Some(mine) {
-            st.peers[0].color = Some(mine);
+        let mine = st.local_config.my_color.and_then(|i| crate::config::PALETTE.get(i).map(|p| p.2));
+        if st.peers[0].color != mine {
+            st.peers[0].color = mine;
             st.colors_dirty = true;
         }
         // Two players who want the same colour: the one who joined later shows another.
@@ -141,6 +160,12 @@ unsafe fn host_tick(now: u64) {
         let colors = (st.colors_dirty && modded).then(|| {
             st.colors_dirty = false;
             wrap_envelope(0, 0, &protocol::encode_player_colors(&st.color_table()))
+        });
+
+        let away_entries = st.away_name_entries();
+        let away_names = (modded && st.away_names_sent.as_ref() != Some(&away_entries)).then(|| {
+            st.away_names_sent = Some(away_entries.clone());
+            wrap_envelope(0, 0, &protocol::encode_away_names(&away_entries))
         });
 
         let mut cursors = Vec::new();
@@ -190,10 +215,13 @@ unsafe fn host_tick(now: u64) {
                 owners = Some(wrap_envelope(0, 0, &protocol::encode_owner_map(&entries)));
             }
         }
-        (colors, cursors, owners)
+        (colors, away_names, cursors, owners)
     };
     unsafe {
         if let Some(p) = colors {
+            transport::host_broadcast_raw(&p, None);
+        }
+        if let Some(p) = away_names {
             transport::host_broadcast_raw(&p, None);
         }
         for (pid, p) in cursors {
@@ -213,17 +241,21 @@ unsafe fn guest_tick() {
             return;
         }
         let me = lockstep::local_player_id(&st);
-        let mine = st.local_config.my_rgb(me);
-        st.peers[me as usize].color = Some(mine);
-        if st.my_color_sent == Some(mine) {
+        let pick = st.local_config.my_color.and_then(|i| crate::config::PALETTE.get(i).map(|p| p.2));
+        st.peers[me as usize].color = pick;
+        if st.my_color_sent == Some(pick) {
             return;
         }
         // A pick changed after the first one was sent: until the host's next table, the shown
-        // colour is for the old pick (the very first pick has no note to get wrong).
-        st.colour_pick_unconfirmed = st.my_color_sent.is_some();
-        st.my_color_sent = Some(mine);
-        mod_log!("Sending my colour {},{},{} (slot {me}).", mine.r, mine.g, mine.b);
-        wrap_envelope(me, 0, &protocol::encode_player_colors(&[(me, mine)]))
+        // colour is for the old pick (the very first pick or `auto` has no clash note).
+        st.colour_pick_unconfirmed = st.my_color_sent.is_some() && pick.is_some();
+        st.my_color_sent = Some(pick);
+        let entries: Vec<(u8, crate::config::Rgb)> = pick.into_iter().map(|c| (me, c)).collect();
+        match pick {
+            Some(c) => mod_log!("Sending my colour {},{},{} (slot {me}).", c.r, c.g, c.b),
+            None => mod_log!("Sending my colour auto (slot {me})."),
+        }
+        wrap_envelope(me, 0, &protocol::encode_player_colors(&entries))
     };
     unsafe { transport::guest_send_raw_to_host(&pkt) };
 }

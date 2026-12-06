@@ -201,6 +201,8 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
         // The money may become this cash, for `n` players (review finding 12); a retry calls this
         // too but then puts the battle's starting money back (money_rescale_tick decides).
         st.stage_cash_n = Some(n);
+        st.stage_cash_stage = Some(unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) });
+        st.stage_cash_at_ms = transport::now_ms();
         (g, c, n)
     };
     let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
@@ -361,6 +363,11 @@ unsafe fn money_rescale_live_tick(ctx: *mut c_void) {
         }
         if side == 0 {
             unsafe { crate::hooks::plan_host::guests_cash_moved(guest_delta) };
+            // B3: keep any armed away-zone confirm baseline aligned across a host rescale so the
+            // rescale delta is never mistaken for a zone refund.
+            if let Some(c) = state::lock().pending_zone_confirm.as_mut() {
+                c.last_money += after - before;
+            }
         }
         mod_log!(
             "Player count {n_old} -> {n_now} during planning: stage money rescaled ({:.3} -> {:.3} of the grant), cash {before} -> {after}.",

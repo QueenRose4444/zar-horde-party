@@ -646,6 +646,9 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
         (ids.into_iter().map(|o| st.name_of(o)).collect::<Vec<_>>(), pu, pz, hs)
     };
     let parked_sel = parked_units + parked_zones;
+    if host_ctrl && parked_zones == 0 {
+        state::lock().pending_zone_confirm = None;
+    }
     let track_parked = host_ctrl && parked_sel > 0;
     let money_before = if track_parked { unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) } } else { 0.0 };
     let parked_unit_val_before = if track_parked && parked_units > 0 && host_sel > 0 {
@@ -689,34 +692,57 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
 }
 
 /// Detour for the delete-zone confirm: the selected zones' builders (not this player) as `{name}`.
+/// D-24 / B3: `FN_CONFIRM_DELETE_ZONES` opens the confirmation dialog (it does not delete the zone
+/// yet); arm `pending_zone_confirm` with the selected away zone lines and their area fraction so
+/// when the host clicks YES seconds later, `detour_dispatch` or `finish_host_tick` captures and
+/// splits the refund across the present team.
 unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
     let orig: FnCtx = unsafe { std::mem::transmute(ORIG_CONFIRM_ZONES.load(Ordering::Relaxed)) };
     if !mod_session() {
         unsafe { orig(ctx) };
         return;
     }
+    let host = is_host();
     let host_ctrl = host_controls_absent() && plan_host::in_planning_now();
     let selected = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
-    let owners = unsafe { zone_owners_of(&selected) };
-    let (names, parked_sel, host_sel) = {
+    let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
+    let zlines = players::zone_lines(&board);
+    let own = unsafe { owned_lines() };
+    let (names, parked_sel, host_sel, parked_lines, parked_area, host_area) = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
+        let lookup = owner_lookup(&st, host, &own, me);
         let mut ids: Vec<u8> = Vec::new();
         let mut ps = 0usize;
         let mut hs = 0usize;
-        for o in owners.iter().flatten() {
-            if host_ctrl && plan::parked_slot(*o).is_some() {
+        let mut plines: Vec<String> = Vec::new();
+        let mut p_area = 0.0f64;
+        let mut h_area = 0.0f64;
+        for &z in &selected {
+            let Some((abs, raw)) = (unsafe { zone_corners(z) }) else { continue };
+            let matched = players::zone_line_and_owner_in(&abs, &zlines, &lookup)
+                .or_else(|| players::zone_line_and_owner_in(&raw, &zlines, &lookup));
+            let Some((line, o)) = matched else { continue };
+            let canon = plan::canonical_p_line(line);
+            let area = plan::line_size(&canon).unwrap_or(0.0);
+            if host_ctrl && plan::parked_slot(o).is_some() {
                 ps += 1;
-            } else if *o == me {
+                p_area += area;
+                if !plines.contains(&canon) {
+                    plines.push(canon);
+                }
+            } else if o == me {
                 hs += 1;
-            } else if !ids.contains(o) {
-                ids.push(*o);
+                h_area += area;
+            } else if !ids.contains(&o) {
+                ids.push(o);
             }
         }
-        (ids.into_iter().map(|o| st.name_of(o)).collect::<Vec<_>>(), ps, hs)
+        (ids.into_iter().map(|o| st.name_of(o)).collect::<Vec<_>>(), ps, hs, plines, p_area, h_area)
     };
     let track_parked = host_ctrl && parked_sel > 0;
     let money_before = if track_parked { unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) } } else { 0.0 };
+    let zones_len_before = if track_parked { unsafe { *game::ptr_at::<i64>(rva::ZONES_LEN) } } else { 0 };
     let named = !names.is_empty();
     if named {
         unsafe { ui::begin_name_override(&players::join_names(&names)) };
@@ -728,17 +754,33 @@ unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
     if track_parked {
         let money_after = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
         let delta = (money_after - money_before).max(0.0);
+        let stage = unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
+        let frac = plan::zone_confirm_fraction(parked_sel, host_sel, parked_area, host_area);
         if delta > 0.5 {
-            let parked_part = if host_sel == 0 {
-                delta
-            } else {
-                delta * (parked_sel as f32 / (parked_sel + host_sel) as f32)
-            };
+            let parked_part = (f64::from(delta) * frac) as f32;
             if parked_part > 0.5 {
-                let stage = unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
-                plan::record_parked_refund(&mut state::lock().parked_refund_pending, stage, parked_part);
+                let mut st = state::lock();
+                plan::record_parked_refund(&mut st.parked_refund_pending, stage, parked_part);
+                st.pending_zone_confirm = None;
+            }
+        } else if !parked_lines.is_empty() {
+            let count = parked_lines.len();
+            state::lock().pending_zone_confirm = Some(plan::PendingZoneConfirm {
+                stage,
+                last_money: money_after,
+                zones_len: zones_len_before,
+                parked_lines,
+                parked_fraction: frac,
+                deleted_ticks_left: plan::PARKED_REFUND_TTL_TICKS,
+            });
+            if crate::logger::verbose() {
+                mod_log!(
+                    "Confirm delete zones: armed away-zone refund tracking ({count} zone(s), frac={frac:.3}, zones_len={zones_len_before}, money={money_after:.2})."
+                );
             }
         }
+    } else if host_ctrl {
+        state::lock().pending_zone_confirm = None;
     }
 }
 

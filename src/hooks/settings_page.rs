@@ -43,8 +43,40 @@ unsafe extern "C" fn detour_dispatch(action: u8, ctx: *mut c_void) {
         unsafe { mods_page::on_action(action) };
         return;
     }
+    // D-24 / B3: if an away-zone confirm dialog is armed on the host and this dispatch handles YES
+    // synchronously (dropping ZONES_LEN and raising LOCAL_MONEY), capture the exact refund now.
+    let armed = !crate::state::vanilla_session()
+        && unsafe { *crate::game::ptr_at::<u8>(rva::COOP_PHASE) == 2 && *crate::game::ptr_at::<u8>(rva::COOP_SIDE) == 0 }
+        && crate::state::lock().pending_zone_confirm.is_some();
+    let (zones_before, money_before) = if armed {
+        unsafe {
+            (
+                *crate::game::ptr_at::<i64>(rva::ZONES_LEN),
+                *crate::game::ptr_at::<f32>(rva::LOCAL_MONEY),
+            )
+        }
+    } else {
+        (0, 0.0)
+    };
     let orig: FnDispatch = unsafe { std::mem::transmute(ORIG_DISPATCH.load(Ordering::Relaxed)) };
     unsafe { orig(action, ctx) };
+    if armed {
+        let zones_after = unsafe { *crate::game::ptr_at::<i64>(rva::ZONES_LEN) };
+        let money_after = unsafe { *crate::game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        let delta = (money_after - money_before).max(0.0);
+        if zones_after < zones_before && delta > 0.5 {
+            let cur_stage = unsafe { *crate::game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
+            let mut st = crate::state::lock();
+            if let Some(c) = st.pending_zone_confirm.take()
+                && c.stage == cur_stage
+            {
+                let part = (f64::from(delta) * c.parked_fraction.clamp(0.0, 1.0)) as f32;
+                if part > 0.5 {
+                    crate::plan::record_parked_refund(&mut st.parked_refund_pending, cur_stage, part);
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn detour_draw(ctx: *mut c_void) {

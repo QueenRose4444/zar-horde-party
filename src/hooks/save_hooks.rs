@@ -290,6 +290,7 @@ fn clear_for_stage_advance(st: &mut ModState) {
     }
     st.skip_next_restore_move = false;
     st.parked_refund_pending = None;
+    st.pending_zone_confirm = None;
 }
 
 /// Host, called every coop tick: if `CAMPAIGN_STAGE` advanced in-session (results CONTINUE without
@@ -740,6 +741,8 @@ pub unsafe fn load_if_pending(_ctx: *mut c_void, why: &str) {
             s.sale_base = None;
         }
         st.saves = Some(plan.session.clone());
+        st.colors_dirty = true;
+        st.away_names_sent = None;
         let rescale_note = match (plan.session.source, plan.session.book.resume_kind) {
             (Source::Group | Source::New, _) => "no rescale (no per-player record)".to_string(),
             (_, ResumeKind::Start) => "no rescale (stage-start save: each player gets this stage's money)".to_string(),
@@ -999,7 +1002,9 @@ fn notify_all(text: &str) {
 }
 
 /// Host, called every coop tick: run save-slot assignment for any guests whose join was held
-/// during a battle/results screen (once planning returns) or while waiting for stage terms.
+/// during a battle/results screen (once planning returns — and if the stage advanced across
+/// CONTINUE, once the host has stage terms and the guest has reported its new stage's cash, B1)
+/// or while waiting for stage terms.
 pub unsafe fn flush_pending_joins() {
     if !is_host_coop() || !in_stage() {
         return;
@@ -1008,8 +1013,9 @@ pub unsafe fn flush_pending_joins() {
     if !planning_now {
         return;
     }
+    let cur_stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     let have_terms = terms().is_some();
-    let ready: Vec<u8> = {
+    let ready: Vec<crate::state::PendingSaveJoin> = {
         let mut st = state::lock();
         if st.pending_save_joins.is_empty() {
             return;
@@ -1020,18 +1026,29 @@ pub unsafe fn flush_pending_joins() {
             if !st.peers.get(j.pid as usize).is_some_and(ModState::is_player) {
                 continue;
             }
-            if j.wait_for_terms && !have_terms {
-                keep.push(j);
+            let report_stage = st.peers[j.pid as usize].cash_report.map(|(r, _)| r.stage);
+            if coop_save::deferred_join_ready(j.wait_for_terms, j.joined_stage, cur_stage, have_terms, report_stage) {
+                out.push(j);
             } else {
-                out.push(j.pid);
+                keep.push(j);
             }
         }
         st.pending_save_joins = keep;
         out
     };
-    for pid in ready {
-        mod_log!("Co-op save: planning returned; processing deferred slot join for player {pid}.");
-        unsafe { on_guest_joined_inner(pid, true) };
+    for j in ready {
+        if cur_stage != j.joined_stage {
+            mod_log!(
+                "Co-op save: stage advanced ({} -> {cur_stage}) and player {} loaded it; processing deferred slot join.",
+                j.joined_stage,
+                j.pid
+            );
+        } else if j.wait_for_terms && !j.from_battle_or_results {
+            mod_log!("Co-op save: stage terms ready; processing held slot join for player {}.", j.pid);
+        } else {
+            mod_log!("Co-op save: planning returned; processing deferred slot join for player {}.", j.pid);
+        }
+        unsafe { on_guest_joined_inner(j.pid, j.from_battle_or_results) };
     }
 }
 
@@ -1053,10 +1070,11 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
     // results screen until planning is back (so `CASH_ADJUST` is not dropped and parked slots stay
     // intact across a mid-battle/results save).
     let in_battle_or_results = unsafe { rd::<u8>(rva::COOP_IN_BATTLE) != 0 || rd::<i64>(rva::BATTLE_PHASE) != 0 };
+    let cur_stage_now = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     if in_battle_or_results {
         let mut st = state::lock();
-        if st.queue_pending_save_join(pid, false) {
-            mod_log!("Co-op save: player {pid} joined during battle/results; holding slot assignment until planning returns.");
+        if st.queue_pending_save_join(pid, false, cur_stage_now, true) {
+            mod_log!("Co-op save: player {pid} joined during battle/results (stage {cur_stage_now}); holding slot assignment until planning returns.");
         }
         // On a continued save, vanilla's WHERE carries the whole guest group's summed carry: keep
         // this deferred guest's WHERE at 0.0 so onboarding does not hand them every guest's carry.
@@ -1184,7 +1202,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                     };
                     let Some((new_cash, disp_where_carry)) = displaced_calc else {
                         log.clear();
-                        if st.queue_pending_save_join(pid, true) {
+                        if st.queue_pending_save_join(pid, true, cur_stage_now, deferred) {
                             log.push(format!(
                                 "RECLAIM held: stage terms not ready yet for player {pid} displacing player {dpid}; waiting until terms exist."
                             ));
@@ -1318,6 +1336,9 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
         s.assignment = after;
         s.assignment.absent.retain(|slot| !s.holder.contains_key(slot));
         st.saves = Some(s);
+        // B4 & B5: re-derive and re-send slot colours and away slot names whenever save slots change.
+        st.colors_dirty = true;
+        st.away_names_sent = None;
     }
     // F8: resend Plans to every guest whenever build ownership changed, and refresh partner index (D-24).
     if owners_changed {
@@ -1384,6 +1405,8 @@ pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
     if moved > 0 {
         plan_host::mark_partner_index_dirty();
     }
+    st.colors_dirty = true;
+    st.away_names_sent = None;
     mod_log!(
         "PARK session={pid} slot={slot}: cash {}, carry {carry:.2} (granted={}) for {n} players, {moved} builds kept for them.",
         cash.map_or("unknown (0)".to_string(), |c| format!("{c:.2}")),
@@ -1397,6 +1420,7 @@ pub unsafe fn on_battle_start(members: &[u8]) {
     let log = {
         let mut st = state::lock();
         st.parked_refund_pending = None;
+        st.pending_zone_confirm = None;
         for &m in members {
             if (m as usize) < MAX_SUPPORTED_PLAYERS {
                 st.planners[m as usize].restore_cash = None;
@@ -1422,15 +1446,36 @@ pub fn on_cash_report(pid: u8, r: CashReport) {
 
 // ---------------------------------------------------------------- guest side
 
+/// Guest: when planning was first seen on the current stage (None outside planning). Feeds the
+/// cash-report fallback for a stage whose `stage_cash` call this session never saw.
+fn planning_since(cur_stage: i64, battle_phase: i64, now: u64) -> Option<u64> {
+    static SEEN: Mutex<Option<(i64, u64)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if battle_phase != 0 {
+        *seen = None;
+        return None;
+    }
+    match *seen {
+        Some((s, t)) if s == cur_stage => Some(t),
+        _ => {
+            *seen = Some((cur_stage, now));
+            Some(now)
+        }
+    }
+}
+
 /// Guest, every coop tick: tell the host its own money when it changed (the host otherwise knows
 /// it only from this guest's edits, and a save needs it).
 pub unsafe fn guest_cash_report_tick() {
     if state::vanilla_session() || !in_stage() {
         return;
     }
+    let cur_stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
+    let battle_phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
+    let plan_key_mismatch = unsafe { rd::<u8>(rva::PLAN_KEY_MISMATCH) != 0 };
     let r = unsafe {
         CashReport {
-            stage: rd::<i64>(rva::CAMPAIGN_STAGE) as u32,
+            stage: cur_stage as u32,
             money: rd::<f32>(rva::LOCAL_MONEY),
             battle_start: rd::<f32>(rva::BATTLE_START_MONEY),
             carry: rd::<f32>(rva::CARRY_SAVINGS),
@@ -1439,9 +1484,22 @@ pub unsafe fn guest_cash_report_tick() {
     if !(r.money.is_finite() && r.battle_start.is_finite() && r.carry.is_finite()) {
         return;
     }
+    let now = transport::now_ms();
     let my_id = {
         let mut st = state::lock();
         if st.host_modded != Some(true) || st.cash_report_sent == Some(r) {
+            return;
+        }
+        if !coop_save::guest_cash_report_ready(
+            st.cash_report_sent.map(|c| c.stage),
+            cur_stage,
+            st.stage_cash_stage,
+            st.stage_cash_at_ms,
+            now,
+            battle_phase,
+            plan_key_mismatch,
+            planning_since(cur_stage, battle_phase, now),
+        ) {
             return;
         }
         st.cash_report_sent = Some(r);

@@ -312,6 +312,14 @@ fn wrap_with(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
     lines
 }
 
+/// Width of the value column between `<` and `>` so the longest value label on the tab fits with
+/// padding without colliding with the arrow buttons or the row labels on the left (B6).
+fn value_col_width(min_value_w: f32, max_val_text_w: f32, max_label_text_w: f32, content_w: f32) -> f32 {
+    let want = (max_val_text_w + 2.0 * TEXT_PAD).max(min_value_w);
+    let available = (content_w - max_label_text_w - 2.0 * TEXT_PAD - 2.0 * ARROW_W - 12.0).max(min_value_w);
+    want.min(available)
+}
+
 fn button(x0: f32, y0: f32, x1: f32, y1: f32, action: u8, label: crate::game::OdinSlice<u8>, rgba: [f32; 4], disabled: bool) -> Widget {
     let mut w = ui::blank();
     w.x0 = x0;
@@ -413,9 +421,25 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     let value_of = |key: &str| -> Option<&str> {
         m.settings.iter().position(|d| d.key == key).and_then(|i| pg.values.get(i)).map(String::as_str)
     };
-    let arrow_l = right - ARROW_W - VALUE_W - ARROW_W;
+    let (mut max_val_w, mut max_label_w) = (0.0f32, 0.0f32);
+    for (row, def) in m.settings.iter().enumerate().take(MAX_ROWS) {
+        if matches!(def.kind, Kind::Toggle) {
+            continue;
+        }
+        max_label_w = max_label_w.max(unsafe { ui::text_width(ctx, &def.label) });
+        if let Kind::Choice(choices) = &def.kind {
+            for c in choices {
+                max_val_w = max_val_w.max(unsafe { ui::text_width(ctx, &c.label) });
+            }
+        }
+        if let Some(raw) = pg.values.get(row) {
+            max_val_w = max_val_w.max(unsafe { ui::text_width(ctx, &def.display(raw)) });
+        }
+    }
+    let value_w = value_col_width(VALUE_W, max_val_w, max_label_w, right - left);
+    let arrow_l = right - ARROW_W - value_w - ARROW_W;
     let arrow_r = right - ARROW_W;
-    let value_x = arrow_l + ARROW_W + VALUE_W / 2.0;
+    let value_x = arrow_l + ARROW_W + value_w / 2.0;
     for (row, def) in m.settings.iter().enumerate().take(MAX_ROWS) {
         let Some(raw) = pg.values.get(row).cloned() else { break };
         let active = def.active_when.as_ref().is_none_or(|w| w.matches(value_of(w.key())));
@@ -764,5 +788,33 @@ mod tests {
         let page = [(5, false), (1, false)];
         assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true, true]);
         assert!(fit_notes(&[], 574.0, FOOTER_Y_720).is_empty());
+    }
+
+    #[test]
+    fn value_column_widens_to_fit_long_choice_labels_without_overlap() {
+        // Short values keep the default VALUE_W.
+        assert_eq!(value_col_width(VALUE_W, 120.0, 260.0, 800.0), VALUE_W);
+        // A long choice value widens the column with 2 * TEXT_PAD margin when space allows.
+        assert_eq!(value_col_width(VALUE_W, 270.0, 300.0, 800.0), 270.0 + 2.0 * TEXT_PAD);
+        // Very narrow content box clamps so the left arrow never overlaps the row label.
+        assert_eq!(value_col_width(VALUE_W, 350.0, 420.0, 800.0), 800.0 - 420.0 - 2.0 * TEXT_PAD - 2.0 * ARROW_W - 12.0);
+        // Every Co-op Saves choice label fits cleanly inside value_col_width with padding at 720p & 1080p.
+        let defs = more_players::saves_settings();
+        let est = |s: &str| s.chars().count() as f32 * 15.5;
+        let max_label = defs.iter().map(|d| est(&d.label)).fold(0.0f32, f32::max);
+        let max_val = defs
+            .iter()
+            .filter_map(|d| match &d.kind {
+                Kind::Choice(cs) => cs.iter().map(|c| est(&c.label)).reduce(f32::max),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        for content_w in [800.0f32, 1200.0f32] {
+            let w = value_col_width(VALUE_W, max_val, max_label, content_w);
+            assert!(
+                w >= max_val + 2.0 * TEXT_PAD,
+                "Co-op Saves value ({max_val}) must fit in column ({w}) at content_w={content_w}"
+            );
+        }
     }
 }

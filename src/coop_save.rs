@@ -203,6 +203,81 @@ pub struct JoinDelivery {
     pub resend_plan: bool,
 }
 
+/// Settle window (ms) after a guest's last `detour_stage_cash` call on a new stage before sending
+/// its initial `CASH_REPORT` for that stage (B1: vanilla calls `stage_cash` twice during stage
+/// load, ~20-100 ms apart; waiting avoids a deferred host `CASH_ADJUST` landing between the two).
+pub const GUEST_STAGE_SETTLE_MS: u64 = 250;
+
+/// Maximum wait (ms) for `PLAN_KEY_MISMATCH` to clear on a guest's new stage before reporting cash
+/// anyway (fallback so a new stage's `CASH_REPORT` can never stall indefinitely).
+pub const GUEST_PLAN_MATCH_FALLBACK_MS: u64 = 1_500;
+
+/// Guest: when no `stage_cash` call was seen for the current stage (for example the mod session
+/// started after the guest's game had already worked out its stage money), report anyway once
+/// planning has run this long on that stage, so the host never waits on this guest for ever.
+pub const GUEST_STAGE_CASH_MISSING_MS: u64 = 10_000;
+
+/// Host (B1 / F4): whether a deferred save-slot join is ready to flush in `flush_pending_joins`.
+///
+/// - If `CAMPAIGN_STAGE` advanced while the join was held (`cur_stage != joined_stage`, e.g.
+///   results screen -> CONTINUE), wait until the host has this stage's money terms (`have_terms`)
+///   AND the guest has reported live cash for `cur_stage` (`guest_report_stage == Some(cur_stage)`),
+///   so `CASH_ADJUST` lands in the new stage's cash and is never overwritten by the guest's load.
+/// - If still on the same stage (e.g. battle/results -> RETRY, or waiting for stage terms on the
+///   same stage), flush as soon as `!wait_for_terms || have_terms`.
+pub fn deferred_join_ready(
+    wait_for_terms: bool,
+    joined_stage: i64,
+    cur_stage: i64,
+    have_terms: bool,
+    guest_report_stage: Option<u32>,
+) -> bool {
+    if cur_stage != joined_stage {
+        cur_stage >= 0 && have_terms && guest_report_stage == Some(cur_stage as u32)
+    } else {
+        !wait_for_terms || have_terms
+    }
+}
+
+/// Guest (B1): whether it is safe to send a `CASH_REPORT` for `cur_stage` right now.
+///
+/// While staying on the same stage already reported (`last_reported_stage == Some(cur_stage)`),
+/// reports go out immediately on any money change. When entering a new stage (e.g. after CONTINUE),
+/// wait until `detour_stage_cash` has run for `cur_stage`, planning is active (`battle_phase == 0`),
+/// at least `GUEST_STAGE_SETTLE_MS` has elapsed since the last `stage_cash` call for this stage,
+/// and either `plan_key_mismatch` is clear or `GUEST_PLAN_MATCH_FALLBACK_MS` has elapsed.
+/// With no `stage_cash` call seen for `cur_stage`, it reports after `GUEST_STAGE_CASH_MISSING_MS`
+/// of planning on that stage (`planning_since_ms`).
+pub fn guest_cash_report_ready(
+    last_reported_stage: Option<u32>,
+    cur_stage: i64,
+    stage_cash_stage: Option<i64>,
+    stage_cash_at_ms: u64,
+    now_ms: u64,
+    battle_phase: i64,
+    plan_key_mismatch: bool,
+    planning_since_ms: Option<u64>,
+) -> bool {
+    if cur_stage < 0 {
+        return false;
+    }
+    if last_reported_stage == Some(cur_stage as u32) {
+        return true;
+    }
+    if battle_phase != 0 {
+        return false;
+    }
+    if stage_cash_stage != Some(cur_stage) {
+        return planning_since_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) >= GUEST_STAGE_CASH_MISSING_MS);
+    }
+    let elapsed = now_ms.saturating_sub(stage_cash_at_ms);
+    if elapsed < GUEST_STAGE_SETTLE_MS {
+        return false;
+    }
+    !plan_key_mismatch || elapsed >= GUEST_PLAN_MATCH_FALLBACK_MS
+}
+
 /// Plan the single-channel money delivery for a guest unparking or taking over a parked slot.
 pub fn plan_join_delivery(r: GuestRestore, deferred: bool, held_where_carry: f32) -> JoinDelivery {
     if !deferred {
@@ -1424,5 +1499,56 @@ mod tests {
             displaced_new_cash(to, Some(&p_granted), 4, 3, true, true, Some(4097.5), Some(&stage_fn)),
             Some((4200.0, Some(0.0)))
         );
+    }
+
+    #[test]
+    fn deferred_join_across_continue_waits_for_guest_new_stage_while_retry_flushes() {
+        // B1: P4 joined on stage 2 results (`joined_stage = 1`); host presses CONTINUE -> `cur_stage = 2`.
+        // Must wait for BOTH host terms and guest's `CASH_REPORT` for stage 2 before sending CASH_ADJUST.
+        assert!(!deferred_join_ready(false, 1, 2, false, None));
+        assert!(!deferred_join_ready(false, 1, 2, true, None));
+        assert!(!deferred_join_ready(false, 1, 2, true, Some(1))); // guest still on old stage 1
+        assert!(!deferred_join_ready(false, 1, 2, false, Some(2))); // host terms not ready yet
+        assert!(deferred_join_ready(false, 1, 2, true, Some(2))); // both ready -> flush once!
+
+        // RETRY on the same stage (`joined_stage == cur_stage`): flushes immediately as before.
+        assert!(deferred_join_ready(false, 2, 2, false, None));
+        assert!(deferred_join_ready(false, 2, 2, false, Some(1)));
+
+        // Same-stage wait_for_terms still waits for host terms only.
+        assert!(!deferred_join_ready(true, 2, 2, false, None));
+        assert!(deferred_join_ready(true, 2, 2, true, None));
+
+        // Guest CASH_REPORT gating (B1):
+        // Same stage already reported -> immediate report on money change.
+        assert!(guest_cash_report_ready(Some(2), 2, Some(1), 0, 10, 0, true, None));
+        // New stage 2 after CONTINUE:
+        // - before detour_stage_cash runs for stage 2 -> held.
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(1), 1000, 2000, 0, false, None));
+        // - after 1st stage_cash (t=1000) but inside settle window (t=1100) -> held.
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(2), 1000, 1100, 0, false, None));
+        // - 2nd stage_cash at t=1092 resets timestamp -> held at t=1250, ready at t=1342.
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(2), 1092, 1250, 0, false, None));
+        assert!(guest_cash_report_ready(Some(1), 2, Some(2), 1092, 1092 + GUEST_STAGE_SETTLE_MS, 0, false, None));
+        // - while plan_key_mismatch is set -> waits until cleared or fallback timeout.
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(2), 1092, 1092 + GUEST_STAGE_SETTLE_MS, 0, true, None));
+        assert!(guest_cash_report_ready(
+            Some(1),
+            2,
+            Some(2),
+            1092,
+            1092 + GUEST_PLAN_MATCH_FALLBACK_MS,
+            0,
+            true,
+            None
+        ));
+        // - not in planning (battle_phase != 0) -> held.
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(2), 1092, 5000, 2, false, None));
+        // No stage_cash call seen for this stage (session started after it): held until planning
+        // has run GUEST_STAGE_CASH_MISSING_MS on the stage, then reported (never stalls for ever).
+        assert!(!guest_cash_report_ready(None, 2, None, 0, 5000, 0, false, None));
+        assert!(!guest_cash_report_ready(None, 2, None, 0, 9000, 0, false, Some(1000)));
+        assert!(guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 0, false, Some(1000)));
+        assert!(!guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 1, false, Some(1000)));
     }
 }

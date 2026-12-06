@@ -641,14 +641,20 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
         mod_log!("Plan: batch of player {sender}, who left before vanilla processed it, finished as nobody's.");
     }
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    let removed = st.owners.apply_change(&b.before, &after, if active { sender } else { ORPHAN });
-    // Prune any board-tracked lines (e.g. a reassigned host-upgraded build the returning guest
-    // just sold or upgraded) that are no longer present on `LAST_BOARD`.
-    if st.owners.has_board_tracked() {
-        let board_now = plan::board_lines_of_text(&unsafe { read_last_board() });
-        if !board_now.is_empty() && st.owners.prune_to_board(&after, &board_now) {
-            mark_partner_index_dirty();
-        }
+    let board_now = if st.owners.has_board_tracked() {
+        plan::board_lines_of_text(&unsafe { read_last_board() })
+    } else {
+        Vec::new()
+    };
+    let eff_before = st.owners.batch_effective_before(&b.before, &b.removes, &board_now);
+    let removed = st.owners.apply_change(&eff_before, &after, if active { sender } else { ORPHAN });
+    // Prune any remaining board-tracked lines (e.g. a reassigned host-upgraded build the returning
+    // guest just sold or upgraded) that are no longer present on `LAST_BOARD`.
+    if st.owners.has_board_tracked()
+        && !board_now.is_empty()
+        && st.owners.prune_to_board(&after, &board_now)
+    {
+        mark_partner_index_dirty();
     }
     // The batch's Plan showed its new lines as the sender's (owners_for_plans); if one went to
     // another builder (a moved or cut line keeps its builder), send the Plan again.
@@ -743,14 +749,15 @@ unsafe fn feed_edit(sender: u8, mut payload: Vec<u8>, ctx: *mut c_void) {
 /// (parked) players' builds split equally among every present player (F16, D-24), host upgrades
 /// and moves of away builds preserve their away owner (D-24), and the reprice of guest units goes
 /// to each unit's owner (review finding 6).
-unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
+unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override: Option<Vec<String>>) {
     let (gift, rgift, reprice) = unsafe {
         (rd::<f32>(rva::COOP_GIFT), rd::<f32>(rva::COOP_RGIFT), rd::<f32>(rva::COOP_REPRICE))
     };
     let money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
     let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
+    let zones_len_now = unsafe { rd::<i64>(rva::ZONES_LEN) };
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    let board_after = plan::board_lines_of_text(&unsafe { read_last_board() });
+    let board_after = board_override.unwrap_or_else(|| plan::board_lines_of_text(&unsafe { read_last_board() }));
     // With a guest batch open, the re-derived owned list can already show the batch's queued
     // edits (vanilla's board holds them before its edit branch runs; seen live: a batch kept
     // waiting by the host's zone drawing ended with its zone owned by nobody). Keep those out of
@@ -764,13 +771,20 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
         None => (snap.owned.clone(), after, Vec::new()),
     };
     let host_controls = st.session_config.absent_builds == AbsentBuildsMode::HostControls;
-    // Expire any pending away-build refund from an earlier stage; keep current-stage pending
-    // refunds until their board removal actually appears in `hc.parked_removed`.
-    if st.parked_refund_pending.is_some_and(|(s, _)| s != stage) {
+    // Expire any stale pending away-build refund or zone confirmation before checking move fallback.
+    if !host_controls || !st.owners.has_parked() || st.parked_refund_pending.is_some_and(|p| p.stage != stage) {
         st.parked_refund_pending = None;
     }
-    let pending_refund_amt = st.parked_refund_pending.map_or(0.0, |(_, a)| a);
-    let allow_move_fallback = (money_now - snap.money) <= 0.5 && pending_refund_amt <= 0.5;
+    if !host_controls || !st.owners.has_parked() || st.pending_zone_confirm.as_ref().is_some_and(|c| c.stage != stage) {
+        st.pending_zone_confirm = None;
+    }
+    let pending_refund_amt = st.parked_refund_pending.map_or(0.0, |p| p.amount);
+    let confirm_delta = st
+        .pending_zone_confirm
+        .as_ref()
+        .map_or(0.0, |c| (money_now - c.last_money).max(0.0));
+    let allow_move_fallback =
+        (money_now - snap.money) <= 0.5 && pending_refund_amt <= 0.5 && confirm_delta <= 0.5;
     let hc = st.owners.apply_host_change(
         &host_before,
         &host_after,
@@ -801,14 +815,34 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
     let split = st.reprice_split.take();
     let (dg, dr, dp) = (gift - snap.gift, rgift - snap.rgift, reprice - snap.reprice);
     let guests = st.active_guests();
+    let has_parked_now = st.owners.has_parked();
 
     // D-24: when the host sells an away player's build while `absent_builds = host_controls`,
     // `FN_PARTNER_INDEX` hid that build from vanilla so vanilla treated it as the host's own and
     // credited `LOCAL_MONEY` directly (`dg == 0`). Split that refund equally across host + guests.
-    // Never fall back to a cross-tick host money diff: if the refund can't be known, log and skip.
+    // Never fall back to an unrelated host money diff: if the refund can't be known, log and skip.
     if dg == 0.0 && dr == 0.0 && !hc.parked_removed.is_empty() && host_controls {
         let tick_delta = (money_now - snap.money).max(0.0);
-        match plan::resolve_parked_refund(&mut st.parked_refund_pending, stage, true, tick_delta) {
+        let from_pending = plan::resolve_parked_refund(
+            &mut st.parked_refund_pending,
+            stage,
+            host_controls,
+            has_parked_now,
+            hc.board_changed,
+            true,
+            tick_delta,
+        );
+        let from_confirm = plan::resolve_zone_confirm(
+            &mut st.pending_zone_confirm,
+            stage,
+            host_controls,
+            has_parked_now,
+            hc.board_changed,
+            &hc.parked_removed,
+            money_now,
+            zones_len_now,
+        );
+        match from_pending.or(from_confirm) {
             Some(refund) if !guests.is_empty() => {
                 let team = 1 + guests.len();
                 let each = (f64::from(refund) / team as f64) as f32;
@@ -835,6 +869,29 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
     } else if !hc.parked_removed.is_empty() {
         // Consumed by the vanilla `dg`/`dr` split below (or `host_controls == false`).
         st.parked_refund_pending = None;
+        st.pending_zone_confirm = None;
+    } else {
+        // No parked removal this tick: tick down / expire any stale pending refund and refresh or
+        // expire any open away-zone confirm baseline.
+        let _ = plan::resolve_parked_refund(
+            &mut st.parked_refund_pending,
+            stage,
+            host_controls,
+            has_parked_now,
+            hc.board_changed,
+            false,
+            0.0,
+        );
+        let _ = plan::resolve_zone_confirm(
+            &mut st.pending_zone_confirm,
+            stage,
+            host_controls,
+            has_parked_now,
+            hc.board_changed,
+            &[],
+            money_now,
+            zones_len_now,
+        );
     }
 
     if dg == 0.0 && dr == 0.0 && dp == 0.0 {
@@ -1040,7 +1097,7 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     if outer {
         let mut st = state::lock();
         if let Some(snap) = st.host_tick_snap.take() {
-            unsafe { finish_host_tick(&mut st, snap) };
+            unsafe { finish_host_tick(&mut st, snap, None) };
         }
         drop(st);
         unsafe { rebuild_partner_index_if_needed(ctx) };
@@ -1110,7 +1167,11 @@ pub unsafe fn host_send_plan(payload: &[u8], target: Option<u8>) {
     let pkts: Vec<(u8, Vec<u8>)> = {
         let mut st = state::lock();
         if let Some(snap) = st.host_tick_snap.take() {
-            unsafe { finish_host_tick(&mut st, snap) };
+            // Vanilla calls `link_send(PLAN)` inside `FN_PLAN_LOCAL_TICK` before updating
+            // `LAST_BOARD`, so parse the freshly built Plan text for `board_after` (B2).
+            let plan_board = plan::board_lines_of_text(&msg.text_str());
+            let board_override = (!plan_board.is_empty()).then_some(plan_board);
+            unsafe { finish_host_tick(&mut st, snap, board_override) };
         }
         let targets: Vec<u8> = match target {
             Some(p) => vec![p],
