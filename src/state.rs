@@ -18,6 +18,10 @@ pub struct HostTickSnap {
     pub rgift: f32,
     pub reprice: f32,
     pub owned: Vec<String>,
+    /// Canonical `"p ..."` board lines from `LAST_BOARD` before the host tick (D-24).
+    pub board: Vec<String>,
+    /// Host's `LOCAL_MONEY` before the host tick (D-24).
+    pub money: f32,
 }
 
 /// Host: one guest's edit batch handed to vanilla. It stays open until vanilla's edit queue is
@@ -332,6 +336,19 @@ pub struct ModState {
     pub saves: Option<crate::coop_save::SaveSession>,
     /// Guest: the last CASH_REPORT sent to the host (so it is sent only on a change).
     pub cash_report_sent: Option<crate::protocol::CashReport>,
+    /// Host (F15): skip moving `restore_cash` on the single initial continue rescale tick (where
+    /// `restore_cash` was already computed for `n_now`), then move it on every later rescale.
+    pub skip_next_restore_move: bool,
+    /// Host (F4): guests who joined while a battle or results screen was active; their save-slot
+    /// assignment / reclaim / unpark waits until planning returns.
+    pub pending_save_joins: Vec<u8>,
+    /// Host (D-24): refund added directly to `LOCAL_MONEY` when the host sold away players'
+    /// build(s) in `refund_selection` / `confirm_delete_zones`, split across the team in
+    /// `finish_host_tick`.
+    pub parked_refund_pending: f32,
+    /// Host (D-24): `(CAMPAIGN_STAGE, LOCAL_MONEY)` at the end of the previous host planning tick,
+    /// used as a fallback if a parked zone delete refunded before `detour_local_tick` entered.
+    pub last_host_money: Option<(i64, f32)>,
 }
 
 /// The session is plain vanilla 2-player co-op with an unmodded (or other-version) game: every hook
@@ -410,6 +427,10 @@ impl ModState {
             departed_sids: Vec::new(),
             saves: None,
             cash_report_sent: None,
+            skip_next_restore_move: false,
+            pending_save_joins: Vec::new(),
+            parked_refund_pending: 0.0,
+            last_host_money: None,
         }
     }
 
@@ -445,6 +466,10 @@ impl ModState {
         self.departed_sids.clear();
         self.saves = None;
         self.cash_report_sent = None;
+        self.skip_next_restore_move = false;
+        self.pending_save_joins.clear();
+        self.parked_refund_pending = 0.0;
+        self.last_host_money = None;
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
         // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
         self.roster_display_buf = Vec::new();
@@ -480,6 +505,8 @@ impl ModState {
         self.owners.clear();
         self.host_tick_snap = None;
         self.logged_share_skip = false;
+        self.parked_refund_pending = 0.0;
+        self.last_host_money = None;
     }
 
     /// Vanilla's stage reset (`sub_140398670`) cleared its partner slots and edit queue: do the same
@@ -500,6 +527,8 @@ impl ModState {
         // `money_n` stays: a retry puts back the battle's starting money, which vanilla's delta
         // path kept in step with every rescale (planning::money_rescale_tick).
         self.logged_share_skip = false;
+        self.parked_refund_pending = 0.0;
+        self.last_host_money = None;
     }
 
     /// A guest's planning state goes away with them: their queued edits are dropped and their builds

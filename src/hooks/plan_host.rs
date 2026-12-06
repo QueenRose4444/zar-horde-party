@@ -12,11 +12,11 @@
 //! Every function here runs on the game's main thread (inside hooked game functions).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 
-use crate::config::OwnershipMode;
+use crate::config::{AbsentBuildsMode, OwnershipMode};
 use crate::game::{self, rva, OdinDynArray, OdinSlice, LOADOUT_BYTES};
 use crate::hooks::{planning, transport};
 use crate::mod_log;
@@ -38,6 +38,185 @@ static ORIG_HOST_START: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHARE_CHECK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REFUND_ALL: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REPRICE_CALC: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PARTNER_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Bypass the D-24 parked-line filter inside `detour_partner_index` while measuring unit values or
+/// drawing the stats panel's "Owned by ... (away)" row.
+static PARTNER_INDEX_RAW: AtomicBool = AtomicBool::new(false);
+/// Set whenever the set of parked builds or `absent_builds` changes so the next coop tick (or
+/// board resume) rebuilds vanilla's partner index with the updated filter.
+static PARTNER_INDEX_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_partner_index_dirty() {
+    PARTNER_INDEX_DIRTY.store(true, Ordering::SeqCst);
+}
+
+unsafe fn raw_partner_index_fn() -> FnCtxOnly {
+    let addr = ORIG_PARTNER_INDEX.load(Ordering::Relaxed);
+    let ptr = if addr != 0 { addr } else { game::base() + rva::FN_PARTNER_INDEX };
+    unsafe { std::mem::transmute(ptr) }
+}
+
+/// Call vanilla's `FN_PARTNER_INDEX` directly without hiding parked builds.
+pub unsafe fn call_orig_partner_index(ctx: *mut c_void) {
+    let f = unsafe { raw_partner_index_fn() };
+    let prev = PARTNER_INDEX_RAW.swap(true, Ordering::SeqCst);
+    unsafe { f(ctx) };
+    PARTNER_INDEX_RAW.store(prev, Ordering::SeqCst);
+}
+
+/// Rebuild vanilla's partner index using the active D-24 filter.
+pub unsafe fn rebuild_partner_index(ctx: *mut c_void) {
+    if ORIG_PARTNER_INDEX.load(Ordering::Relaxed) != 0 {
+        unsafe { detour_partner_index(ctx) };
+    } else {
+        let f = unsafe { raw_partner_index_fn() };
+        unsafe { f(ctx) };
+    }
+}
+
+pub unsafe fn rebuild_partner_index_if_needed(ctx: *mut c_void) {
+    if PARTNER_INDEX_DIRTY.swap(false, Ordering::SeqCst) {
+        unsafe { rebuild_partner_index(ctx) };
+    }
+}
+
+fn host_controls_parked_now() -> bool {
+    if !is_host() || !in_coop() || state::vanilla_session() {
+        return false;
+    }
+    let st = state::lock();
+    st.session_config.absent_builds == AbsentBuildsMode::HostControls && st.owners.has_parked()
+}
+
+/// Run `f` with every parked (away player's) line temporarily moved to the hidden tail of
+/// `OWNED_LINES` (restored immediately before returning, main thread only). Used by D-24 in
+/// `detour_partner_index` and `players_ui::detour_touch_guard` so the host can upgrade, move and
+/// sell away players' builds while active guests' builds remain protected.
+pub unsafe fn with_parked_hidden_in_owned<R>(f: impl FnOnce() -> R) -> R {
+    if !host_controls_parked_now() {
+        return f();
+    }
+    let arr = unsafe { &mut *game::ptr_at::<OdinDynArray<OdinSlice<u8>>>(rva::OWNED_LINES) };
+    if arr.data.is_null() || arr.len <= 0 || arr.len > 100_000 {
+        return f();
+    }
+    let n = arr.len as usize;
+    let lines = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    if lines.len() != n {
+        return f();
+    }
+    let is_parked: Vec<bool> = {
+        let st = state::lock();
+        lines
+            .iter()
+            .map(|l| st.owners.get(l).is_some_and(|o| plan::parked_slot(o).is_some()))
+            .collect()
+    };
+    if !is_parked.iter().any(|&p| p) {
+        return f();
+    }
+    let orig: Vec<OdinSlice<u8>> = (0..n).map(|i| unsafe { std::ptr::read(arr.data.add(i)) }).collect();
+    let kept: Vec<usize> = (0..n).filter(|&i| !is_parked[i]).collect();
+    let hidden: Vec<usize> = (0..n).filter(|&i| is_parked[i]).collect();
+    let kept_len = kept.len();
+    for (slot, &i) in kept.iter().chain(hidden.iter()).enumerate() {
+        unsafe { std::ptr::write(arr.data.add(slot), std::ptr::read(&orig[i])) };
+    }
+    arr.len = kept_len as isize;
+    let out = f();
+    for (i, item) in orig.into_iter().enumerate() {
+        unsafe { std::ptr::write(arr.data.add(i), item) };
+    }
+    arr.len = n as isize;
+    out
+}
+
+/// Run a read-only vanilla function `f` with `extra` lines temporarily appended to a stack-backed
+/// view of `OWNED_LINES` (restoring `arr.data` and `arr.len` immediately). Safe ONLY for vanilla
+/// readers that never mutate or reallocate `OWNED_LINES` (e.g. `FN_PARTNER_INDEX`, `FN_COOP_SNAPSHOT`).
+pub unsafe fn with_extra_owned_lines<R>(extra: &[String], f: impl FnOnce() -> R) -> R {
+    if extra.is_empty() {
+        return f();
+    }
+    let arr = unsafe { &mut *game::ptr_at::<OdinDynArray<OdinSlice<u8>>>(rva::OWNED_LINES) };
+    let old_data = arr.data;
+    let old_len = arr.len;
+    let existing = if !old_data.is_null() && old_len > 0 && old_len <= 100_000 {
+        unsafe { std::slice::from_raw_parts(old_data, old_len as usize) }
+    } else {
+        &[]
+    };
+    let mut temp: Vec<OdinSlice<u8>> = Vec::with_capacity(existing.len() + extra.len());
+    temp.extend_from_slice(existing);
+    for s in extra {
+        temp.push(OdinSlice { data: s.as_ptr() as *mut u8, len: s.len() as isize });
+    }
+    arr.data = temp.as_mut_ptr();
+    arr.len = temp.len() as isize;
+    let out = f();
+    arr.data = old_data;
+    arr.len = old_len;
+    drop(temp);
+    out
+}
+
+/// Measure total value of all parked (away players') units currently on the board (D-24), using
+/// vanilla's own unit-value sum with parked lines temporarily included vs excluded.
+pub unsafe fn measure_parked_units_value(ctx: *mut c_void) -> f32 {
+    if !is_host() || !in_coop() || state::vanilla_session() {
+        return 0.0;
+    }
+    let (extra_parked, has_any) = {
+        let st = state::lock();
+        let own = unsafe { game::read_string_list(rva::OWNED_LINES) };
+        let mut extra = Vec::new();
+        let mut any = false;
+        for (l, o) in st.owners.iter() {
+            if plan::parked_slot(o).is_some() {
+                any = true;
+                if !own.iter().any(|x| x == l) {
+                    extra.push(l.to_string());
+                }
+            }
+        }
+        (extra, any)
+    };
+    if !has_any {
+        return 0.0;
+    }
+    let own_fn: FnOwnUnitsValue = unsafe { std::mem::transmute(game::base() + rva::FN_OWN_UNITS_VALUE) };
+    let with_parked_as_partner = unsafe {
+        with_extra_owned_lines(&extra_parked, || {
+            call_orig_partner_index(ctx);
+            own_fn(ctx)
+        })
+    };
+    let without_parked = unsafe {
+        with_parked_hidden_in_owned(|| {
+            call_orig_partner_index(ctx);
+            own_fn(ctx)
+        })
+    };
+    unsafe { rebuild_partner_index(ctx) };
+    ((without_parked - with_parked_as_partner) as f32).max(0.0)
+}
+
+unsafe extern "C" fn detour_partner_index(ctx: *mut c_void) {
+    let orig = unsafe { raw_partner_index_fn() };
+    if PARTNER_INDEX_RAW.load(Ordering::Relaxed) || !host_controls_parked_now() {
+        unsafe { orig(ctx) };
+        return;
+    }
+    unsafe { with_parked_hidden_in_owned(|| orig(ctx)) };
+}
+
+unsafe fn read_last_board() -> String {
+    let s = unsafe { *game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
+    if s.data.is_null() || s.len <= 0 || s.len > 0x100_0000 {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { s.as_slice() }).into_owned()
+}
 
 /// Owner key for owned-list lines whose builder is not known (a restored save, a cut of two
 /// builders' lines), used only when splitting a reprice.
@@ -141,13 +320,14 @@ pub(crate) unsafe fn evict_resident(st: &mut ModState) {
     unsafe { slot_into_live(&PlannerSlot::default()) };
 }
 
-/// A guest's planning cash as the host knows it from its edits (live if resident), if known.
-pub(crate) unsafe fn known_cash(st: &ModState, pid: u8) -> Option<f32> {
+/// A guest's planning cash as the host knows it from its edits (live if resident), with the
+/// timestamp (`transport::now_ms()`) when that mirror was last updated (F13).
+pub(crate) unsafe fn known_cash_with_time(st: &ModState, pid: u8) -> Option<(f32, u64)> {
     if pid == 0 || pid as usize >= st.planners.len() {
         return None;
     }
     let s = unsafe { current_slot(st, pid) };
-    s.cash_known.then_some(s.cash)
+    s.cash_known.then_some((s.cash, s.cash_at_ms))
 }
 
 /// A guest's current values (live if resident).
@@ -193,18 +373,30 @@ unsafe fn add_to(st: &mut ModState, pid: u8, field: Field, delta: f32) {
 
 /// Host: every guest's cash just moved by `delta` without an edit (a planning rescale on a join or
 /// leave, which each guest applies itself): keep the cash mirror (battle-start `gmoney`, the
-/// minimum-cash check) and the sale base in step until the guest's next edit reports it.
+/// minimum-cash check), `restore_cash` (F15, after the continue's initial rescale tick), and the
+/// sale base in step until the guest's next edit reports it.
 pub unsafe fn guests_cash_moved(delta: f32) {
+    let now = transport::now_ms();
     let mut st = state::lock();
+    let skip_restore = std::mem::take(&mut st.skip_next_restore_move);
     for g in st.active_guests() {
+        let idx = g as usize;
         if st.plan_resident == Some(g) {
             if unsafe { rd::<u8>(rva::GUEST_CASH_KNOWN) } != 0 {
                 unsafe { wr(rva::GUEST_CASH_MIRROR, rd::<f32>(rva::GUEST_CASH_MIRROR) + delta) };
+                st.planners[idx].cash_at_ms = now;
             }
-        } else if st.planners[g as usize].cash_known {
-            st.planners[g as usize].cash += delta;
+        } else if st.planners[idx].cash_known {
+            st.planners[idx].cash += delta;
+            st.planners[idx].cash_at_ms = now;
         }
-        if let Some(b) = st.planners[g as usize].sale_base.as_mut() {
+        // F15: keep pending `restore_cash` aligned with later rescales under Recompute.
+        if !skip_restore
+            && let Some(rc) = st.planners[idx].restore_cash.as_mut()
+        {
+            *rc += delta;
+        }
+        if let Some(b) = st.planners[idx].sale_base.as_mut() {
             *b += delta;
         }
     }
@@ -350,6 +542,7 @@ type Frames<'a> = Option<(usize, &'a dyn Fn(usize) -> f32)>;
 /// count the guest's money was for when it sent that edit (review finding 2).
 fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames) -> PreBatch {
     let shared = shared(st);
+    let present_guests = st.active_guests();
     let slot = &st.planners[sender as usize];
     let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
     let mut out = PreBatch {
@@ -392,7 +585,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
             }
         }
         out.edit_bases.push((m.a, base));
-        let decision = plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared);
+        let decision = plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared, &present_guests);
         if !matches!(decision, EditDecision::Refuse(_)) {
             out.adds.extend(info.added.iter().cloned());
             out.removes.extend(info.removed.iter().cloned());
@@ -464,10 +657,15 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
             }
         }
         let slot = &mut st.planners[sender as usize];
-        if b.fed > 0 && b.last.money.is_some() && slot.restore_cash.take().is_some() {
-            // Vanilla clears its restored gmoney flag on the first guest edit with money
-            // (0x14039bdf5); this guest's own restore cash is done the same way.
-            mod_log!("Co-op save: player {sender} has its restored cash; its Plans stop carrying gmoney.");
+        if b.fed > 0 && b.last.money.is_some() {
+            // F13: record when the edit mirror was last refreshed so `guest_cash` can pick the
+            // newer of this mirror and the guest's `CASH_REPORT`.
+            slot.cash_at_ms = transport::now_ms();
+            if slot.restore_cash.take().is_some() {
+                // Vanilla clears its restored gmoney flag on the first guest edit with money
+                // (0x14039bdf5); this guest's own restore cash is done the same way.
+                mod_log!("Co-op save: player {sender} has its restored cash; its Plans stop carrying gmoney.");
+            }
         }
         slot.add_refused(&refused);
         // The guest undoes a refused edit after it may have sent later ones (review finding 7c).
@@ -517,13 +715,18 @@ unsafe fn feed_edit(sender: u8, mut payload: Vec<u8>, ctx: *mut c_void) {
 // ---------------------------------------------------------------- the host's own planning tick
 
 /// Attribute what the host's own planning tick added to the resident's gift/rgift/reprice: refunds
-/// of guest builds the host's edit removed go to those builds' owners (T2-11), the reprice of guest
-/// units goes to each unit's owner (review finding 6).
+/// of guest builds the host's edit removed go to those builds' owners (T2-11), refunds of away
+/// (parked) players' builds split equally among every present player (F16, D-24), host upgrades
+/// and moves of away builds preserve their away owner (D-24), and the reprice of guest units goes
+/// to each unit's owner (review finding 6).
 unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
     let (gift, rgift, reprice) = unsafe {
         (rd::<f32>(rva::COOP_GIFT), rd::<f32>(rva::COOP_RGIFT), rd::<f32>(rva::COOP_REPRICE))
     };
+    let money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
+    let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let board_after = plan::board_lines_of_text(&unsafe { read_last_board() });
     // With a guest batch open, the re-derived owned list can already show the batch's queued
     // edits (vanilla's board holds them before its edit branch runs; seen live: a batch kept
     // waiting by the host's zone drawing ended with its zone owned by nobody). Keep those out of
@@ -533,7 +736,29 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
         Some(b) => plan::host_change_lists(&snap.owned, &after, &b.adds, &b.removes),
         None => (snap.owned.clone(), after),
     };
-    let removed = st.owners.apply_change(&host_before, &host_after, HOST);
+    let host_controls = st.session_config.absent_builds == AbsentBuildsMode::HostControls;
+    let parked_refund = std::mem::take(&mut st.parked_refund_pending);
+    let allow_move_fallback = (money_now - snap.money) <= 0.5 && parked_refund <= 0.5;
+    let hc = st.owners.apply_host_change(
+        &host_before,
+        &host_after,
+        &snap.board,
+        &board_after,
+        host_controls,
+        allow_move_fallback,
+    );
+    if !hc.parked_updated.is_empty() {
+        mod_log!(
+            "D-24: host upgraded/moved {} away build(s); ownership kept: {:?}.",
+            hc.parked_updated.len(),
+            hc.parked_updated
+                .iter()
+                .map(|(old, new, o)| (plan::line_kind(old).to_string(), plan::line_kind(new).to_string(), *o))
+                .collect::<Vec<_>>()
+        );
+        unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+        mark_partner_index_dirty();
+    }
     if let Some(old) = st.plan_batch.as_ref().map(|b| b.before.clone()) {
         let base = plan::batch_base_after_host_tick(&old, &host_before, &host_after, &st.owners);
         if let Some(b) = st.plan_batch.as_mut() {
@@ -542,7 +767,43 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
     }
     let split = st.reprice_split.take();
     let (dg, dr, dp) = (gift - snap.gift, rgift - snap.rgift, reprice - snap.reprice);
+    let guests = st.active_guests();
+
+    // D-24: when the host sells an away player's build while `absent_builds = host_controls`,
+    // `FN_PARTNER_INDEX` hid that build from vanilla so vanilla treated it as the host's own and
+    // credited `LOCAL_MONEY` directly (`dg == 0`). Split that refund equally across host + guests.
+    if dg == 0.0 && dr == 0.0 && !hc.parked_removed.is_empty() && host_controls {
+        let refund = if parked_refund > 0.5 {
+            parked_refund
+        } else if money_now - snap.money > 0.5 {
+            money_now - snap.money
+        } else if let Some((prev_stage, prev_money)) = st.last_host_money
+            && prev_stage == stage
+            && money_now - prev_money > 0.5
+        {
+            money_now - prev_money
+        } else {
+            0.0
+        };
+        if refund > 0.5 && !guests.is_empty() {
+            let team = 1 + guests.len();
+            let each = (f64::from(refund) / team as f64) as f32;
+            let give_guests = each * guests.len() as f32;
+            unsafe { wr::<f32>(rva::LOCAL_MONEY, money_now - give_guests) };
+            for &g in &guests {
+                unsafe { add_to(st, g, Field::Gift, each) };
+            }
+            unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+            mod_log!(
+                "D-24: host sold away build(s) (refund {refund:.2}): host keeps {each:.2}, each of {} guest(s) gets {each:.2}.",
+                guests.len()
+            );
+        }
+        mark_partner_index_dirty();
+    }
+
     if dg == 0.0 && dr == 0.0 && dp == 0.0 {
+        st.last_host_money = Some((stage, unsafe { rd::<f32>(rva::LOCAL_MONEY) }));
         return;
     }
     unsafe {
@@ -550,11 +811,20 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
         wr(rva::COOP_RGIFT, snap.rgift);
         wr(rva::COOP_REPRICE, snap.reprice);
     }
-    let guests = st.active_guests();
     // Vanilla gives one total for every guest line the host's edit removed: split it by what
     // each line lost (a zone's area, a garrison's units; a cut zone keeps its pieces) over all
-    // of them, so a departed builder's share is not handed to someone else (T-27).
-    let added: Vec<String> = host_after.iter().filter(|l| !host_before.contains(l)).cloned().collect();
+    // of them, so a departed builder's share is not handed to someone else (T-27), and a parked
+    // builder's share splits equally among every present player (F16 / D-24).
+    let mut removed: Vec<(String, Option<u8>)> = hc.owned_removed;
+    for (l, po) in hc.parked_removed {
+        removed.push((l, Some(po)));
+    }
+    let mut added: Vec<String> = host_after.iter().filter(|l| !host_before.contains(l)).cloned().collect();
+    for (_, new, _) in &hc.parked_updated {
+        if !added.contains(new) {
+            added.push(new.clone());
+        }
+    }
     let shares = plan::host_refund_shares(&removed, &added, &guests);
     if dg != 0.0 || dr != 0.0 {
         if shares.is_empty() {
@@ -564,7 +834,10 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
             let mut given = Vec::with_capacity(shares.len());
             for &(o, frac) in &shares {
                 let (g, r) = ((f64::from(dg) * frac) as f32, (f64::from(dr) * frac) as f32);
-                if st.plan_resident == Some(o) {
+                if o == HOST {
+                    // F16 / D-24: host receives its equal share of a parked build's refund.
+                    unsafe { wr::<f32>(rva::LOCAL_MONEY, rd::<f32>(rva::LOCAL_MONEY) + g) };
+                } else if st.plan_resident == Some(o) {
                     unsafe {
                         wr(rva::COOP_GIFT, rd::<f32>(rva::COOP_GIFT) + g);
                         wr(rva::COOP_RGIFT, rd::<f32>(rva::COOP_RGIFT) + r);
@@ -596,6 +869,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
             ),
         }
     }
+    st.last_host_money = Some((stage, unsafe { rd::<f32>(rva::LOCAL_MONEY) }));
 }
 
 /// Value of each builder's units on the board, from vanilla's own unit-value sum: with one
@@ -608,7 +882,7 @@ unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void) -> Vec<(u8, f32)
         return Vec::new();
     }
     let n = keys.len();
-    let rebuild: FnCtxOnly = unsafe { std::mem::transmute(game::base() + rva::FN_PARTNER_INDEX) };
+    let rebuild = unsafe { raw_partner_index_fn() };
     let own: FnOwnUnitsValue = unsafe { std::mem::transmute(game::base() + rva::FN_OWN_UNITS_VALUE) };
     let orig: Vec<OdinSlice<u8>> = (0..n).map(|i| unsafe { std::ptr::read(arr.data.add(i)) }).collect();
     unsafe { rebuild(ctx) };
@@ -632,7 +906,7 @@ unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void) -> Vec<(u8, f32)
         unsafe { std::ptr::write(arr.data.add(i), item) };
     }
     arr.len = n as isize;
-    unsafe { rebuild(ctx) };
+    unsafe { rebuild_partner_index(ctx) };
     out
 }
 
@@ -717,6 +991,8 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
                 rgift: unsafe { rd(rva::COOP_RGIFT) },
                 reprice: unsafe { rd(rva::COOP_REPRICE) },
                 owned: unsafe { game::read_string_list(rva::OWNED_LINES) },
+                board: plan::board_lines_of_text(&unsafe { read_last_board() }),
+                money: unsafe { rd(rva::LOCAL_MONEY) },
             });
             true
         }
@@ -728,6 +1004,8 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
         if let Some(snap) = st.host_tick_snap.take() {
             unsafe { finish_host_tick(&mut st, snap) };
         }
+        drop(st);
+        unsafe { rebuild_partner_index_if_needed(ctx) };
     }
 }
 
@@ -872,6 +1150,11 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
         unsafe { orig(dt, ctx) };
         return;
     }
+    // F1: detect stage advances; F4: apply joins deferred during battle/results once planning is
+    // back; D-24: keep vanilla's partner index synced with the current parked builds.
+    unsafe { crate::hooks::save_hooks::on_stage_advance_check() };
+    unsafe { crate::hooks::save_hooks::flush_pending_joins() };
+    unsafe { rebuild_partner_index_if_needed(ctx) };
     unsafe { note_pending_flag() };
     let fed = {
         let mut st = state::lock();
@@ -886,9 +1169,11 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 unsafe { make_resident(&mut st, sender) };
                 let cfg = st.session_config.clone();
                 let cash_for = |n: usize| guest_cash_term(&cfg, n, ctx);
-                let frames: Frames = match (cfg.money_rescale, st.money_n) {
-                    (crate::config::MoneyRescale::Recompute, Some(h)) => Some((h, &cash_for)),
-                    _ => None,
+                // F10 / D-23: only convert edit money frames when rescaling is active.
+                let frames: Frames = if cfg.should_rescale() {
+                    st.money_n.map(|h| (h, &cash_for as &dyn Fn(usize) -> f32))
+                } else {
+                    None
                 };
                 let pre = preprocess_batch(&st, sender, edits, frames);
                 st.planners[sender as usize].money_n = pre.frame;
@@ -1100,6 +1385,7 @@ pub unsafe fn install() -> Result<usize, String> {
         ("coop_share_check", rva::FN_COOP_SHARE_CHECK, detour_share_check as *mut c_void, &ORIG_SHARE_CHECK),
         ("refund_all", rva::FN_REFUND_ALL, detour_refund_all as *mut c_void, &ORIG_REFUND_ALL),
         ("reprice_calc", rva::FN_REPRICE_CALC, detour_reprice_calc as *mut c_void, &ORIG_REPRICE_CALC),
+        ("partner_index", rva::FN_PARTNER_INDEX, detour_partner_index as *mut c_void, &ORIG_PARTNER_INDEX),
     ];
     for &(name, fn_rva, detour, slot) in pairs {
         let target = unsafe { game::ptr_at::<c_void>(fn_rva) };

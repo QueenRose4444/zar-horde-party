@@ -7,12 +7,14 @@ A drop-in, non-destructive native `winhttp.dll` mod for **Zombies Aren't Real** 
 - **Host-Relay Star Topology**: guests connect to the host as usual; the host relays lockstep battle commands, seals, state hashes, loadouts, pings, and stage/rule/plan updates to all players. Planning cursors are batched: the host sends each guest the other guests' cursors in one message, at most about 15 times a second and only when one moved.
 - **Every player as themselves**: each player has their own colour (picked on the MODS page) and name, and every other player's planning cursor is drawn in its colour with its name. Where the game names "the partner" for one build, it names the player who built it (see [Players, names and colours](#players-names-and-colours)).
 - **Independent Per-Player Battle Loadouts & Cooldowns**: extends the game's per-player battle stock (`PlayerStock[0..N-1]`) so all players keep independent battle abilities, SP, and recharge timers with deterministic lockstep execution.
-- **Configurable Co-op Money Scaling**:
-  - Default `money_mode = scaled`, `extra_player_bonus = 0.50` (+50% stage budget per extra player, split evenly):
-    - **2 players**: 150% total (**75%** each)
-    - **3 players**: 200% total (**66.7%** each)
-    - **4 players**: 250% total (**62.5%** each)
-  - Supports `equal_split` (`100% / N`), `fixed_per_player`, custom `extra_player_bonus` (e.g. `0.25`), and `money_multiplier`.
+- **Configurable Co-op Money**:
+  - Default `money_mode = per_player`, `coop_bonus_percent = 50`: every player gets a fixed share of the solo stage grant, `50% * (1 + coop_bonus_percent / 100)`:
+    - `coop_bonus_percent = 0`: **50%** each (exact vanilla 2-player share)
+    - `coop_bonus_percent = 50` (default): **75%** each
+    - `coop_bonus_percent = 100`: **100%** each (full solo stage grant)
+  - Because the share is the same at any player count, a player joining or leaving never changes anyone else's money; a joiner simply receives their own share.
+  - Also supports `scaled`, `equal_split` (`100% / N`), `fixed_per_player`, custom `extra_player_bonus`, and `money_multiplier`.
+  - **100% per-player cap**: every mode's final per-player share (after `money_multiplier`) is capped at **100%** (`1.0`) of a solo stage grant, because the game clamps each player's planning money every frame to the sum of the solo stage grants so far (any share above 1.0 would be cut by the game).
 - **Planning money fixes**: players who joined in the menu no longer get the game's one-time "over budget" hint at the start of planning (the money is rescaled once the stage's cash exists), and with `ownership_mode = shared` selling another player's build in the same change as a partner's owed build still refunds its builder.
 - **Settings > MODS page** in the game's own settings screen (see below): change the mod's settings in game; they are saved and applied at once.
 - **Live Hot-Reload**: editing the ini while the game runs also works (~1 s); in co-op the host sends the new settings to every guest.
@@ -55,8 +57,8 @@ The game cleans its own `logs/` folder at startup, so nothing of ours goes there
 ## The Settings > MODS page
 Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The page uses the game's own buttons, toggles and colours.
 
-- The row of buttons at the top lists every loaded mod: **MORE PLAYERS** first, then each file from `mods/` and `scripts/` (one that failed to load is listed with the reason, in red).
-- **More Players** shows: max players, who can change builds (ownership), money mode, bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour). A row that does not apply to the chosen money mode is greyed out. `<` and `>` change a value; the change is written to `mods/configs/zar-more-players.ini` at once and applied:
+- The row of buttons at the top lists every loaded mod: **MORE PLAYERS** and **CO-OP SAVES** first, then each file from `mods/` and `scripts/` (one that failed to load is listed with the reason, in red).
+- **More Players** shows: max players, who can change builds (ownership), money mode, **Co-op bonus** (`+0%` to `+100%` in steps of 10), bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour). Rows that do not apply to the chosen money mode are greyed out (for example, `When players join/leave` is greyed out in `PER PLAYER` mode). A note under the rows shows what each player gets (e.g. *Each player gets 75% of a solo stage's money*), plus a dollar estimate while in a stage (e.g. *about $4,917 each this stage*). `<` and `>` change a value; the change is written to `mods/configs/zar-more-players.ini` at once and applied:
   - outside co-op it is used by the next session you host;
   - while you host, it applies now and is sent to every guest;
   - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count); **My colour** stays yours to change, and the others see the new colour at once. When another player already has your colour, a yellow line under the rows says which colour you show as instead.
@@ -95,8 +97,10 @@ A player who takes over a slot keeps the slot's old IDs and adds their own (writ
 - **A known player** gets their own builds and money back, whatever order they join in.
 - **A player whose ID is not in the save** (`unknown_players`): `take_over` (default) gives them the builds and money of a saved player who is not here (the lowest slot first) and tells everyone (*Sam took over Player 3's builds*); `fresh` starts them with the normal stage money for the player count.
 - **Two players with one ID** (a copied ini): the first in join order keeps the slot; the other counts as unknown.
-- **Saved players who are not here** (`absent_builds`): with `keep` (default) their builds stay on the map, locked (still fighting, shown as *Owned by Player 4 (away)*; nobody can sell them) and their money waits for them. With `refund_to_team` their money is shared equally among the players here (their builds stay locked).
-- **Player count changed:** a mid-planning save's money is moved to the new count the same way as when a player joins or leaves while planning (`money_rescale`); a stage-start save gives everyone this stage's money for the new count on top of their own carried money.
+- **Saved players who are not here** (`absent_builds` and `absent_money`):
+  - `absent_builds = host_controls` (default): the **host** can upgrade, move and sell an away player's builds (guests cannot). Upgraded or moved builds stay owned by the away player (the host pays for upgrades as usual) so every unsold build, including upgraded or moved ones, is theirs again when they come back. Selling an away player's build splits the refund equally among the players present (host and present guests). With `absent_builds = locked` (alias `keep`), away players' builds stay on the map locked for everyone. Either way, they keep the *Owned by Player 4 (away)* label so everyone can see whose build it is.
+  - `absent_money = wait` (default): their saved money waits in the save unchanged until they come back. With `absent_money = share_with_team` (alias `refund_to_team`), their saved money is shared equally among the players present.
+- **Player count changed:** under the default `money_mode = per_player`, nobody else's money is rescaled on a continue or when players join or leave (every player's share is fixed). Under `scaled` or `equal_split`, a mid-planning save's money follows `money_rescale` (`recompute` rescales to the new count; `keep` leaves it as saved), and a stage-start save gives everyone this stage's money for the new count on top of their own carried money.
 
 **Joining after CONTINUE.** A saved player who joins later gets their builds and money back at once. A new ID that joins later takes over an absent slot only provisionally: if the slot's owner arrives before the next battle starts, the owner gets it back (with the money it holds then) and the newcomer moves to another free slot or starts fresh (*Player 4 is back and has their builds again; Sam moved on*). At battle start every provisional takeover becomes final. A player who leaves while planning keeps their slot: their builds stay locked and their money waits for them.
 
@@ -116,7 +120,8 @@ The game limits a player's planning money per stage (measured: $20,406.86 at Mia
 |---|---|
 | `player_ids` | `on` (match by ID) / `off` (match by join order) |
 | `unknown_players` | `take_over` / `fresh` |
-| `absent_builds` | `keep` / `refund_to_team` / `give_host` (not done yet in v0.1.3: works like `keep`) |
+| `absent_builds` | `host_controls` (host can upgrade, move and sell) / `locked` (alias `keep`) |
+| `absent_money` | `wait` / `share_with_team` (alias `refund_to_team`) |
 | `start_save_solo` | `vanilla_2p` / `fair` |
 
 ### Limits
@@ -188,12 +193,20 @@ mine = auto                     # or blue, orange, green, purple, gold, cyan, pi
 p1 = 70 170 255                 # each slot's default colour (R G B), p1..p8
 
 [economy]
-money_mode = scaled             # or equal_split, fixed_per_player
-extra_player_bonus = 0.50
-fixed_per_player_share = 0.50
-money_multiplier = 1.00
-money_rescale = recompute       # or keep
+money_mode = per_player         # or scaled, equal_split, fixed_per_player
+coop_bonus_percent = 50         # 0-100, used when money_mode = per_player (0 = 50%, 50 = 75%, 100 = 100%)
+extra_player_bonus = 0.50       # used when money_mode = scaled
+fixed_per_player_share = 0.50   # used when money_mode = fixed_per_player
+money_multiplier = 1.00         # final per-player share is always capped at 1.0 (100% of a solo grant)
+money_rescale = recompute       # or keep (ignored when money_mode = per_player)
 carry_share = vanilla_half      # or one_over_n, keep_all (see below)
+
+[saves]
+player_ids = on                 # or off
+unknown_players = take_over     # or fresh
+absent_builds = host_controls   # or locked (alias: keep)
+absent_money = wait             # or share_with_team (alias: refund_to_team)
+start_save_solo = vanilla_2p    # or fair
 
 [debug]
 debug_log = true
@@ -209,7 +222,7 @@ early_start = true              # start before the game's own code (see Mod load
 
 The split is made for the players in the session when the stage starts; a player who joins that stage later gets what each guest got then. Money carried from a co-op stage is not changed by this setting: vanilla handles it.
 
-Money is rescaled for a player who joins or leaves (`money_rescale = recompute`) only while planning. After a won stage its money is final: the results screen's unspent money carries into the next stage, whose money is worked out for the players there.
+In `scaled` / `equal_split` modes, money is rescaled for a player who joins or leaves (`money_rescale = recompute`) only while planning (in the default `per_player` mode nobody else's money is rescaled). After a won stage its money is final: the results screen's unspent money carries into the next stage, whose money is worked out for the players there. Every mode's final per-player share is capped at 1.0 (100% of a solo grant) so the game's per-frame planning money cap does not silently trim money above the solo grant total.
 
 ## Building From Source
 Requires Rust (`x86_64-pc-windows-msvc`) and MSVC Build Tools:

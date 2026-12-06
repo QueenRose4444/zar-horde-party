@@ -61,8 +61,9 @@ struct Page {
     read_only: Option<String>,
     /// Extra notes from the value source (More Players: the money line).
     info: Vec<(String, (u8, u8, u8))>,
-    /// More Players' money line for the values last read from the ini.
-    summary: String,
+    /// Last config read from `zar-more-players.ini`, so the money summary updates dynamically with
+    /// the current stage's solo grant even when the ini has not changed (D-23).
+    last_cfg: Option<crate::config::ModConfig>,
     /// The last save problem, shown in red.
     error: Option<String>,
     /// Why the selected mod's ini can't be read (it exists but is not UTF-8, is locked, ...).
@@ -84,7 +85,7 @@ static PAGE: Mutex<Page> = Mutex::new(Page {
     last_check_ms: 0,
     read_only: None,
     info: Vec::new(),
-    summary: String::new(),
+    last_cfg: None,
     error: None,
     load_error: None,
     actions: Vec::new(),
@@ -130,6 +131,8 @@ fn refresh_values(pg: &mut Page) {
     let Some(m) = mods.get(pg.selected) else { return };
     match &m.backend {
         Backend::MorePlayers => {
+            let show_money = m.settings.iter().any(|s| s.key == "money_mode");
+            let solo_grant = crate::hooks::planning::solo_stage_grant();
             if guest {
                 let (cfg, modded) = {
                     let st = state::lock();
@@ -145,7 +148,10 @@ fn refresh_values(pg: &mut Page) {
                 } else {
                     "Host's settings, read only (My colour is yours).".into()
                 });
-                pg.info = vec![(more_players::money_summary(&cfg), ui::GREY)];
+                pg.info.clear();
+                if show_money {
+                    pg.info.push((more_players::money_summary(&cfg, solo_grant), ui::GREY));
+                }
                 // The host gave this player's pick to someone who joined first: say what it shows as.
                 let note = {
                     let st = state::lock();
@@ -165,13 +171,13 @@ fn refresh_values(pg: &mut Page) {
                         Ok(text) => {
                             let cfg = text.map(|t| crate::config::ModConfig::parse(&t)).unwrap_or_default();
                             pg.values = more_players::values_for(&m.settings, &cfg);
-                            pg.summary = more_players::money_summary(&cfg);
+                            pg.last_cfg = Some(cfg);
                             pg.load_error = None;
                         }
                         Err(e) => {
                             if pg.values_for != Some(pg.selected) || pg.values.is_empty() {
                                 pg.values = more_players::values_for(&m.settings, &crate::config::ModConfig::default());
-                                pg.summary.clear();
+                                pg.last_cfg = None;
                             }
                             note_load_error(pg, e);
                         }
@@ -179,7 +185,12 @@ fn refresh_values(pg: &mut Page) {
                     pg.stamp = stamp;
                 }
                 pg.read_only = None;
-                pg.info = vec![(pg.summary.clone(), ui::GREY)];
+                pg.info.clear();
+                if show_money
+                    && let Some(cfg) = &pg.last_cfg
+                {
+                    pg.info.push((more_players::money_summary(cfg, solo_grant), ui::GREY));
+                }
                 if in_session {
                     pg.info.push(("Hosting: changes apply now, for everyone.".into(), ui::GREY));
                 }
@@ -407,7 +418,7 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     let value_x = arrow_l + ARROW_W + VALUE_W / 2.0;
     for (row, def) in m.settings.iter().enumerate().take(MAX_ROWS) {
         let Some(raw) = pg.values.get(row).cloned() else { break };
-        let active = def.active_when.as_ref().is_none_or(|(k, v)| value_of(k) == Some(v.as_str()));
+        let active = def.active_when.as_ref().is_none_or(|w| w.matches(value_of(w.key())));
         let personal = matches!(m.backend, Backend::MorePlayers) && more_players::is_personal(&def.key);
         let enabled = active && (!read_only || personal) && !unreadable;
         let (label_rgb, mut value_rgb) = if enabled { (ui::WHITE, ui::YELLOW) } else { (ui::GREY, ui::GREY) };

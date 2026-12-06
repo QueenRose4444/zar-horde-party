@@ -17,8 +17,33 @@ pub enum NumFormat {
     Percent,
     /// `0.5` shows as `+50%`
     PlusPercent,
+    /// `50` shows as `+50%` (already a percentage value, e.g. `coop_bonus_percent`)
+    PlusPercentRaw,
     /// `1.25` shows as `1.25x`
     Times,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveWhen {
+    /// Active only when setting `0` equals `1`.
+    Equals(String, String),
+    /// Active only when setting `0` does NOT equal `1`.
+    NotEquals(String, String),
+}
+
+impl ActiveWhen {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Equals(k, _) | Self::NotEquals(k, _) => k.as_str(),
+        }
+    }
+
+    pub fn matches(&self, current: Option<&str>) -> bool {
+        match self {
+            Self::Equals(_, v) => current == Some(v.as_str()),
+            Self::NotEquals(_, v) => current != Some(v.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,8 +74,8 @@ pub struct SettingDef {
     pub kind: Kind,
     /// Used when the ini has no value (or one that does not parse).
     pub default: String,
-    /// The row is greyed out unless the setting with this key has this value.
-    pub active_when: Option<(String, String)>,
+    /// The row is greyed out unless this condition on another setting's value holds.
+    pub active_when: Option<ActiveWhen>,
 }
 
 pub fn parse_bool(s: &str) -> Option<bool> {
@@ -118,6 +143,7 @@ impl NumberSpec {
             NumFormat::Plain => self.write(v),
             NumFormat::Percent => format!("{}%", (v * 100.0).round() as i64),
             NumFormat::PlusPercent => format!("+{}%", (v * 100.0).round() as i64),
+            NumFormat::PlusPercentRaw => format!("+{}%", v.round() as i64),
             NumFormat::Times => format!("{v:.2}x"),
         }
     }
@@ -282,6 +308,16 @@ mod tests {
         assert_eq!(p.step("0.00", -1), None);
         let q = number(0.05, 2.0, 0.05, 2, NumFormat::Percent, "0.50");
         assert_eq!(q.display("0.75"), "75%");
+        let r = number(0.0, 100.0, 10.0, 0, NumFormat::PlusPercentRaw, "50");
+        assert_eq!(r.display("50"), "+50%");
+        assert_eq!(r.step("50", 1).as_deref(), Some("60"));
+        assert_eq!(r.step("50", -1).as_deref(), Some("40"));
+        assert_eq!(r.step("100", 1), None);
+        assert_eq!(r.step("0", -1), None);
+        let eq = ActiveWhen::Equals("money_mode".into(), "per_player".into());
+        assert!(eq.matches(Some("per_player")) && !eq.matches(Some("scaled")));
+        let neq = ActiveWhen::NotEquals("money_mode".into(), "per_player".into());
+        assert!(!neq.matches(Some("per_player")) && neq.matches(Some("scaled")));
     }
 
     #[test]

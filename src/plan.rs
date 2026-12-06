@@ -16,7 +16,7 @@
 //!   (guest-side lines start with `p `), then `gift/rgift/gtook/rtook` and `owed = ..`.
 //! - START text: the plan text built for the host's own board, then 19 `gitem = id n`, `gmoney = ..`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Player id the owner book uses for lines whose builder left the session: nobody may edit them.
 pub const ORPHAN: u8 = 0xFF;
@@ -162,6 +162,10 @@ pub struct PlannerSlot {
     pub refused: Vec<u32>,
     pub cash: f32,
     pub cash_known: bool,
+    /// F13: wall-clock timestamp (ms, `transport::now_ms()`) when `cash` was last updated from an
+    /// edit mirror or host-side mirror adjustment, so `guest_cash` can pick the newer of this
+    /// mirror and the guest's `CASH_REPORT`.
+    pub cash_at_ms: u64,
     pub loadout: [u8; crate::game::LOADOUT_BYTES],
     pub gift: f32,
     pub gtook: f32,
@@ -198,6 +202,7 @@ impl Default for PlannerSlot {
             refused: Vec::new(),
             cash: 0.0,
             cash_known: false,
+            cash_at_ms: 0,
             loadout: [0u8; crate::game::LOADOUT_BYTES],
             gift: 0.0,
             gtook: 0.0,
@@ -226,6 +231,9 @@ impl PlannerSlot {
     /// is gone is already in it; a new stage starts new money. Nothing given before is still owed.
     pub fn stage_reset(&mut self) {
         self.cash_known = false;
+        self.cash_at_ms = 0;
+        // F1 / missed item (c): never keep a previous stage's battle-start cash across a reset.
+        self.start_cash = None;
         self.gtook = 0.0;
         self.rgift_took = 0.0;
         self.reprice = 0.0;
@@ -279,10 +287,44 @@ impl RecipientVals {
     }
 }
 
+/// Canonical `"p ..."` key for a board line (adds `"p "` to a carried plain line).
+pub fn canonical_p_line(line: &str) -> String {
+    if line.starts_with("p ") {
+        line.to_string()
+    } else {
+        format!("p {line}")
+    }
+}
+
+/// Extract every board build line from `LAST_BOARD` text in canonical `"p ..."` form.
+pub fn board_lines_of_text(board: &str) -> Vec<String> {
+    board
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| crate::players::is_board_line(l))
+        .map(canonical_p_line)
+        .collect()
+}
+
+/// Outcome of tracking a host planning tick against `OWNED_LINES` and `LAST_BOARD` (D-24).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostChange {
+    /// Non-parked lines removed from `OWNED_LINES` with their previous owner.
+    pub owned_removed: Vec<(String, Option<u8>)>,
+    /// Parked lines that were sold or cut (lost area) with their parked owner.
+    pub parked_removed: Vec<(String, u8)>,
+    /// Parked lines that were upgraded or moved by the host: `(old_line, new_line, parked_owner)`.
+    pub parked_updated: Vec<(String, String, u8)>,
+}
+
 /// Host: which player built each guest-side board line (keyed by the owned-list text, `p ...`).
 #[derive(Debug, Clone, Default)]
 pub struct OwnerBook {
     map: HashMap<String, u8>,
+    /// Lines whose ownership is tracked against `LAST_BOARD` even if vanilla dropped them from
+    /// `OWNED_LINES` (e.g. a parked build upgraded or moved by the host under D-24). Protected
+    /// from `OWNED_LINES`-only pruning in `apply_change` until removed from `LAST_BOARD`.
+    board_tracked: HashSet<String>,
 }
 
 impl OwnerBook {
@@ -295,6 +337,7 @@ impl OwnerBook {
     }
 
     pub fn remove(&mut self, line: &str) -> Option<u8> {
+        self.board_tracked.remove(line);
         self.map.remove(line)
     }
 
@@ -308,6 +351,19 @@ impl OwnerBook {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.board_tracked.clear();
+    }
+
+    /// True if any entry in the book currently belongs to a parked (away) save slot.
+    pub fn has_parked(&self) -> bool {
+        self.map.values().any(|&o| parked_slot(o).is_some())
+    }
+
+    /// Remove `board_tracked` entries that are no longer on `board` or in `owned`.
+    pub fn prune_to_board(&mut self, owned: &[String], board: &[String]) {
+        self.board_tracked.retain(|l| owned.contains(l) || board.contains(l));
+        self.map
+            .retain(|l, _| owned.contains(l) || (self.board_tracked.contains(l) && board.contains(l)));
     }
 
     /// Every `(line, builder)` entry, in no particular order.
@@ -400,6 +456,7 @@ impl OwnerBook {
         }
         for (line, _) in &removed_out {
             self.map.remove(line);
+            self.board_tracked.remove(line);
         }
         for (i, a) in added.iter().enumerate() {
             match inherit[i] {
@@ -412,10 +469,210 @@ impl OwnerBook {
                 None => {}
             }
         }
-        // Drop entries for lines no longer in the owned list.
-        self.map.retain(|l, _| after.contains(l));
+        // Drop entries for lines no longer in the owned list, keeping `board_tracked` lines (D-24
+        // host-upgraded/moved parked builds, even after their owner returns) and unremoved parked
+        // lines intact across guest batches.
+        self.map.retain(|l, o| {
+            after.contains(l)
+                || self.board_tracked.contains(l)
+                || (parked_slot(*o).is_some() && !removed_out.iter().any(|(r, _)| r == l))
+        });
         removed_out
     }
+
+    /// Track a host planning tick against both `OWNED_LINES` and `LAST_BOARD` (canonical `"p ..."`
+    /// lines from `board_lines_of_text`) so that under D-24 (`host_controls_parked == true`):
+    /// - upgrading or moving a parked build transfers `parked_owner(slot)` onto the new line
+    ///   (and marks it `board_tracked` if vanilla dropped it from `OWNED_LINES`);
+    /// - selling or cutting a parked build reports it in `parked_removed` for team refund split;
+    /// - active guests' builds are tracked exactly as in `apply_change`.
+    /// `allow_move_fallback` should be `true` when the host's money did not increase (a move or
+    /// upgrade costs `>= 0`, whereas a sale refunds money).
+    pub fn apply_host_change(
+        &mut self,
+        owned_before: &[String],
+        owned_after: &[String],
+        board_before: &[String],
+        board_after: &[String],
+        host_controls_parked: bool,
+        allow_move_fallback: bool,
+    ) -> HostChange {
+        let mut parked_entries: Vec<(String, u8)> = self
+            .map
+            .iter()
+            .filter(|(_, o)| parked_slot(**o).is_some())
+            .map(|(l, o)| (l.clone(), *o))
+            .collect();
+        parked_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if !host_controls_parked || parked_entries.is_empty() || (board_before.is_empty() && board_after.is_empty()) {
+            let removed = self.apply_change(owned_before, owned_after, HOST);
+            if !board_after.is_empty() && !self.board_tracked.is_empty() {
+                self.prune_to_board(owned_after, board_after);
+            }
+            let mut out = HostChange::default();
+            for (l, o) in removed {
+                if let Some(po) = o.filter(|v| parked_slot(*v).is_some()) {
+                    out.parked_removed.push((l, po));
+                } else {
+                    out.owned_removed.push((l, o));
+                }
+            }
+            return out;
+        }
+
+        // Multiset diff of board_before -> board_after.
+        let mut before_counts: HashMap<&str, usize> = HashMap::new();
+        for l in board_before {
+            *before_counts.entry(l.as_str()).or_insert(0) += 1;
+        }
+        let mut after_counts: HashMap<&str, usize> = HashMap::new();
+        for l in board_after {
+            *after_counts.entry(l.as_str()).or_insert(0) += 1;
+        }
+        let mut b_added: Vec<String> = Vec::new();
+        let mut seen_before = before_counts.clone();
+        for l in board_after {
+            if let Some(c) = seen_before.get_mut(l.as_str())
+                && *c > 0
+            {
+                *c -= 1;
+                continue;
+            }
+            // Don't match a line already owned by an active guest or group.
+            if self.map.get(l).is_some_and(|&o| parked_slot(o).is_none()) {
+                continue;
+            }
+            b_added.push(l.clone());
+        }
+
+        let mut kept_parked: Vec<(String, u8)> = Vec::new();
+        let mut gone_parked: Vec<(String, u8)> = Vec::new();
+        for (line, owner) in parked_entries {
+            if after_counts.get(line.as_str()).copied().unwrap_or(0) > 0 {
+                kept_parked.push((line, owner));
+            } else {
+                gone_parked.push((line, owner));
+            }
+        }
+
+        let mut used_added = vec![false; b_added.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; gone_parked.len()];
+
+        // Pass 1: same kind + shared coordinate/numeric tokens (catches upgrades and zone cuts).
+        for (gi, (old, _)) in gone_parked.iter().enumerate() {
+            let mut best: Option<(usize, usize)> = None;
+            for (ai, new) in b_added.iter().enumerate() {
+                if used_added[ai] || line_kind(new) != line_kind(old) {
+                    continue;
+                }
+                let sim = similarity(old, new);
+                if sim > 0 && best.is_none_or(|(_, s)| sim > s) {
+                    best = Some((ai, sim));
+                }
+            }
+            if let Some((ai, _)) = best {
+                used_added[ai] = true;
+                matched[gi] = Some(ai);
+            }
+        }
+
+        // Pass 2: moves (coordinates changed so similarity == 0), only when host did not gain
+        // net refund money in this tick.
+        if allow_move_fallback {
+            for (gi, (old, _)) in gone_parked.iter().enumerate() {
+                if matched[gi].is_some() {
+                    continue;
+                }
+                let old_tail = unit_tail_tokens(old);
+                let old_size = line_size(old);
+                let mut best: Option<(usize, i64)> = None;
+                for (ai, new) in b_added.iter().enumerate() {
+                    if used_added[ai] || line_kind(new) != line_kind(old) {
+                        continue;
+                    }
+                    let score = if base_kind(old) == "zone" {
+                        match (old_size, line_size(new)) {
+                            (Some(a), Some(b)) => -((a - b).abs().round() as i64),
+                            _ => 0,
+                        }
+                    } else if unit_tail_tokens(new) == old_tail {
+                        100
+                    } else {
+                        1
+                    };
+                    if best.is_none_or(|(_, s)| score > s) {
+                        best = Some((ai, score));
+                    }
+                }
+                if let Some((ai, _)) = best {
+                    used_added[ai] = true;
+                    matched[gi] = Some(ai);
+                }
+            }
+        }
+
+        let mut out = HostChange::default();
+        let mut parked_excluded: HashSet<String> = HashSet::new();
+        for (l, _) in &kept_parked {
+            parked_excluded.insert(l.clone());
+        }
+        for ((old, owner), m) in gone_parked.into_iter().zip(matched) {
+            parked_excluded.insert(old.clone());
+            self.map.remove(&old);
+            self.board_tracked.remove(&old);
+            match m {
+                Some(ai) => {
+                    let new = b_added[ai].clone();
+                    parked_excluded.insert(new.clone());
+                    // A cut zone that shrank lost area and generated a partial refund.
+                    if base_kind(&old) == "zone"
+                        && let (Some(a), Some(b)) = (line_size(&old), line_size(&new))
+                        && a > b + 1e-3
+                    {
+                        out.parked_removed.push((old.clone(), owner));
+                    }
+                    out.parked_updated.push((old, new, owner));
+                }
+                None => {
+                    out.parked_removed.push((old, owner));
+                }
+            }
+        }
+
+        // Run normal `apply_change` for non-parked lines in `OWNED_LINES`.
+        let np_before: Vec<String> = owned_before.iter().filter(|l| !parked_excluded.contains(*l)).cloned().collect();
+        let np_after: Vec<String> = owned_after.iter().filter(|l| !parked_excluded.contains(*l)).cloned().collect();
+        out.owned_removed = self.apply_change(&np_before, &np_after, HOST);
+
+        // Restore kept and updated parked entries; mark board_tracked whenever absent from OWNED_LINES.
+        for (l, o) in kept_parked {
+            self.map.insert(l.clone(), o);
+            if !owned_after.contains(&l) {
+                self.board_tracked.insert(l);
+            }
+        }
+        for (_, new, o) in &out.parked_updated {
+            self.map.insert(new.clone(), *o);
+            if !owned_after.contains(new) {
+                self.board_tracked.insert(new.clone());
+            }
+        }
+
+        if !self.board_tracked.is_empty() {
+            self.prune_to_board(owned_after, board_after);
+        }
+        out
+    }
+}
+
+/// Tokens of a non-zone unit line after its `(x, y)` coordinates (e.g. upgrade level), used to
+/// match a moved unit back to its away owner in Pass 2 of `apply_host_change`.
+fn unit_tail_tokens(line: &str) -> Vec<&str> {
+    line.split(" = ")
+        .nth(1)
+        .map(|v| v.split_whitespace().skip(2).collect())
+        .unwrap_or_default()
 }
 
 /// Player id of the host (never the owner of an owned-list line).
@@ -446,10 +703,26 @@ fn guest_line_prefix(line_p: &str, recipient: u8, owners: &OwnerBook, shared: bo
 /// Rewrite the board lines of a host plan or start text for `recipient`: only the recipient's own
 /// guest lines stay `g ` (theirs to edit); other guests' lines become `p ` lines, which a guest
 /// treats as its partner's (vanilla's "not yours" guard protects them).
+/// D-24: also checks `p ` and plain board lines against `owners`, so an away player's build that
+/// was upgraded or moved by the host (and may no longer sit in vanilla's `OWNED_LINES`) still
+/// goes out as `p ` while parked and returns as `g ` when its owner rejoins.
 fn rewrite_board_line(line: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> String {
     if let Some(rest) = line.strip_prefix("g ") {
         let key = format!("p {rest}");
         format!("{}{rest}", guest_line_prefix(&key, recipient, owners, shared))
+    } else if let Some(rest) = line.strip_prefix("p ") {
+        if owners.get(line).is_some() {
+            format!("{}{rest}", guest_line_prefix(line, recipient, owners, shared))
+        } else {
+            line.to_string()
+        }
+    } else if crate::players::is_board_line(line) {
+        let key = format!("p {line}");
+        if owners.get(&key).is_some() {
+            format!("{}{line}", guest_line_prefix(&key, recipient, owners, shared))
+        } else {
+            line.to_string()
+        }
     } else {
         line.to_string()
     }
@@ -779,6 +1052,16 @@ pub fn host_refund_shares(removed: &[(String, Option<u8>)], added: &[String], gu
                     add(g, wi / total / guests.len() as f64);
                 }
             }
+            // D-24 / F16: selling an away (parked) player's build splits its refund equally among
+            // every player present (the host and all active guests).
+            Some(o) if parked_slot(o).is_some() => {
+                let team = 1 + guests.len();
+                let each = wi / total / team as f64;
+                add(HOST, each);
+                for &g in guests {
+                    add(g, each);
+                }
+            }
             Some(o) if guests.contains(&o) => add(o, wi / total),
             _ => {}
         }
@@ -808,10 +1091,20 @@ pub fn decide_edit(
     owners: &OwnerBook,
     base: SaleBase,
     shared: bool,
+    present_guests: &[u8],
 ) -> EditDecision {
     let owner_of = |l: &String| owners.get(l);
     let is_foreign = |o: Option<u8>| matches!(o, Some(o) if o != sender && is_guest_owner(o));
-    if !info.removed.iter().any(|l| is_foreign(owner_of(l))) {
+    let is_parked = |o: Option<u8>| matches!(o, Some(o) if parked_slot(o).is_some());
+    let is_orphan = |o: Option<u8>| o == Some(ORPHAN);
+    // F16 / D-24: also enter the owed-split path when an edit cuts a parked or orphaned build so
+    // the host never silently pockets its `owed` (parked splits across present team; orphan drops).
+    let touches_special_owed = info.owed.is_some_and(|v| v > 0.0)
+        && info.removed.iter().any(|l| {
+            let o = owner_of(l);
+            is_parked(o) || is_orphan(o)
+        });
+    if !info.removed.iter().any(|l| is_foreign(owner_of(l))) && !touches_special_owed {
         return EditDecision::Plain;
     }
     let add_to = |out: &mut Vec<(u8, f32)>, o: u8, v: f32| match out.iter_mut().find(|(p, _)| *p == o) {
@@ -838,9 +1131,18 @@ pub fn decide_edit(
                 let share = (f64::from(owed) * wi / total) as f32;
                 match owner_of(&info.removed[i]) {
                     o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), share),
+                    // D-24 / F16: away player's build refund splits equally among present team.
+                    o if is_parked(o) => {
+                        let team = 1 + present_guests.len();
+                        let each = share / team as f32;
+                        host_share += each;
+                        for &g in present_guests {
+                            add_to(&mut credit, g, each);
+                        }
+                    }
                     // Not in the book: the host's own line (or one nobody knows the builder of).
                     None => host_share += share,
-                    // A departed player's line: nobody is owed for it.
+                    // A departed player's (ORPHAN) line: nobody is owed for it.
                     Some(_) => {}
                 }
             }
@@ -1151,13 +1453,24 @@ mod tests {
                 assert!(t.contains(&format!("g {}\n", &ZB[2..])), "{t}");
             }
         }
-        // Selling a parked build or a group build owes nobody else: no money moves.
+        // D-24 / F16: selling a parked build splits its refund equally among every present player
+        // (host + active guests); a group build splits among active guests.
         assert!(!shown_as_partner(ZB, 1, &b, false));
         assert!(shown_as_partner(ZA, 1, &b, true));
         let shares = host_refund_shares(&[(ZB.to_string(), Some(GROUP))], &[], &[1, 2]);
         assert_eq!(shares.len(), 2);
         assert!((shares.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-9);
-        assert!(host_refund_shares(&[(ZA.to_string(), Some(parked_owner(3)))], &[], &[1, 2]).is_empty());
+        let parked_shares = host_refund_shares(&[(ZA.to_string(), Some(parked_owner(3)))], &[], &[1, 2]);
+        assert_eq!(parked_shares.len(), 3);
+        assert_eq!(parked_shares.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![HOST, 1, 2]);
+        for &(_, frac) in &parked_shares {
+            assert!((frac - 1.0 / 3.0).abs() < 1e-9);
+        }
+        // Host alone (no guests present): host gets 100% of the parked refund.
+        assert_eq!(
+            host_refund_shares(&[(ZA.to_string(), Some(parked_owner(3)))], &[], &[]),
+            vec![(HOST, 1.0)]
+        );
     }
 
     #[test]
@@ -1207,21 +1520,21 @@ mod tests {
         assert_eq!(e.money, Some(400.0));
         assert_eq!(e.removed, vec![ZA.to_string()]);
         // per_player: nothing moves (vanilla's guard should not even allow it)
-        assert_eq!(decide_edit(5, 2, &e, &text, &b, base(300.0), false), EditDecision::Plain);
+        assert_eq!(decide_edit(5, 2, &e, &text, &b, base(300.0), false, &[1, 2]), EditDecision::Plain);
         // shared: B sold A's zone for 100 -> B charged back 100, A credited 100
         assert_eq!(
-            decide_edit(5, 2, &e, &text, &b, base(300.0), true),
+            decide_edit(5, 2, &e, &text, &b, base(300.0), true, &[1, 2]),
             EditDecision::Move {
                 transfer: Transfer { seq: 5, charge: Some((2, 100.0)), credit: vec![(1, 100.0)] },
                 text: None
             }
         );
         // own line: nothing moves
-        assert_eq!(decide_edit(5, 1, &e, &text, &b, base(300.0), true), EditDecision::Plain);
+        assert_eq!(decide_edit(5, 1, &e, &text, &b, base(300.0), true, &[1, 2]), EditDecision::Plain);
         // owed for cutting another guest's zone goes to that guest
         let cut = format!("money = 1\n- {ZA}\n+ p zone = 3 1 2 3 4 5 6 1 1 1\nowed = {}\n", money_to_text(30.0));
         let e2 = parse_edit_text(&cut);
-        match decide_edit(6, 2, &e2, &cut, &b, SaleBase::default(), false) {
+        match decide_edit(6, 2, &e2, &cut, &b, SaleBase::default(), false, &[1, 2]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert_eq!(transfer, Transfer { seq: 6, charge: None, credit: vec![(1, 30.0)] });
                 assert!(!t.contains("owed"));
@@ -1237,7 +1550,7 @@ mod tests {
         let host_line = "p wall = 1 2 3 4 1";
         let cut = format!("money = 1\n- {ZA}\n- {host_line}\nowed = {}\n", money_to_text(40.0));
         let e = parse_edit_text(&cut);
-        match decide_edit(7, 2, &e, &cut, &b, SaleBase::default(), false) {
+        match decide_edit(7, 2, &e, &cut, &b, SaleBase::default(), false, &[1, 2]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert_eq!(transfer.credit, vec![(1, 20.0)]);
                 assert!(t.contains(&format!("owed = {}", money_to_text(20.0))));
@@ -1259,7 +1572,7 @@ mod tests {
         );
         let e = parse_edit_text(&text);
         assert_eq!((e.gtook, e.rtook), (50.0, 20.0));
-        match decide_edit(8, 2, &e, &text, &b, base(300.0), true) {
+        match decide_edit(8, 2, &e, &text, &b, base(300.0), true, &[1, 2]) {
             EditDecision::Move { transfer, .. } => {
                 assert_eq!(transfer.charge, Some((2, 100.0)));
                 assert_eq!(transfer.credit, vec![(1, 100.0)]);
@@ -1275,15 +1588,15 @@ mod tests {
         // Review finding 7a: the same edit sells A's zone and builds a new one.
         let mixed = format!("money = 1\n- {ZA}\n+ p zone = 9 77777.5 88888.5 1 1\n");
         let e = parse_edit_text(&mixed);
-        assert!(matches!(decide_edit(9, 2, &e, &mixed, &b, base(300.0), true), EditDecision::Refuse(_)));
+        assert!(matches!(decide_edit(9, 2, &e, &mixed, &b, base(300.0), true, &[1, 2]), EditDecision::Refuse(_)));
         // Review finding 7c: no known base (after a refused edit, a rescale or a stage reset).
         let text = format!("money = {}\n- {ZA}\n", money_to_text(400.0));
         let e = parse_edit_text(&text);
-        assert!(matches!(decide_edit(9, 2, &e, &text, &b, SaleBase::default(), true), EditDecision::Refuse(_)));
+        assert!(matches!(decide_edit(9, 2, &e, &text, &b, SaleBase::default(), true, &[1, 2]), EditDecision::Refuse(_)));
         // A move of A's zone (similar line) is not a sale.
         let moved = format!("money = {}\n- {ZA}\n+ {}\n", money_to_text(290.0), ZA.replace("11029.544", "11030.000"));
         let e = parse_edit_text(&moved);
-        assert_eq!(decide_edit(9, 2, &e, &moved, &b, base(300.0), true), EditDecision::Plain);
+        assert_eq!(decide_edit(9, 2, &e, &moved, &b, base(300.0), true, &[1, 2]), EditDecision::Plain);
     }
 
     #[test]
@@ -1295,7 +1608,7 @@ mod tests {
         let host_line = "wall = 5 6 7 8 1";
         let text = format!("money = {}\n- {host_line}\n- {ZA}\nowed = {}\n", money_to_text(400.0), money_to_text(40.0));
         let e = parse_edit_text(&text);
-        match decide_edit(10, 2, &e, &text, &b, base(300.0), true) {
+        match decide_edit(10, 2, &e, &text, &b, base(300.0), true, &[1, 2]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert_eq!(transfer.charge, Some((2, 100.0)));
                 assert_eq!(transfer.credit, vec![(1, 100.0)]);
@@ -1307,7 +1620,7 @@ mod tests {
         // The same cut with no sale (B's balance did not rise): only the owed part.
         let flat = format!("money = {}\n- {host_line}\n- {ZA}\nowed = {}\n", money_to_text(300.0), money_to_text(40.0));
         let e = parse_edit_text(&flat);
-        match decide_edit(11, 2, &e, &flat, &b, base(300.0), true) {
+        match decide_edit(11, 2, &e, &flat, &b, base(300.0), true, &[1, 2]) {
             EditDecision::Move { transfer, text: Some(_) } => {
                 assert_eq!((transfer.charge, transfer.credit), (None, vec![]));
             }
@@ -1323,7 +1636,7 @@ mod tests {
             money_to_text(25.0)
         );
         let e = parse_edit_text(&cut);
-        match decide_edit(12, 2, &e, &cut, &b, base(300.0), true) {
+        match decide_edit(12, 2, &e, &cut, &b, base(300.0), true, &[1, 2]) {
             EditDecision::Move { transfer, .. } => {
                 assert_eq!(transfer.charge, Some((2, 100.0)));
                 assert_eq!(transfer.credit, vec![(1, 100.0)]);
@@ -1331,7 +1644,7 @@ mod tests {
             d => panic!("{d:?}"),
         }
         // per_player is unchanged: the owed split only (A's zone counted as the partner's).
-        match decide_edit(13, 2, &e, &cut, &b, base(300.0), false) {
+        match decide_edit(13, 2, &e, &cut, &b, base(300.0), false, &[1, 2]) {
             EditDecision::Move { transfer, .. } => assert_eq!(transfer.charge, None),
             d => panic!("{d:?}"),
         }
@@ -1496,7 +1809,7 @@ mod tests {
             money_to_text(40.0)
         );
         let e = parse_edit_text(&text);
-        match decide_edit(11, 3, &e, &text, &b, SaleBase::default(), false) {
+        match decide_edit(11, 3, &e, &text, &b, SaleBase::default(), false, &[1, 2, 3]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert_eq!(transfer.credit, vec![(1, 20.0), (2, 10.0)]); // the departed share (10) goes to nobody
                 assert!(!t.contains("owed")); // no host line was cut
@@ -1506,7 +1819,7 @@ mod tests {
         // Mixed kinds cannot be compared: one share per counted line, never the cutter's own.
         let text = format!("money = 1\n- {A_BIG}\n- {C_OWN}\n- p wall = 1 2 3 4\nowed = {}\n", money_to_text(30.0));
         let e = parse_edit_text(&text);
-        match decide_edit(12, 3, &e, &text, &b, SaleBase::default(), false) {
+        match decide_edit(12, 3, &e, &text, &b, SaleBase::default(), false, &[1, 2, 3]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert_eq!(transfer.credit, vec![(1, 15.0)]);
                 assert!(t.contains(&format!("owed = {}", money_to_text(15.0)))); // the unknown wall's share stays with the host
@@ -1518,7 +1831,7 @@ mod tests {
         let host_zone = "zone = 4 6000.5 6000.5 6010.5 6000.5 6010.5 6010.5 6000.5 6010.5 1 1 1 1";
         let text = format!("money = 1\n- {A_BIG}\n- {host_zone}\nowed = {}\n", money_to_text(8.0));
         let e = parse_edit_text(&text);
-        match decide_edit(13, 3, &e, &text, &b, base(100.0), true) {
+        match decide_edit(13, 3, &e, &text, &b, base(100.0), true, &[1, 2, 3]) {
             EditDecision::Move { transfer, text: Some(t) } => {
                 assert!(transfer.credit.is_empty());
                 assert!(t.contains(&format!("owed = {}", money_to_text(8.0))));
@@ -1628,14 +1941,115 @@ mod tests {
             gtook: 5.0,
             partner_gtook: 5.0,
             cash_known: true,
+            cash_at_ms: 12_345,
+            start_cash: Some(777.0),
             reprice: 3.0,
             ..Default::default()
         };
         s.add_refused(&[2, 2, 3]);
         assert_eq!(s.refused, vec![2, 3]);
         s.stage_reset();
-        assert_eq!((s.ack, s.cash_known, s.reprice, s.refused.len()), (9, false, 0.0, 0));
+        assert_eq!((s.ack, s.cash_known, s.cash_at_ms, s.start_cash, s.reprice, s.refused.len()), (9, false, 0, None, 0.0, 0));
         // The gift is not given twice after a retry.
         assert_eq!((s.gift, s.rgift, s.gtook, s.partner_gtook), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn f16_d24_decide_edit_splits_parked_owed_across_present_team_and_drops_orphan() {
+        let mut b = OwnerBook::default();
+        b.set(ZA, parked_owner(3));
+        b.set(ZB, ORPHAN);
+        // Guest 1 cuts ONLY a parked zone (no other active guest lines): owed = 30 split across
+        // host + guests [1, 2] = 10 each!
+        let text = format!("money = 1\n- {ZA}\nowed = {}\n", money_to_text(30.0));
+        let e = parse_edit_text(&text);
+        match decide_edit(1, 1, &e, &text, &b, SaleBase::default(), false, &[1, 2]) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert_eq!(transfer.charge, None);
+                assert_eq!(transfer.credit, vec![(1, 10.0), (2, 10.0)]);
+                assert!(t.contains(&format!("owed = {}", money_to_text(10.0))));
+            }
+            d => panic!("{d:?}"),
+        }
+        // Guest 1 cuts ONLY an orphaned zone: owed is stripped so host does NOT pocket it.
+        let text_o = format!("money = 1\n- {ZB}\nowed = {}\n", money_to_text(25.0));
+        let eo = parse_edit_text(&text_o);
+        match decide_edit(2, 1, &eo, &text_o, &b, SaleBase::default(), false, &[1, 2]) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert!(transfer.credit.is_empty());
+                assert!(!t.contains("owed"));
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn d24_host_upgrade_move_and_sell_preserve_away_ownership_until_rejoin() {
+        let mut owners = OwnerBook::default();
+        let g1 = "p garrison = 13707.162 9996.553 1".to_string();
+        let g1_up = "p garrison = 13707.162 9996.553 2".to_string();
+        let g1_moved = "p garrison = 14500.000 8800.000 2".to_string();
+        let guest_line = ZB.to_string();
+        owners.set(&g1, parked_owner(3));
+        owners.set(&guest_line, 1);
+
+        // 1) Host upgrades away player's garrison (vanilla drops it from OWNED_LINES).
+        let ch1 = owners.apply_host_change(
+            &[g1.clone(), guest_line.clone()],
+            &[guest_line.clone()],
+            &[g1.clone(), guest_line.clone()],
+            &[g1_up.clone(), guest_line.clone()],
+            true,
+            true,
+        );
+        assert!(ch1.parked_removed.is_empty());
+        assert_eq!(ch1.parked_updated, vec![(g1.clone(), g1_up.clone(), parked_owner(3))]);
+        assert_eq!(owners.get(&g1_up), Some(parked_owner(3)));
+        assert_eq!(owners.get(&g1), None);
+
+        // 2) Active guest 1 places a new line: guest batch MUST NOT prune the host-upgraded parked line.
+        let guest_new = "p wall = 10.000 20.000 30.000 40.000".to_string();
+        owners.apply_change(&[guest_line.clone()], &[guest_line.clone(), guest_new.clone()], 1);
+        assert_eq!(owners.get(&g1_up), Some(parked_owner(3)));
+        assert_eq!(owners.get(&guest_new), Some(1));
+
+        // 3) Host moves the upgraded garrison to completely different coordinates (similarity == 0).
+        let ch2 = owners.apply_host_change(
+            &[guest_line.clone(), guest_new.clone()],
+            &[guest_line.clone(), guest_new.clone()],
+            &[g1_up.clone(), guest_line.clone(), guest_new.clone()],
+            &[g1_moved.clone(), guest_line.clone(), guest_new.clone()],
+            true,
+            true,
+        );
+        assert!(ch2.parked_removed.is_empty());
+        assert_eq!(ch2.parked_updated, vec![(g1_up.clone(), g1_moved.clone(), parked_owner(3))]);
+        assert_eq!(owners.get(&g1_moved), Some(parked_owner(3)));
+
+        // 4) While away, Plan text still shows the moved/upgraded line as `p ` to guest 1.
+        let plan_with_upgraded = format!("money = 1\n{g1_moved}\ng {}\n", &guest_line[2..]);
+        let p_guest1 = rewrite_plan_text(&plan_with_upgraded, 1, &owners, false, &RecipientVals::default());
+        assert!(p_guest1.contains(&format!("{g1_moved}\n")), "{p_guest1}");
+
+        // 5) Away owner (slot 3) rejoins as session player 2 -> reassign returns upgraded/moved build!
+        assert_eq!(owners.reassign(parked_owner(3), 2), 1);
+        let p_owner = rewrite_plan_text(&plan_with_upgraded, 2, &owners, false, &RecipientVals::default());
+        assert!(p_owner.contains(&format!("g {}\n", &g1_moved[2..])), "{p_owner}");
+
+        // 6) Host sells another parked build -> reported in parked_removed (no false match on new build).
+        let g2 = "p garrison = 12000.000 11000.000 1".to_string();
+        owners.set(&g2, parked_owner(4));
+        let ch3 = owners.apply_host_change(
+            &[g2.clone(), guest_line.clone(), guest_new.clone()],
+            &[guest_line.clone(), guest_new.clone()],
+            &[g2.clone(), g1_moved.clone(), guest_line.clone(), guest_new.clone()],
+            &[g1_moved.clone(), guest_line.clone(), guest_new.clone()],
+            true,
+            false,
+        );
+        assert_eq!(ch3.parked_removed, vec![(g2.clone(), parked_owner(4))]);
+        assert!(ch3.parked_updated.is_empty());
+        assert_eq!(owners.get(&g2), None);
+        assert_eq!(owners.get(&g1_moved), Some(2));
     }
 }

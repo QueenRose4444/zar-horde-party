@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::registry::{Backend, ModEntry, Status};
-use super::settings::{parse_choices, Kind, NumFormat, NumberSpec, SettingDef};
+use super::settings::{parse_choices, ActiveWhen, Kind, NumFormat, NumberSpec, SettingDef};
 use crate::config::{CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode, Rgb, DEFAULT_CONFIG_INI, PALETTE};
 
 fn row(section: &str, key: &str, label: &str, kind: Kind, default: &str) -> SettingDef {
@@ -23,18 +23,29 @@ fn num(min: f64, max: f64, step: f64, decimals: u8, format: NumFormat) -> Kind {
 
 /// The rows, in page order. Ranges stay inside what `ModConfig::parse` accepts.
 pub fn settings() -> Vec<SettingDef> {
+    let mut coop_bonus = row("economy", "coop_bonus_percent", "Co-op bonus", num(0.0, 100.0, 10.0, 0, NumFormat::PlusPercentRaw), "50");
+    coop_bonus.active_when = Some(ActiveWhen::Equals("money_mode".into(), "per_player".into()));
     let mut bonus = row("economy", "extra_player_bonus", "Bonus per extra player", num(0.0, 2.0, 0.05, 2, NumFormat::PlusPercent), "0.50");
-    bonus.active_when = Some(("money_mode".into(), "scaled".into()));
-    let mut fixed = row("economy", "fixed_per_player_share", "Money each (fixed)", num(0.05, 2.0, 0.05, 2, NumFormat::Percent), "0.50");
-    fixed.active_when = Some(("money_mode".into(), "fixed_per_player".into()));
+    bonus.active_when = Some(ActiveWhen::Equals("money_mode".into(), "scaled".into()));
+    let mut fixed = row("economy", "fixed_per_player_share", "Money each (fixed)", num(0.05, 1.0, 0.05, 2, NumFormat::Percent), "0.50");
+    fixed.active_when = Some(ActiveWhen::Equals("money_mode".into(), "fixed_per_player".into()));
+    let mut rescale = row("economy", "money_rescale", "When players join/leave", Kind::Choice(parse_choices("recompute=RESCALE|keep=KEEP")), "recompute");
+    rescale.active_when = Some(ActiveWhen::NotEquals("money_mode".into(), "per_player".into()));
     vec![
         row("coop", "max_players", "Max players", num(2.0, 8.0, 1.0, 0, NumFormat::Plain), "4"),
         row("coop", "ownership_mode", "Who can change builds", Kind::Choice(parse_choices("per_player=OWNER ONLY|shared=ANYONE")), "per_player"),
-        row("economy", "money_mode", "Money mode", Kind::Choice(parse_choices("scaled=SCALED|equal_split=EQUAL SPLIT|fixed_per_player=FIXED EACH")), "scaled"),
+        row(
+            "economy",
+            "money_mode",
+            "Money mode",
+            Kind::Choice(parse_choices("per_player=PER PLAYER|scaled=SCALED|equal_split=EQUAL SPLIT|fixed_per_player=FIXED EACH")),
+            "per_player",
+        ),
+        coop_bonus,
         bonus,
         fixed,
         row("economy", "money_multiplier", "Money multiplier", num(0.1, 5.0, 0.05, 2, NumFormat::Times), "1.00"),
-        row("economy", "money_rescale", "When players join/leave", Kind::Choice(parse_choices("recompute=RESCALE|keep=KEEP")), "recompute"),
+        rescale,
         row("economy", "carry_share", "Host keeps solo savings", Kind::Choice(parse_choices("vanilla_half=HALF|one_over_n=1/N|keep_all=ALL")), "vanilla_half"),
         row("colors", "mine", "My colour", Kind::Choice(parse_choices(&my_color_choices())), "auto"),
     ]
@@ -49,9 +60,16 @@ pub fn saves_settings() -> Vec<SettingDef> {
         row(
             "saves",
             "absent_builds",
-            "Builds of absent players",
-            Kind::Choice(parse_choices("keep=KEEP FOR THEM|give_host=HOST'S (NOT YET)|refund_to_team=MONEY TO TEAM")),
-            "keep",
+            "Away players' builds",
+            Kind::Choice(parse_choices("host_controls=HOST CONTROLS|locked=LOCKED")),
+            "host_controls",
+        ),
+        row(
+            "saves",
+            "absent_money",
+            "Away players' money",
+            Kind::Choice(parse_choices("wait=WAITS FOR THEM|share_with_team=SHARE WITH TEAM")),
+            "wait",
         ),
         row("saves", "start_save_solo", "Stage-start save without mod", Kind::Choice(parse_choices("vanilla_2p=HOST'S OWN|fair=WHOLE TEAM")), "vanilla_2p"),
     ]
@@ -97,11 +115,13 @@ pub fn values_for(defs: &[SettingDef], cfg: &ModConfig) -> Vec<String> {
             }
             .into(),
             "money_mode" => match cfg.money_mode {
+                MoneyMode::PerPlayer => "per_player",
                 MoneyMode::Scaled => "scaled",
                 MoneyMode::EqualSplit => "equal_split",
                 MoneyMode::FixedPerPlayer => "fixed_per_player",
             }
             .into(),
+            "coop_bonus_percent" => cfg.coop_bonus_percent.to_string(),
             "extra_player_bonus" => format!("{:.2}", cfg.extra_player_bonus),
             "fixed_per_player_share" => format!("{:.2}", cfg.fixed_per_player_share),
             "money_multiplier" => format!("{:.2}", cfg.money_multiplier),
@@ -123,13 +143,54 @@ pub fn values_for(defs: &[SettingDef], cfg: &ModConfig) -> Vec<String> {
         .collect()
 }
 
-/// One line on what each player gets: `Stage money each: 2P 75%, 3P 67%, 4P 63%`.
-pub fn money_summary(cfg: &ModConfig) -> String {
-    let top = cfg.max_players.clamp(2, 4);
-    let parts: Vec<String> = (2..=top)
-        .map(|n| format!("{n}P {}%", (cfg.per_player_grant_share(n) * 100.0).round() as i64))
-        .collect();
-    format!("Stage money each: {}", parts.join(", "))
+/// Format a rounded dollar amount with comma thousands separators (`4917.0` -> `"$4,917"`).
+pub fn format_dollars(amount: f64) -> String {
+    let n = amount.round().max(0.0) as u64;
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    out.push('$');
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Summary note on what each player gets (D-23):
+/// - Constant-share modes (`per_player`, `fixed_per_player`): `"Each player gets 75% of a solo stage's money"`,
+///   plus `" (about $4,917 each this stage)"` when the current stage's solo grant is known.
+/// - Player-count modes (`scaled`, `equal_split`): `"Stage money each: 2P 75%, 3P 67%, 4P 63%"`
+///   (with `(~$...)` estimates when `solo_grant` is known).
+pub fn money_summary(cfg: &ModConfig, solo_grant: Option<f64>) -> String {
+    let solo = solo_grant.filter(|&g| g.is_finite() && g > 0.0);
+    match cfg.money_mode {
+        MoneyMode::PerPlayer | MoneyMode::FixedPerPlayer => {
+            let share = cfg.per_player_grant_share(2);
+            let pct = (share * 100.0).round() as i64;
+            let base = format!("Each player gets {pct}% of a solo stage's money");
+            match solo {
+                Some(g) => format!("{base} (about {} each this stage)", format_dollars(g * f64::from(share))),
+                None => base,
+            }
+        }
+        MoneyMode::Scaled | MoneyMode::EqualSplit => {
+            let top = cfg.max_players.clamp(2, 4);
+            let parts: Vec<String> = (2..=top)
+                .map(|n| {
+                    let share = cfg.per_player_grant_share(n);
+                    let pct = (share * 100.0).round() as i64;
+                    match solo {
+                        Some(g) => format!("{n}P {pct}% (~{})", format_dollars(g * f64::from(share))),
+                        None => format!("{n}P {pct}%"),
+                    }
+                })
+                .collect();
+            format!("Stage money each: {}", parts.join(", "))
+        }
+    }
 }
 
 /// The ini text with one value changed (the shipped default text when the file is missing).
@@ -182,14 +243,14 @@ mod tests {
         let defs = saves_settings();
         let d = ModConfig::default();
         let v = values_for(&defs, &d);
-        assert_eq!(v, vec!["on", "take_over", "keep", "vanilla_2p"]);
+        assert_eq!(v, vec!["on", "take_over", "host_controls", "wait", "vanilla_2p"]);
         let mut text = DEFAULT_CONFIG_INI.to_string();
         for (def, val) in defs.iter().zip(&v) {
             assert_eq!(&def.effective(Some(val)), val, "{}", def.key);
             text = crate::ini_edit::set(&text, &def.section, &def.key, &def.step(val, 1).unwrap());
         }
         let c = ModConfig::parse(&text);
-        assert_eq!(values_for(&defs, &c), vec!["off", "fresh", "give_host", "fair"]);
+        assert_eq!(values_for(&defs, &c), vec!["off", "fresh", "locked", "share_with_team", "fair"]);
         assert!(!c.player_ids);
     }
 
@@ -199,6 +260,7 @@ mod tests {
         let d = ModConfig::default();
         let v = values(&d);
         assert_eq!(v.len(), defs.len());
+        assert_eq!(defs.len(), 10);
         assert_eq!(v[0], "4");
         // Every default value is one the row can show, and stepping writes what the parser reads.
         let mut text = DEFAULT_CONFIG_INI.to_string();
@@ -214,7 +276,8 @@ mod tests {
         }
         assert_eq!(c.max_players, 5);
         assert_eq!(c.ownership_mode, OwnershipMode::Shared);
-        assert_eq!(c.money_mode, MoneyMode::EqualSplit);
+        assert_eq!(c.money_mode, MoneyMode::Scaled);
+        assert_eq!(c.coop_bonus_percent, 60);
         assert!((c.money_multiplier - 1.05).abs() < 1e-6);
         // `auto` steps to the first palette colour.
         assert_eq!(c.my_color, Some(0));
@@ -254,6 +317,45 @@ mod tests {
 
     #[test]
     fn summary_line() {
-        assert_eq!(money_summary(&ModConfig::default()), "Stage money each: 2P 75%, 3P 67%, 4P 63%");
+        let def = ModConfig::default();
+        assert_eq!(
+            money_summary(&def, None),
+            "Each player gets 75% of a solo stage's money"
+        );
+        assert_eq!(
+            money_summary(&def, Some(6556.0)),
+            "Each player gets 75% of a solo stage's money (about $4,917 each this stage)"
+        );
+        let scaled = ModConfig::parse("[economy]\nmoney_mode = scaled\nextra_player_bonus = 0.50\n");
+        assert_eq!(money_summary(&scaled, None), "Stage money each: 2P 75%, 3P 67%, 4P 63%");
+        assert_eq!(format_dollars(4917.0), "$4,917");
+        assert_eq!(format_dollars(500.0), "$500");
+        assert_eq!(format_dollars(1_234_567.0), "$1,234,567");
+    }
+
+    #[test]
+    fn greyed_out_rows_follow_money_mode() {
+        let defs = settings();
+        let active_for = |mode: &str| -> Vec<&str> {
+            defs.iter()
+                .filter(|d| d.active_when.as_ref().is_none_or(|w| w.matches(Some(mode))))
+                .map(|d| d.key.as_str())
+                .collect()
+        };
+        let pp = active_for("per_player");
+        assert!(pp.contains(&"coop_bonus_percent"));
+        assert!(!pp.contains(&"extra_player_bonus"));
+        assert!(!pp.contains(&"fixed_per_player_share"));
+        assert!(!pp.contains(&"money_rescale"));
+        let sc = active_for("scaled");
+        assert!(!sc.contains(&"coop_bonus_percent"));
+        assert!(sc.contains(&"extra_player_bonus"));
+        assert!(!sc.contains(&"fixed_per_player_share"));
+        assert!(sc.contains(&"money_rescale"));
+        let fx = active_for("fixed_per_player");
+        assert!(!fx.contains(&"coop_bonus_percent"));
+        assert!(!fx.contains(&"extra_player_bonus"));
+        assert!(fx.contains(&"fixed_per_player_share"));
+        assert!(fx.contains(&"money_rescale"));
     }
 }

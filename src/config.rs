@@ -5,6 +5,9 @@ pub const MAX_SUPPORTED_PLAYERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoneyMode {
+    /// Fixed per-player share of the solo stage grant, independent of player count (D-23 default):
+    /// `0.5 * (1 + coop_bonus_percent / 100)`. Joining or leaving never rescales other players.
+    PerPlayer,
     /// Total budget = 1.0 + extra_player_bonus * (N - 1), split evenly across N players.
     /// With extra_player_bonus = 0.50: 2P -> 75% each (150% total), 3P -> 66.7% each (200% total), 4P -> 62.5% each (250% total).
     /// With extra_player_bonus = 0.25: 2P -> 62.5% each (125% total), 3P -> 50% each (150% total), 4P -> 43.75% each (175% total).
@@ -45,18 +48,25 @@ pub enum CarryShare {
     KeepAll,
 }
 
-/// What happens to a saved player's builds and money when a co-op save is continued without them
-/// (`[saves] absent_builds`).
+/// What happens to a saved player's builds when a co-op save is continued without them
+/// (`[saves] absent_builds`, D-24).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbsentBuildsMode {
-    /// Their builds stay on the map, locked for everyone (still fighting); their money is parked
-    /// in the save until they come back.
-    Keep,
-    /// Meant to make their builds the host's (the host may move or sell them), their money parked.
-    /// Not done yet in v0.1.3: the continue treats it like `Keep`.
-    GiveHost,
-    /// Their money is shared equally among the players present (their builds stay, locked).
-    RefundToTeam,
+    /// The host can upgrade, move and sell their builds; guests cannot. Upgrades and moves keep
+    /// the away player's ownership; selling splits the refund equally among the players present.
+    HostControls,
+    /// Their builds stay on the map, locked for everyone (still fighting).
+    Locked,
+}
+
+/// What happens to a saved player's money when a co-op save is continued without them
+/// (`[saves] absent_money`, D-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsentMoneyMode {
+    /// Their money waits in the save until they come back.
+    Wait,
+    /// Their money is shared equally among the players present.
+    ShareWithTeam,
 }
 
 /// What a results-screen (stage-start) save holds as `resume_money` for a game without the mod
@@ -120,6 +130,9 @@ pub fn palette_index(value: &str) -> Option<usize> {
 pub struct ModConfig {
     pub max_players: usize,
     pub money_mode: MoneyMode,
+    /// Used when `money_mode = per_player` (D-23): 0..=100, default 50 (75% of a solo grant each).
+    /// `0` = vanilla 2P (50% each), `100` = full solo grant each (100%).
+    pub coop_bonus_percent: u8,
     pub extra_player_bonus: f32,
     pub fixed_per_player_share: f32,
     pub money_multiplier: f32,
@@ -161,6 +174,7 @@ pub struct ModConfig {
     /// A player whose ID is not in the save: takes over an absent saved player, or starts fresh.
     pub unknown_players: crate::coop_book::UnknownPlayers,
     pub absent_builds: AbsentBuildsMode,
+    pub absent_money: AbsentMoneyMode,
     pub start_save_solo: StartSaveSolo,
     /// This player's own ID for direct-IP co-op (`[identity] player_id`, 32 hex digits), made once
     /// on first launch. Never synced as a setting; sent in the mod's hello.
@@ -171,7 +185,8 @@ impl Default for ModConfig {
     fn default() -> Self {
         Self {
             max_players: 4,
-            money_mode: MoneyMode::Scaled,
+            money_mode: MoneyMode::PerPlayer,
+            coop_bonus_percent: 50,
             extra_player_bonus: 0.50,
             fixed_per_player_share: 0.50,
             money_multiplier: 1.0,
@@ -199,7 +214,8 @@ impl Default for ModConfig {
             hello_timeout_ms: 120_000,
             player_ids: true,
             unknown_players: crate::coop_book::UnknownPlayers::TakeOver,
-            absent_builds: AbsentBuildsMode::Keep,
+            absent_builds: AbsentBuildsMode::HostControls,
+            absent_money: AbsentMoneyMode::Wait,
             start_save_solo: StartSaveSolo::Vanilla2p,
             player_id: None,
         }
@@ -223,11 +239,21 @@ max_players = 4
 ownership_mode = per_player
 
 [economy]
-# How stage money scales with N players in co-op:
+# How stage money is set in co-op (final per-player share is capped at 100% of a solo grant,
+# because the game clamps each player's planning money every frame to the solo grant cap):
+#   per_player       = every player gets a fixed share of the solo stage grant:
+#                      50% * (1 + coop_bonus_percent / 100). Joining or leaving never changes
+#                      anyone else's money.
 #   scaled           = total budget = (1.0 + extra_player_bonus * (N - 1)), split evenly across N players
 #   equal_split      = strict vanilla 100% / N per player (50% each for 2P, 33.3% each for 3P, 25% each for 4P)
 #   fixed_per_player = every player gets fixed_per_player_share of the stage budget
-money_mode = scaled
+money_mode = per_player
+
+# Used when money_mode = per_player (0 to 100, default 50):
+#   0   = vanilla 2-player (50% of a solo grant each)
+#   50  = +50% co-op bonus (75% of a solo grant each)
+#   100 = full solo grant each (100% each)
+coop_bonus_percent = 50
 
 # Used when money_mode = scaled:
 #   0.50 (default) = +50% stage budget per extra player (2P: 75% each / 150% total; 3P: 66.7% each / 200% total; 4P: 62.5% each / 250% total)
@@ -238,10 +264,12 @@ extra_player_bonus = 0.50
 # Used when money_mode = fixed_per_player (e.g. 0.50 = half, 1.00 = full budget each)
 fixed_per_player_share = 0.50
 
-# Global multiplier applied on top of co-op stage money (1.0 = normal, 1.25 = +25% more)
+# Global multiplier applied on top of co-op stage money (1.0 = normal, 1.25 = +25% more).
+# The final per-player share is always capped at 1.0 (100% of a solo grant) to stay under the
+# game's per-frame planning money cap.
 money_multiplier = 1.00
 
-# When a player joins or leaves during planning:
+# When a player joins or leaves during planning (ignored when money_mode = per_player):
 #   recompute = everyone's stage money is rescaled to the new player count (the team total always
 #               matches the formula above; someone who already spent can go below zero)
 #   keep      = players keep what they started with; only the new player gets the new share
@@ -300,11 +328,15 @@ player_ids = on
 #   take_over = takes over the builds and money of a saved player who is not here (lowest first)
 #   fresh     = starts with the normal stage money for the new player count
 unknown_players = take_over
-# Saved players who are not here when the save is continued:
-#   keep           = their builds stay on the map (locked, still fighting); their money waits for them
-#   give_host      = not done yet in this version: works like keep
-#   refund_to_team = their money is shared equally among the players here; their builds stay locked
-absent_builds = keep
+# Saved players' builds when they are not here:
+#   host_controls = the host can upgrade, move and sell their builds (guests cannot); upgrades and
+#                   moves stay theirs when they return; selling splits the refund among the team
+#   locked        = their builds stay on the map, locked for everyone (alias: keep)
+absent_builds = host_controls
+# Saved players' money when they are not here:
+#   wait            = their saved money waits in the save until they come back
+#   share_with_team = their saved money is shared equally among the players here (alias: refund_to_team)
+absent_money = wait
 # What a results-screen save keeps as the host's carried money for a game WITHOUT this mod:
 #   vanilla_2p = the host's own leftover (removing the mod never creates money; a solo continue
 #                loses the guests' leftovers)
@@ -332,12 +364,19 @@ early_start = true
 
 impl ModConfig {
     /// Compute per-player stage money grant fraction for `player_count` connected players.
+    ///
+    /// Clamped to at most `1.0` (100% of a solo grant) across every mode: the game clamps each
+    /// player's planning money every frame to the sum of the solo stage grants so far, so any
+    /// share above `1.0` can be silently cut by the game.
     pub fn per_player_grant_share(&self, player_count: usize) -> f32 {
         let n = player_count.clamp(1, MAX_SUPPORTED_PLAYERS) as f32;
         if player_count <= 1 {
             return 1.0;
         }
         let base_share = match self.money_mode {
+            MoneyMode::PerPlayer => {
+                0.5 * (1.0 + f32::from(self.coop_bonus_percent.min(100)) / 100.0)
+            }
             MoneyMode::EqualSplit => 1.0 / n,
             MoneyMode::FixedPerPlayer => self.fixed_per_player_share.clamp(0.05, 5.0),
             MoneyMode::Scaled => {
@@ -346,7 +385,13 @@ impl ModConfig {
                 total / n
             }
         };
-        (base_share * self.money_multiplier.clamp(0.05, 10.0)).max(0.01)
+        (base_share * self.money_multiplier.clamp(0.05, 10.0)).clamp(0.01, 1.0)
+    }
+
+    /// True when joining, leaving, or continuing at a different player count should rescale other
+    /// players' stage money (F10, D-23: never under `MoneyMode::PerPlayer` or `MoneyRescale::Keep`).
+    pub fn should_rescale(&self) -> bool {
+        self.money_rescale == MoneyRescale::Recompute && self.money_mode != MoneyMode::PerPlayer
     }
 
     /// The colour player `pid` shows as when it keeps `auto` (its slot's default).
@@ -457,10 +502,18 @@ impl ModConfig {
                 }
                 ("economy", "money_mode") => {
                     cfg.money_mode = match val.to_ascii_lowercase().as_str() {
+                        "scaled" => MoneyMode::Scaled,
                         "equal_split" | "equal" => MoneyMode::EqualSplit,
                         "fixed_per_player" | "fixed" => MoneyMode::FixedPerPlayer,
-                        _ => MoneyMode::Scaled,
+                        _ => MoneyMode::PerPlayer,
                     };
+                }
+                ("economy", "coop_bonus_percent") => {
+                    if let Ok(f) = val.parse::<f32>()
+                        && f.is_finite()
+                    {
+                        cfg.coop_bonus_percent = f.round().clamp(0.0, 100.0) as u8;
+                    }
                 }
                 ("economy", "extra_player_bonus") => {
                     if let Ok(f) = val.parse::<f32>() {
@@ -532,9 +585,14 @@ impl ModConfig {
                 }
                 ("saves", "absent_builds") => {
                     cfg.absent_builds = match val.to_ascii_lowercase().as_str() {
-                        "give_host" => AbsentBuildsMode::GiveHost,
-                        "refund_to_team" => AbsentBuildsMode::RefundToTeam,
-                        _ => AbsentBuildsMode::Keep,
+                        "locked" | "keep" => AbsentBuildsMode::Locked,
+                        _ => AbsentBuildsMode::HostControls,
+                    };
+                }
+                ("saves", "absent_money") => {
+                    cfg.absent_money = match val.to_ascii_lowercase().as_str() {
+                        "share_with_team" | "refund_to_team" => AbsentMoneyMode::ShareWithTeam,
+                        _ => AbsentMoneyMode::Wait,
                     };
                 }
                 ("saves", "start_save_solo") => {
@@ -600,7 +658,7 @@ pub fn new_player_id() -> u128 {
 }
 
 /// The ini value of each co-op save setting (`[saves]`).
-pub fn saves_values(cfg: &ModConfig) -> [(&'static str, &'static str); 4] {
+pub fn saves_values(cfg: &ModConfig) -> [(&'static str, &'static str); 5] {
     [
         ("player_ids", if cfg.player_ids { "on" } else { "off" }),
         (
@@ -613,9 +671,15 @@ pub fn saves_values(cfg: &ModConfig) -> [(&'static str, &'static str); 4] {
         (
             "absent_builds",
             match cfg.absent_builds {
-                AbsentBuildsMode::Keep => "keep",
-                AbsentBuildsMode::GiveHost => "give_host",
-                AbsentBuildsMode::RefundToTeam => "refund_to_team",
+                AbsentBuildsMode::HostControls => "host_controls",
+                AbsentBuildsMode::Locked => "locked",
+            },
+        ),
+        (
+            "absent_money",
+            match cfg.absent_money {
+                AbsentMoneyMode::Wait => "wait",
+                AbsentMoneyMode::ShareWithTeam => "share_with_team",
             },
         ),
         (
@@ -635,23 +699,34 @@ mod tests {
     #[test]
     fn saves_settings_and_identity() {
         let d = ModConfig::parse(DEFAULT_CONFIG_INI);
-        // D-17 defaults: IDs on, take over, keep, vanilla_2p (removing the mod never creates money).
+        // D-17 / D-24 defaults: IDs on, take over, host_controls, wait, vanilla_2p.
         assert!(d.player_ids);
         assert_eq!(d.unknown_players, crate::coop_book::UnknownPlayers::TakeOver);
-        assert_eq!(d.absent_builds, AbsentBuildsMode::Keep);
+        assert_eq!(d.absent_builds, AbsentBuildsMode::HostControls);
+        assert_eq!(d.absent_money, AbsentMoneyMode::Wait);
         assert_eq!(d.start_save_solo, StartSaveSolo::Vanilla2p);
         assert_eq!(d.player_id, None);
         let c = ModConfig::parse(
-            "[saves]\nplayer_ids = off\nunknown_players = fresh\nabsent_builds = refund_to_team\nstart_save_solo = fair\n[identity]\nplayer_id = 0123456789abcdefFEDCBA9876543210\n",
+            "[saves]\nplayer_ids = off\nunknown_players = fresh\nabsent_builds = locked\nabsent_money = share_with_team\nstart_save_solo = fair\n[identity]\nplayer_id = 0123456789abcdefFEDCBA9876543210\n",
         );
         assert!(!c.player_ids);
         assert_eq!(c.unknown_players, crate::coop_book::UnknownPlayers::Fresh);
-        assert_eq!(c.absent_builds, AbsentBuildsMode::RefundToTeam);
+        assert_eq!(c.absent_builds, AbsentBuildsMode::Locked);
+        assert_eq!(c.absent_money, AbsentMoneyMode::ShareWithTeam);
         assert_eq!(c.start_save_solo, StartSaveSolo::Fair);
         assert_eq!(c.player_id, Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210));
-        assert_eq!(saves_values(&c).map(|(_, v)| v), ["off", "fresh", "refund_to_team", "fair"]);
-        assert_eq!(saves_values(&d).map(|(_, v)| v), ["on", "take_over", "keep", "vanilla_2p"]);
-        assert_eq!(ModConfig::parse("[saves]\nabsent_builds = give_host\n").absent_builds, AbsentBuildsMode::GiveHost);
+        assert_eq!(
+            saves_values(&c).map(|(_, v)| v),
+            ["off", "fresh", "locked", "share_with_team", "fair"]
+        );
+        assert_eq!(
+            saves_values(&d).map(|(_, v)| v),
+            ["on", "take_over", "host_controls", "wait", "vanilla_2p"]
+        );
+        // Aliases: keep -> Locked, refund_to_team -> ShareWithTeam; removed give_host -> default HostControls.
+        assert_eq!(ModConfig::parse("[saves]\nabsent_builds = keep\n").absent_builds, AbsentBuildsMode::Locked);
+        assert_eq!(ModConfig::parse("[saves]\nabsent_builds = give_host\n").absent_builds, AbsentBuildsMode::HostControls);
+        assert_eq!(ModConfig::parse("[saves]\nabsent_money = refund_to_team\n").absent_money, AbsentMoneyMode::ShareWithTeam);
         // A malformed or zero ID is no ID (a new one is made).
         for bad in ["123", "zz23456789abcdeffedcba9876543210", "00000000000000000000000000000000"] {
             assert_eq!(ModConfig::parse(&format!("[identity]\nplayer_id = {bad}\n")).player_id, None, "{bad}");
@@ -678,8 +753,58 @@ mod tests {
     }
 
     #[test]
-    fn default_scaled_bonus_50pct() {
+    fn default_per_player_mode_and_bonus() {
         let cfg = ModConfig::default();
+        assert_eq!(cfg.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(cfg.coop_bonus_percent, 50);
+        assert!(!cfg.should_rescale());
+        // Same 75% share at every player count >= 2.
+        for n in 2..=MAX_SUPPORTED_PLAYERS {
+            assert!((cfg.per_player_grant_share(n) - 0.75).abs() < 1e-6, "n={n}");
+        }
+        // 0% bonus = vanilla 2P (50% each), 100% bonus = full solo grant each.
+        let van = ModConfig::parse("[economy]\nmoney_mode = per_player\ncoop_bonus_percent = 0\n");
+        assert!((van.per_player_grant_share(2) - 0.50).abs() < 1e-6);
+        assert!((van.per_player_grant_share(4) - 0.50).abs() < 1e-6);
+        let full = ModConfig::parse("[economy]\nmoney_mode = per_player\ncoop_bonus_percent = 100\n");
+        assert!((full.per_player_grant_share(2) - 1.0).abs() < 1e-6);
+        assert!((full.per_player_grant_share(6) - 1.0).abs() < 1e-6);
+        // Out-of-range bonus clamps to 0..=100.
+        assert_eq!(ModConfig::parse("[economy]\ncoop_bonus_percent = 250\n").coop_bonus_percent, 100);
+        assert_eq!(ModConfig::parse("[economy]\ncoop_bonus_percent = -10\n").coop_bonus_percent, 0);
+        // Shipped ini parses to the new default.
+        let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
+        assert_eq!(shipped.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(shipped.coop_bonus_percent, 50);
+    }
+
+    #[test]
+    fn share_capped_at_solo_grant_across_all_modes() {
+        let pp = ModConfig::parse("[economy]\nmoney_mode = per_player\ncoop_bonus_percent = 80\nmoney_multiplier = 2.0\n");
+        assert!((pp.per_player_grant_share(3) - 1.0).abs() < 1e-6);
+        let sc = ModConfig::parse("[economy]\nmoney_mode = scaled\nextra_player_bonus = 2.0\nmoney_multiplier = 1.5\n");
+        assert!((sc.per_player_grant_share(2) - 1.0).abs() < 1e-6);
+        assert!((sc.per_player_grant_share(4) - 1.0).abs() < 1e-6);
+        let eq = ModConfig::parse("[economy]\nmoney_mode = equal_split\nmoney_multiplier = 5.0\n");
+        assert!((eq.per_player_grant_share(2) - 1.0).abs() < 1e-6);
+        let fx = ModConfig::parse("[economy]\nmoney_mode = fixed_per_player\nfixed_per_player_share = 1.5\n");
+        assert!((fx.per_player_grant_share(3) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn should_rescale_respects_mode_and_setting() {
+        assert!(!ModConfig::default().should_rescale());
+        let scaled_recompute = ModConfig::parse("[economy]\nmoney_mode = scaled\nmoney_rescale = recompute\n");
+        assert!(scaled_recompute.should_rescale());
+        let scaled_keep = ModConfig::parse("[economy]\nmoney_mode = scaled\nmoney_rescale = keep\n");
+        assert!(!scaled_keep.should_rescale());
+        let eq_recompute = ModConfig::parse("[economy]\nmoney_mode = equal_split\nmoney_rescale = recompute\n");
+        assert!(eq_recompute.should_rescale());
+    }
+
+    #[test]
+    fn scaled_bonus_50pct() {
+        let cfg = ModConfig::parse("[economy]\nmoney_mode = scaled\nextra_player_bonus = 0.50\n");
         assert!((cfg.per_player_grant_share(2) - 0.75).abs() < 1e-5);
         assert!((cfg.per_player_grant_share(3) - (2.0 / 3.0)).abs() < 1e-5);
         assert!((cfg.per_player_grant_share(4) - 0.625).abs() < 1e-5);

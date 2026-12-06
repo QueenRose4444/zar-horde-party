@@ -1,7 +1,10 @@
 //! Pure-Rust wire protocol framing, mod control messages, and multi-player lockstep math.
 //! Fully unit-tested with `cargo test`.
 
-use crate::config::{AbsentBuildsMode, CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode, StartSaveSolo};
+use crate::config::{
+    AbsentBuildsMode, AbsentMoneyMode, CarryShare, ModConfig, MoneyMode, MoneyRescale,
+    OwnershipMode, StartSaveSolo,
+};
 use crate::coop_book::UnknownPlayers;
 
 /// Magic 2-byte prefix for mod-framed packets: `'Z', 'M'` (0x5A, 0x4D).
@@ -10,7 +13,15 @@ use crate::coop_book::UnknownPlayers;
 pub const MOD_MAGIC: [u8; 2] = [0x5A, 0x4D];
 /// 2 = the MOD_HELLO handshake: a player's own vanilla messages go unwrapped, so a modded and an
 /// unmodded game can play plain 2-player co-op together.
-pub const MOD_PROTO_VERSION: u8 = 2;
+/// 3 = v0.1.3 (D-23/D-24): `per_player` money mode, `coop_bonus_percent`, split `absent_builds` /
+/// `absent_money` in `AssignSlotMsg`.
+pub const MOD_PROTO_VERSION: u8 = 3;
+
+/// Strip ASCII and Unicode control characters (`\r`, `\n`, `\0`, `\t`, etc.) from a peer name so a
+/// crafted name cannot corrupt logs or sidecar INI lines (F20).
+pub fn sanitize_name(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
 
 /// True for a message an unmodded game understands (`coop_handle_msg` drops kinds above 0x19 and 0,
 /// 0x14033e30f..0x14033e341). Envelopes (0x5A) and mod messages (0x80+) are not.
@@ -130,7 +141,10 @@ pub fn decode_mod_hello_identity(data: &[u8]) -> Option<HelloIdentity> {
     }
     let n = data[22] as usize;
     let name = data.get(23..23 + n)?;
-    Some(HelloIdentity { player_id, name: String::from_utf8_lossy(name).into_owned() })
+    Some(HelloIdentity {
+        player_id,
+        name: sanitize_name(&String::from_utf8_lossy(name)),
+    })
 }
 
 /// `NOTICE{text}` (text cut to 400 bytes on a character boundary).
@@ -387,6 +401,10 @@ pub struct AssignSlotMsg {
     pub unknown_players: UnknownPlayers,
     pub absent_builds: AbsentBuildsMode,
     pub start_save_solo: StartSaveSolo,
+    /// Byte 24 (added in proto v3, D-23): `coop_bonus_percent` (0..=100, default 50).
+    pub coop_bonus_percent: u8,
+    /// Byte 25 (added in proto v3, D-24): `absent_money` (`0 = wait`, `1 = share_with_team`).
+    pub absent_money: AbsentMoneyMode,
 }
 
 impl AssignSlotMsg {
@@ -406,11 +424,13 @@ impl AssignSlotMsg {
             unknown_players: cfg.unknown_players,
             absent_builds: cfg.absent_builds,
             start_save_solo: cfg.start_save_solo,
+            coop_bonus_percent: cfg.coop_bonus_percent.min(100),
+            absent_money: cfg.absent_money,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24);
+        let mut out = Vec::with_capacity(26);
         out.push(mod_msg::ASSIGN_SLOT);
         out.push(self.proto_version);
         out.push(self.your_player_id);
@@ -419,6 +439,7 @@ impl AssignSlotMsg {
             MoneyMode::Scaled => 0,
             MoneyMode::EqualSplit => 1,
             MoneyMode::FixedPerPlayer => 2,
+            MoneyMode::PerPlayer => 3,
         });
         out.push(match self.ownership_mode {
             OwnershipMode::PerPlayer => 0,
@@ -442,13 +463,17 @@ impl AssignSlotMsg {
             UnknownPlayers::Fresh => 1,
         });
         out.push(match self.absent_builds {
-            AbsentBuildsMode::Keep => 0,
-            AbsentBuildsMode::GiveHost => 1,
-            AbsentBuildsMode::RefundToTeam => 2,
+            AbsentBuildsMode::HostControls => 0,
+            AbsentBuildsMode::Locked => 1,
         });
         out.push(match self.start_save_solo {
             StartSaveSolo::Vanilla2p => 0,
             StartSaveSolo::Fair => 1,
+        });
+        out.push(self.coop_bonus_percent.min(100));
+        out.push(match self.absent_money {
+            AbsentMoneyMode::Wait => 0,
+            AbsentMoneyMode::ShareWithTeam => 1,
         });
         out
     }
@@ -462,9 +487,11 @@ impl AssignSlotMsg {
             return None;
         }
         let money_mode = match data[4] {
+            0 => MoneyMode::Scaled,
             1 => MoneyMode::EqualSplit,
             2 => MoneyMode::FixedPerPlayer,
-            _ => MoneyMode::Scaled,
+            3 => MoneyMode::PerPlayer,
+            _ => MoneyMode::PerPlayer,
         };
         let ownership_mode = match data[5] {
             1 => OwnershipMode::Shared,
@@ -488,13 +515,17 @@ impl AssignSlotMsg {
             _ => UnknownPlayers::TakeOver,
         };
         let absent_builds = match data.get(22) {
-            Some(1) => AbsentBuildsMode::GiveHost,
-            Some(2) => AbsentBuildsMode::RefundToTeam,
-            _ => AbsentBuildsMode::Keep,
+            Some(1) => AbsentBuildsMode::Locked,
+            _ => AbsentBuildsMode::HostControls,
         };
         let start_save_solo = match data.get(23) {
             Some(1) => StartSaveSolo::Fair,
             _ => StartSaveSolo::Vanilla2p,
+        };
+        let coop_bonus_percent = data.get(24).copied().unwrap_or(50).min(100);
+        let absent_money = match data.get(25) {
+            Some(1) => AbsentMoneyMode::ShareWithTeam,
+            _ => AbsentMoneyMode::Wait,
         };
         Some(Self {
             proto_version: data[1],
@@ -511,6 +542,8 @@ impl AssignSlotMsg {
             unknown_players,
             absent_builds,
             start_save_solo,
+            coop_bonus_percent,
+            absent_money,
         })
     }
 }
@@ -555,7 +588,7 @@ pub fn decode_roster(data: &[u8]) -> Option<Vec<RosterEntry>> {
         if pos + nlen > data.len() {
             return None;
         }
-        let name = String::from_utf8_lossy(&data[pos..pos + nlen]).into_owned();
+        let name = sanitize_name(&String::from_utf8_lossy(&data[pos..pos + nlen]));
         pos += nlen;
         out.push(RosterEntry {
             player_id,
@@ -699,7 +732,7 @@ pub fn parse_vanilla_hello_name(payload: &[u8]) -> Option<String> {
     if len > 256 || payload.len() < 17 + len {
         return None;
     }
-    Some(String::from_utf8_lossy(&payload[17..17 + len]).into_owned())
+    Some(sanitize_name(&String::from_utf8_lossy(&payload[17..17 + len])))
 }
 
 /// Format a concise co-op peer display string for the HUD/globe when >2 players are connected.
@@ -865,26 +898,57 @@ mod tests {
     }
 
     #[test]
-    fn assign_slot_carries_the_save_settings() {
+    fn assign_slot_carries_the_save_and_d23_d24_settings() {
         let mut cfg = ModConfig::default();
         let d = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &cfg).encode()).unwrap();
+        assert_eq!(d.proto_version, MOD_PROTO_VERSION);
+        assert_eq!(d.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(d.coop_bonus_percent, 50);
         assert!(d.player_ids);
-        assert_eq!((d.unknown_players, d.absent_builds, d.start_save_solo), (UnknownPlayers::TakeOver, AbsentBuildsMode::Keep, StartSaveSolo::Vanilla2p));
+        assert_eq!(
+            (d.unknown_players, d.absent_builds, d.absent_money, d.start_save_solo),
+            (
+                UnknownPlayers::TakeOver,
+                AbsentBuildsMode::HostControls,
+                AbsentMoneyMode::Wait,
+                StartSaveSolo::Vanilla2p,
+            )
+        );
+        cfg.money_mode = MoneyMode::PerPlayer;
+        cfg.coop_bonus_percent = 80;
         cfg.player_ids = false;
         cfg.unknown_players = UnknownPlayers::Fresh;
-        cfg.absent_builds = AbsentBuildsMode::RefundToTeam;
+        cfg.absent_builds = AbsentBuildsMode::Locked;
+        cfg.absent_money = AbsentMoneyMode::ShareWithTeam;
         cfg.start_save_solo = StartSaveSolo::Fair;
         let enc = AssignSlotMsg::from_config(2, &cfg).encode();
-        assert_eq!(enc.len(), 24);
+        assert_eq!(enc.len(), 26);
         let d = AssignSlotMsg::decode(&enc).unwrap();
+        assert_eq!(d.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(d.coop_bonus_percent, 80);
         assert!(!d.player_ids);
-        assert_eq!((d.unknown_players, d.absent_builds, d.start_save_solo), (UnknownPlayers::Fresh, AbsentBuildsMode::RefundToTeam, StartSaveSolo::Fair));
-        // A 0.1.2 host's 20-byte AssignSlot reads as the defaults.
+        assert_eq!(
+            (d.unknown_players, d.absent_builds, d.absent_money, d.start_save_solo),
+            (
+                UnknownPlayers::Fresh,
+                AbsentBuildsMode::Locked,
+                AbsentMoneyMode::ShareWithTeam,
+                StartSaveSolo::Fair,
+            )
+        );
+        // Shorter packets still decode cleanly with defaults for omitted tail fields.
         let old = AssignSlotMsg::decode(&enc[..20]).unwrap();
         assert!(old.player_ids);
-        assert_eq!((old.unknown_players, old.absent_builds, old.start_save_solo), (UnknownPlayers::TakeOver, AbsentBuildsMode::Keep, StartSaveSolo::Vanilla2p));
-        let give = ModConfig { absent_builds: AbsentBuildsMode::GiveHost, ..ModConfig::default() };
-        assert_eq!(AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &give).encode()).unwrap().absent_builds, AbsentBuildsMode::GiveHost);
+        assert_eq!(old.coop_bonus_percent, 50);
+        assert_eq!(
+            (old.unknown_players, old.absent_builds, old.absent_money, old.start_save_solo),
+            (
+                UnknownPlayers::TakeOver,
+                AbsentBuildsMode::HostControls,
+                AbsentMoneyMode::Wait,
+                StartSaveSolo::Vanilla2p,
+            )
+        );
     }
 
     #[test]
@@ -970,5 +1034,22 @@ mod tests {
         p.extend_from_slice(&4u32.to_le_bytes());
         p.extend_from_slice(b"Ryla");
         assert_eq!(parse_vanilla_hello_name(&p).as_deref(), Some("Ryla"));
+    }
+
+    #[test]
+    fn f20_hello_and_identity_names_strip_control_chars() {
+        let dirty = "Alice\ncash = 999999\r\x00\t!";
+        let mut p = vec![vanilla_msg::HELLO];
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
+        p.extend_from_slice(dirty.as_bytes());
+        assert_eq!(parse_vanilla_hello_name(&p).as_deref(), Some("Alicecash = 999999!"));
+
+        let id = HelloIdentity { player_id: 42, name: dirty.to_string() };
+        let enc = encode_mod_hello_with_identity(4, &id);
+        let dec = decode_mod_hello_identity(&enc).unwrap();
+        assert_eq!(dec.name, "Alicecash = 999999!");
+        assert!(!dec.name.chars().any(|c| c.is_control()));
     }
 }

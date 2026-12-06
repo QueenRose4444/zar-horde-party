@@ -561,8 +561,8 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
         }
         if msg_kind == vanilla_msg::START_BATTLE {
             unsafe { host_start_battle(payload) };
-        } else if msg_kind == vanilla_msg::WHERE && target_override.is_none() && unsafe { save_hooks::host_send_where_per_guest(payload) } {
-            // Each guest got its own carried savings.
+        } else if msg_kind == vanilla_msg::WHERE && unsafe { save_hooks::host_send_where_per_guest(payload, target_override) } {
+            // Each guest (or targeted guest, missed item (a)) got its own carried savings.
         } else if msg_kind == vanilla_msg::PLAN {
             // Every guest gets its own Plan: own lines, ack, refused list, gift, reprice (T2-02..05).
             unsafe { plan_host::host_send_plan(payload, target_override) };
@@ -1018,20 +1018,24 @@ unsafe fn process_incoming_packet(
             mod_msg::ASSIGN_SLOT => {
                 if let Some(msg) = AssignSlotMsg::decode(&payload) {
                     mod_log!(
-                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}, rescale={:?}, carry={:?}",
+                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, rescale={:?}, carry={:?}, absent_builds={:?}, absent_money={:?}",
                         msg.your_player_id,
                         msg.max_players,
                         msg.money_mode,
+                        msg.coop_bonus_percent,
                         msg.extra_player_bonus,
                         msg.money_multiplier,
                         msg.ownership_mode,
                         msg.money_rescale,
-                        msg.carry_share
+                        msg.carry_share,
+                        msg.absent_builds,
+                        msg.absent_money
                     );
                     let mut st = state::lock();
                     st.my_player_id = msg.your_player_id;
                     st.session_config.max_players = (msg.max_players as usize).clamp(2, MAX_SUPPORTED_PLAYERS);
                     st.session_config.money_mode = msg.money_mode;
+                    st.session_config.coop_bonus_percent = msg.coop_bonus_percent.min(100);
                     st.session_config.extra_player_bonus = msg.extra_player_bonus;
                     st.session_config.fixed_per_player_share = msg.fixed_per_player_share;
                     st.session_config.money_multiplier = msg.money_multiplier;
@@ -1041,6 +1045,7 @@ unsafe fn process_incoming_packet(
                     st.session_config.player_ids = msg.player_ids;
                     st.session_config.unknown_players = msg.unknown_players;
                     st.session_config.absent_builds = msg.absent_builds;
+                    st.session_config.absent_money = msg.absent_money;
                     st.session_config.start_save_solo = msg.start_save_solo;
                     st.peers[0].active = true;
                     st.peers[0].joined = true;
@@ -1240,10 +1245,20 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
                 let new_cfg = crate::config::ModConfig::parse(&txt);
                 st.local_config = new_cfg.clone();
                 if is_host {
-                    if st.session_config.ownership_mode != new_cfg.ownership_mode {
-                        // Each guest's Plan shows other guests' builds as its own (shared) or not:
-                        // send a fresh Plan so the new mode takes effect during this planning.
+                    if st.session_config.ownership_mode != new_cfg.ownership_mode
+                        || st.session_config.absent_builds != new_cfg.absent_builds
+                    {
+                        // Each guest's Plan shows other guests' builds as its own (shared) or not,
+                        // and host control of away builds changes the host's partner index (D-24).
                         unsafe { *game::ptr_at::<u8>(rva::COOP_RESEND_PLAN) = 1 };
+                        if st.session_config.absent_builds != new_cfg.absent_builds {
+                            plan_host::mark_partner_index_dirty();
+                        }
+                    }
+                    // F19: keep active save session's AssignConfig synced with hot-reloaded settings.
+                    if let Some(s) = st.saves.as_mut() {
+                        s.cfg.player_ids = new_cfg.player_ids;
+                        s.cfg.unknown = new_cfg.unknown_players;
                     }
                     st.session_config = new_cfg.clone();
                 }
@@ -1255,12 +1270,15 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
     };
     if let Some(cfg) = reloaded_cfg {
         mod_log!(
-            "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}",
+            "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
             cfg.max_players,
             cfg.money_mode,
+            cfg.coop_bonus_percent,
             cfg.extra_player_bonus,
             cfg.money_multiplier,
-            cfg.ownership_mode
+            cfg.ownership_mode,
+            cfg.absent_builds,
+            cfg.absent_money
         );
         if is_host {
             let pids: Vec<u8> = {
@@ -1305,12 +1323,15 @@ pub unsafe fn reload_config_now() {
         cfg
     };
     mod_log!(
-        "Applied the ini (not in a session): max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}",
+        "Applied the ini (not in a session): max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
         cfg.max_players,
         cfg.money_mode,
+        cfg.coop_bonus_percent,
         cfg.extra_player_bonus,
         cfg.money_multiplier,
-        cfg.ownership_mode
+        cfg.ownership_mode,
+        cfg.absent_builds,
+        cfg.absent_money
     );
 }
 
@@ -1458,6 +1479,17 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
             if GUEST_KEEPALIVE_SOCK.swap(sock, Ordering::Relaxed) != sock {
                 set_keepalive(sock);
             }
+            // F11: build the identity-carrying MOD_HELLO before taking `state::lock()` when a
+            // pre-hook Hello is queued in `LINK_TCP_SEND_BUF` (CLI `--coop-join` / `early_start=false`).
+            let pre_hello_pkt = {
+                let van_send = unsafe { &*game::ptr_at::<game::OdinDynArray<u8>>(rva::LINK_TCP_SEND_BUF) };
+                if !van_send.data.is_null() && van_send.len > 4 && !state::vanilla_session() {
+                    let pre = unsafe { std::slice::from_raw_parts(van_send.data, van_send.len as usize) };
+                    (pre[4] == vanilla_msg::HELLO).then(mod_hello_packet)
+                } else {
+                    None
+                }
+            };
             let mut pre_hello_patched = false;
             let (frames, alive, recv_err, send_failed) = {
                 let mut st = state::lock();
@@ -1467,11 +1499,9 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     let pre = unsafe { std::slice::from_raw_parts(van_send.data, van_send.len as usize) };
                     // That Hello went out before `detour_link_send` could put our MOD_HELLO ahead of it:
                     // do it here, or the host takes this game for an unmodded one.
-                    if pre.len() > 4 && pre[4] == vanilla_msg::HELLO && !state::vanilla_session() {
-                        let max = st.session_config.max_players.min(255) as u8;
-                        let hello = protocol::encode_mod_hello(max);
+                    if let Some(hello) = pre_hello_pkt.as_ref() {
                         st.peers[0].tcp_send_buf.extend_from_slice(&(hello.len() as u32).to_le_bytes());
-                        st.peers[0].tcp_send_buf.extend_from_slice(&hello);
+                        st.peers[0].tcp_send_buf.extend_from_slice(hello);
                         pre_hello_patched = true;
                     }
                     st.peers[0].tcp_send_buf.extend_from_slice(pre);
@@ -1652,6 +1682,8 @@ unsafe extern "C" fn detour_coop_leave(ctx: *mut c_void) {
         st.reset_session();
     }
     crate::hooks::planning::forget_carry_split();
+    // F9: clear module-level save statics (including ADJUST_SERIAL) so the next session starts clean.
+    save_hooks::reset_session();
     IN_COOP_LEAVE.store(false, Ordering::SeqCst);
     mod_log!("Co-op session left and mod state reset.");
 }

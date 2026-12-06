@@ -28,10 +28,28 @@ static ORIG_PARTNER_CARRY: AtomicUsize = AtomicUsize::new(0);
 static LAST_PARTNER_CARRY_LOGGED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// `(campaign stage, savings bits)` and the player count its carry was split for.
 static CARRY_SPLIT: std::sync::Mutex<Option<((i64, u32), usize)>> = std::sync::Mutex::new(None);
+/// `(campaign stage, solo stage grant)` recorded from vanilla's `calc_stage_money` in `detour_stage_cash`,
+/// used to show the dollar estimate on the Mods page while in a stage (D-23).
+static SOLO_STAGE_GRANT: std::sync::Mutex<Option<(i64, f64)>> = std::sync::Mutex::new(None);
 
 /// A session ended: the next session's stages are split for their own players.
 pub fn forget_carry_split() {
     *CARRY_SPLIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SOLO_STAGE_GRANT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Solo stage grant for the current stage, when known and in a stage (for the Mods page summary, D-23).
+pub fn solo_stage_grant() -> Option<f64> {
+    if game::base() == 0 {
+        return None;
+    }
+    let gs = unsafe { *game::ptr_at::<i64>(rva::GAME_STATE) };
+    if !crate::players::is_stage_state(gs) {
+        return None;
+    }
+    let stage = unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
+    let saved = *SOLO_STAGE_GRANT.lock().unwrap_or_else(|e| e.into_inner());
+    saved.and_then(|(s, v)| (s == stage && v > 0.0).then_some(v))
 }
 
 /// Detour for `FN_PARTNER_CARRY` (bug B): the solo savings the host gives each guest. Vanilla
@@ -161,6 +179,16 @@ unsafe extern "C" fn detour_calc_stage_money(a0: f32, a1: f32, ctx: *mut c_void)
 unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
     let orig: FnStageCash = unsafe { std::mem::transmute(ORIG_STAGE_CASH.load(Ordering::Relaxed)) };
     let r = unsafe { orig(ctx) };
+    // D-23: record this stage's solo grant (works in solo, host and guest) for the Mods page note.
+    let calc_addr = ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed);
+    if calc_addr != 0 {
+        let calc: FnCalcStageMoney = unsafe { std::mem::transmute(calc_addr) };
+        let solo = f64::from(unsafe { calc(1.0, 1.0, ctx) }) - f64::from(unsafe { calc(0.0, 1.0, ctx) });
+        if solo.is_finite() && solo > 0.0 {
+            let stage = unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
+            *SOLO_STAGE_GRANT.lock().unwrap_or_else(|e| e.into_inner()) = Some((stage, solo));
+        }
+    }
     if unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 2 || state::vanilla_session() {
         return r;
     }
@@ -288,9 +316,9 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
             return;
         }
     }
-    let (n_now, prev, mode, cfg) = {
+    let (n_now, prev, cfg) = {
         let st = state::lock();
-        (st.active_player_count(), st.money_n, st.session_config.money_rescale, st.session_config.clone())
+        (st.active_player_count(), st.money_n, st.session_config.clone())
     };
     let Some(n_old) = prev else {
         state::lock().money_n = Some(n_now);
@@ -299,7 +327,7 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
     if n_old == n_now {
         return;
     }
-    if mode == crate::config::MoneyRescale::Recompute {
+    if cfg.should_rescale() {
         // The arguments vanilla's call sites pass in co-op (T2-14): grant 0.5, carry 0.5 only on the
         // host when the carry was earned solo.
         let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
@@ -332,7 +360,11 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
             cfg.per_player_grant_share(n_now)
         );
     } else {
-        mod_log!("Player count {n_old} -> {n_now}: money_rescale = keep, cash unchanged.");
+        mod_log!(
+            "Player count {n_old} -> {n_now}: no rescale (mode={:?}, rescale={:?}), cash unchanged.",
+            cfg.money_mode,
+            cfg.money_rescale
+        );
     }
     state::lock().money_n = Some(n_now);
 }

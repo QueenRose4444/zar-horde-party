@@ -131,6 +131,11 @@ pub struct SlotRecord {
     /// Leftover from the previous won stage that has not been added to `cash` yet (non-zero in a
     /// [`ResumeKind::Start`] save; `0.0` in a [`ResumeKind::Board`] save).
     pub carry: f64,
+    /// Explicit "granted this stage" flag (F5): `true` when this slot has already received the
+    /// current stage's cash grant (active mid-planning save), `false` when it has not yet
+    /// received this stage's grant (stage-start save, parked from an earlier stage, or after
+    /// absent money was shared with the team).
+    pub granted: bool,
     /// Opaque loadout item lines.
     pub loadout: Vec<String>,
     /// Exact board lines owned by this slot (opaque text).
@@ -165,21 +170,27 @@ impl CoopBook {
     }
 }
 
+/// Strip control characters (`\r`, `\n`, `\0`, etc.) before writing a single-line INI value (F20).
+fn strip_ctrl(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// Serialize a [`CoopBook`] into the version-1 sidecar INI text format.
 ///
 /// Floats use `{:?}` (shortest exact decimal round-trip for `f64`). Opaque text lists (`line`,
-/// `item`) and strings (`name`, `campaign_key`) are written verbatim after `<key> = `.
+/// `item`) and strings (`name`, `campaign_key`) are stripped of control characters and written
+/// after `<key> = `.
 pub fn to_ini(book: &CoopBook) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[book]");
     let _ = writeln!(out, "version = {FORMAT_VERSION}");
-    let _ = writeln!(out, "campaign_key = {}", book.campaign_key);
+    let _ = writeln!(out, "campaign_key = {}", strip_ctrl(&book.campaign_key));
     let _ = writeln!(out, "stage = {}", book.stage);
     let _ = writeln!(out, "resume_kind = {}", book.resume_kind.as_str());
     let _ = writeln!(out, "fingerprint = 0x{:016x}", book.fingerprint);
     let _ = writeln!(out, "money_players = {}", book.money_players);
     for line in &book.group_lines {
-        let _ = writeln!(out, "group_line = {line}");
+        let _ = writeln!(out, "group_line = {}", strip_ctrl(line));
     }
 
     for slot in &book.slots {
@@ -188,16 +199,17 @@ pub fn to_ini(book: &CoopBook) -> String {
         for id in &slot.ids {
             let _ = writeln!(out, "id = {}", id.to_text());
         }
-        let _ = writeln!(out, "name = {}", slot.name);
+        let _ = writeln!(out, "name = {}", strip_ctrl(&slot.name));
         let _ = writeln!(out, "color = {} {} {}", slot.color[0], slot.color[1], slot.color[2]);
         let _ = writeln!(out, "last_seen = {}", slot.last_seen);
         let _ = writeln!(out, "cash = {:?}", slot.cash);
         let _ = writeln!(out, "carry = {:?}", slot.carry);
+        let _ = writeln!(out, "granted = {}", slot.granted);
         for item in &slot.loadout {
-            let _ = writeln!(out, "item = {item}");
+            let _ = writeln!(out, "item = {}", strip_ctrl(item));
         }
         for line in &slot.lines {
-            let _ = writeln!(out, "line = {line}");
+            let _ = writeln!(out, "line = {}", strip_ctrl(line));
         }
     }
     out
@@ -212,6 +224,7 @@ struct SlotBuilder {
     last_seen: Option<u64>,
     cash: Option<f64>,
     carry: Option<f64>,
+    granted: Option<bool>,
     loadout: Vec<String>,
     lines: Vec<String>,
 }
@@ -221,8 +234,14 @@ impl SlotBuilder {
         Self { slot, ..Self::default() }
     }
 
-    fn finish(self) -> Result<SlotRecord, String> {
+    fn finish(self, resume_kind: ResumeKind) -> Result<SlotRecord, String> {
         let s = self.slot;
+        let cash = self.cash.ok_or_else(|| format!("[slot {s}] missing required key 'cash'"))?;
+        let carry = self.carry.ok_or_else(|| format!("[slot {s}] missing required key 'carry'"))?;
+        // F5: legacy sidecars without `granted` default to the old convention so they still load.
+        let granted = self
+            .granted
+            .unwrap_or_else(|| resume_kind == ResumeKind::Board && !(cash == 0.0 && carry > 0.0));
         Ok(SlotRecord {
             slot: s,
             ids: self.ids,
@@ -231,8 +250,9 @@ impl SlotBuilder {
             last_seen: self
                 .last_seen
                 .ok_or_else(|| format!("[slot {s}] missing required key 'last_seen'"))?,
-            cash: self.cash.ok_or_else(|| format!("[slot {s}] missing required key 'cash'"))?,
-            carry: self.carry.ok_or_else(|| format!("[slot {s}] missing required key 'carry'"))?,
+            cash,
+            carry,
+            granted,
             loadout: self.loadout,
             lines: self.lines,
         })
@@ -289,7 +309,7 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
     let mut money_players: u32 = 0;
     let mut group_lines: Vec<String> = Vec::new();
 
-    let mut slots: Vec<SlotRecord> = Vec::new();
+    let mut slot_builders: Vec<SlotBuilder> = Vec::new();
     let mut seen_slots: BTreeSet<u8> = BTreeSet::new();
     let mut section = Section::None;
 
@@ -300,7 +320,7 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if let Section::Slot(builder) = std::mem::replace(&mut section, Section::None) {
-                slots.push(builder.finish()?);
+                slot_builders.push(builder);
             }
             let header = trimmed[1..trimmed.len() - 1].trim();
             let header_lower = header.to_ascii_lowercase();
@@ -409,6 +429,18 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
                             .map_err(|e| format!("line {}: {e}", line_no + 1))?,
                     );
                 }
+                "granted" => {
+                    b.granted = Some(match raw_v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => true,
+                        "false" | "0" | "no" => false,
+                        other => {
+                            return Err(format!(
+                                "line {}: invalid granted: {other:?}",
+                                line_no + 1
+                            ));
+                        }
+                    });
+                }
                 "item" => b.loadout.push(verbatim.to_string()),
                 "line" => b.lines.push(verbatim.to_string()),
                 _ => {} // Unknown keys are ignored.
@@ -418,7 +450,7 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
     }
 
     if let Section::Slot(builder) = section {
-        slots.push(builder.finish()?);
+        slot_builders.push(builder);
     }
 
     let _ = version.ok_or_else(|| "[book] missing required key 'version'".to_string())?;
@@ -429,6 +461,11 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
         resume_kind.ok_or_else(|| "[book] missing required key 'resume_kind'".to_string())?;
     let fingerprint =
         fingerprint.ok_or_else(|| "[book] missing required key 'fingerprint'".to_string())?;
+
+    let mut slots = Vec::with_capacity(slot_builders.len());
+    for b in slot_builders {
+        slots.push(b.finish(resume_kind)?);
+    }
 
     Ok(CoopBook { campaign_key, stage, resume_kind, fingerprint, money_players, slots, group_lines })
 }
@@ -951,6 +988,7 @@ pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Ve
                     last_seen: 0,
                     cash,
                     carry: 0.0,
+                    granted: out.resume_kind == ResumeKind::Board,
                     loadout: Vec::new(),
                     lines: Vec::new(),
                 });
@@ -1059,13 +1097,11 @@ pub fn check_invariant_with_refunds(
 /// Policy for absent players' builds and cash when continuing with fewer players.
 #[derive(Debug, Clone, Copy)]
 pub enum AbsentBuilds {
-    /// Leave absent slots untouched (lines stay locked on map, cash stays parked).
+    /// Leave absent slots untouched (lines stay on map, cash stays parked).
     Keep,
-    /// Move absent slots' lines to slot 0 (host); their cash stays parked in their own slots.
-    GiveHost,
     /// Remove absent slots' lines and add their value plus absent slots' `cash` and `carry`, split
-    /// equally, to present slots' `cash`. Absent slots are left with `cash = 0`, `carry = 0`, and
-    /// no lines.
+    /// equally, to present slots' `cash`. Absent slots are left with `cash = 0`, `carry = 0`,
+    /// `granted = false`, and no lines.
     RefundToTeam { line_value: fn(&str) -> f64 },
 }
 
@@ -1113,24 +1149,6 @@ pub fn apply_absent(
                 }
             }
         }
-        AbsentBuilds::GiveHost => {
-            let Some(host_idx) = out.slots.iter().position(|s| s.slot == HOST_SLOT) else {
-                log.push("ABSENT mode=give_host -> slot 0 missing; skipped".to_string());
-                return (out, log);
-            };
-            let mut moved_lines = Vec::new();
-            for slot in &mut out.slots {
-                if absent.contains(&slot.slot) && slot.slot != HOST_SLOT {
-                    let count = slot.lines.len();
-                    moved_lines.append(&mut slot.lines);
-                    log.push(format!(
-                        "ABSENT slot={} mode=give_host -> moved {count} lines to slot 0 (cash={:.2} parked)",
-                        slot.slot, slot.cash
-                    ));
-                }
-            }
-            out.slots[host_idx].lines.extend(moved_lines);
-        }
         AbsentBuilds::RefundToTeam { line_value } => {
             let present_indices: Vec<usize> = out
                 .slots
@@ -1157,6 +1175,7 @@ pub fn apply_absent(
                     slot.lines.clear();
                     slot.cash = 0.0;
                     slot.carry = 0.0;
+                    slot.granted = false;
                     pool += lines_val + cash_val + carry_val;
                     log.push(format!(
                         "ABSENT slot={} mode=refund_to_team -> refunded {line_count} lines (value={lines_val:.2}) + cash={cash_val:.2} + carry={carry_val:.2}",
@@ -1266,6 +1285,7 @@ mod tests {
                     last_seen: 1_700_000_000,
                     cash: 4392.15,
                     carry: 0.0,
+                    granted: true,
                     loadout: vec!["0 3".to_string(), "4 1".to_string()],
                     lines: lines[0..2].to_vec(),
                 },
@@ -1277,6 +1297,7 @@ mod tests {
                     last_seen: 1_700_000_001,
                     cash: 4611.75,
                     carry: 0.0,
+                    granted: true,
                     loadout: vec!["1 2".to_string()],
                     lines: lines[2..4].to_vec(),
                 },
@@ -1288,6 +1309,7 @@ mod tests {
                     last_seen: 1_700_000_002,
                     cash: 4394.55,
                     carry: 0.0,
+                    granted: true,
                     loadout: Vec::new(),
                     lines: lines[4..6].to_vec(),
                 },
@@ -1299,6 +1321,7 @@ mod tests {
                     last_seen: 1_700_000_003,
                     cash: 4581.75,
                     carry: 0.0,
+                    granted: true,
                     loadout: vec!["2 5".to_string()],
                     lines: lines[6..8].to_vec(),
                 },
@@ -1809,6 +1832,7 @@ mod tests {
                 last_seen: 1_700_000_000 + u64::from(s),
                 cash: 3226.25,
                 carry: 0.0,
+                granted: true,
                 loadout: Vec::new(),
                 lines: Vec::new(),
             });
@@ -1901,15 +1925,57 @@ mod tests {
     }
 
     #[test]
-    fn apply_absent_give_host_moves_lines_keeps_cash_parked_and_holds_invariant() {
-        let book = sample_4p_book();
-        let (after, log) = apply_absent(&book, &[3], &[0, 1, 2], AbsentBuilds::GiveHost);
-        assert_eq!(after.slot(0).unwrap().lines.len(), 4);
-        assert!(after.slot(3).unwrap().lines.is_empty());
-        assert_eq!(after.slot(3).unwrap().cash, 4581.75);
-        assert_eq!(after.slot(0).unwrap().cash, 4392.15);
-        assert!(log[0].contains("moved 2 lines to slot 0"));
-        assert!(check_invariant(&book, &after, 0.0).is_ok());
+    fn f5_granted_flag_roundtrips_and_legacy_ini_defaults() {
+        let mut book = sample_4p_book();
+        // (0, 0) with granted=false vs granted=true round-trip distinctly.
+        book.slots[2].cash = 0.0;
+        book.slots[2].carry = 0.0;
+        book.slots[2].granted = false;
+        book.slots[3].cash = 0.0;
+        book.slots[3].carry = 0.0;
+        book.slots[3].granted = true;
+        let ini = to_ini(&book);
+        let back = from_ini(&ini).unwrap();
+        assert!(!back.slot(2).unwrap().granted);
+        assert!(back.slot(3).unwrap().granted);
+
+        // Legacy Board INI without `granted` keys still loads using the old convention.
+        let mut legacy_board = sample_4p_book();
+        legacy_board.slots[3].cash = 0.0;
+        legacy_board.slots[3].carry = 450.0;
+        let stripped = to_ini(&legacy_board)
+            .lines()
+            .filter(|l| !l.starts_with("granted = "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = from_ini(&stripped).unwrap();
+        assert!(parsed.slot(0).unwrap().granted);
+        assert!(parsed.slot(1).unwrap().granted);
+        assert!(!parsed.slot(3).unwrap().granted);
+
+        // Legacy Start INI without `granted` defaults every slot to granted = false.
+        let mut legacy_start = sample_4p_book();
+        legacy_start.resume_kind = ResumeKind::Start;
+        let stripped_start = to_ini(&legacy_start)
+            .lines()
+            .filter(|l| !l.starts_with("granted = "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_start = from_ini(&stripped_start).unwrap();
+        assert!(parsed_start.slots.iter().all(|s| !s.granted));
+    }
+
+    #[test]
+    fn f20_to_ini_strips_control_chars_preventing_key_injection() {
+        let mut book = sample_4p_book();
+        book.campaign_key = "Miami\nstage = 99".to_string();
+        book.slots[1].name = "Bob\ncash = 999999\r\x00".to_string();
+        let text = to_ini(&book);
+        let parsed = from_ini(&text).expect("sanitized INI must parse cleanly");
+        assert_eq!(parsed.stage, 2);
+        assert_eq!(parsed.campaign_key, "Miamistage = 99");
+        assert_eq!(parsed.slot(1).unwrap().name, "Bobcash = 999999");
+        assert!((parsed.slot(1).unwrap().cash - 4611.75).abs() < 1e-9);
     }
 
     #[test]
@@ -1962,20 +2028,11 @@ mod tests {
     }
 
     #[test]
-    fn apply_absent_multiple_slots_give_host_and_refund_hold_invariant() {
+    fn apply_absent_multiple_slots_refund_holds_invariant() {
         let mut book = sample_4p_book();
         book.slots[2].carry = 150.0;
         let absent = [2u8, 3];
         let present = [0u8, 1];
-
-        let (given, _) = apply_absent(&book, &absent, &present, AbsentBuilds::GiveHost);
-        assert_eq!(given.slot(0).unwrap().lines.len(), 6);
-        assert!(given.slot(2).unwrap().lines.is_empty());
-        assert!(given.slot(3).unwrap().lines.is_empty());
-        assert_eq!(given.slot(2).unwrap().cash, 4394.55);
-        assert_eq!(given.slot(2).unwrap().carry, 150.0);
-        assert_eq!(given.slot(3).unwrap().cash, 4581.75);
-        assert!(check_invariant(&book, &given, 0.0).is_ok());
 
         let (refunded_lines, refunded_value) = refunded_for_absent(&book, &absent, test_line_value);
         assert_eq!(refunded_lines.len(), 4);
@@ -1988,8 +2045,10 @@ mod tests {
         );
         assert_eq!(refunded.slot(2).unwrap().cash, 0.0);
         assert_eq!(refunded.slot(2).unwrap().carry, 0.0);
+        assert!(!refunded.slot(2).unwrap().granted);
         assert_eq!(refunded.slot(3).unwrap().cash, 0.0);
         assert_eq!(refunded.slot(3).unwrap().carry, 0.0);
+        assert!(!refunded.slot(3).unwrap().granted);
         assert!(
             check_invariant_with_refunds(&book, &refunded, 0.0, &refunded_lines, refunded_value)
                 .is_ok()
@@ -2047,6 +2106,7 @@ mod tests {
                     last_seen: 0,
                     cash: 0.0,
                     carry: 1040.0,
+                    granted: false,
                     loadout: Vec::new(),
                     lines: vec!["garrison = 1".to_string()],
                 },
@@ -2058,6 +2118,7 @@ mod tests {
                     last_seen: 0,
                     cash: 0.0,
                     carry: 1154.0,
+                    granted: false,
                     loadout: Vec::new(),
                     lines: vec!["p garrison = 2".to_string()],
                 },

@@ -150,11 +150,17 @@ pub fn removed_board_lines<'a>(old: &'a str, new: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Who built a board line, as every machine writes them: a plain line is the host's own; a
-/// `p ...` line goes to `lookup` (the host's own builds of the stage are `p ` lines too, seen live
-/// 2026-12-06: `p garrison = ..` on every machine's board, missing from the host's owned list).
+/// Who built a board line, as every machine writes them: a `p ...` line goes to `lookup` (the
+/// host's own builds of the stage are `p ` lines too, seen live 2026-12-06); a plain carried line
+/// also checks `p <line>` in `lookup` (D-24: a host-upgraded/moved away build or carried guest
+/// line may appear without `p ` on `LAST_BOARD` while keyed as `p ...` in the owner book),
+/// defaulting to the host when unknown.
 pub fn line_owner(line: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
-    if line.starts_with("p ") { lookup(line) } else { Some(HOST) }
+    if line.starts_with("p ") {
+        lookup(line)
+    } else {
+        lookup(&format!("p {line}")).or(Some(HOST))
+    }
 }
 
 /// Host: its own board lines for the `OWNER_MAP` (`(line_hash, HOST)`, sorted): every `p ` board
@@ -556,6 +562,7 @@ mod tests {
         assert_eq!(removed_board_lines(&old, &new), vec![ZA, "p wall = 1 2 3 4"]);
         assert_eq!(line_owner(HZ, &lookup), Some(HOST));
         assert_eq!(line_owner(ZA, &lookup), Some(1));
+        assert_eq!(line_owner(&ZA[2..], &lookup), Some(1)); // plain carried line keyed under `p ...`
         assert_eq!(line_owner("p zone = 9", &lookup), None);
         // Player 2 touched A's zone, the host's zone and its own wall: A and the host, not 2.
         let removed = [ZA, HZ, "p wall = 1 2 3 4", "p zone = unknown"];

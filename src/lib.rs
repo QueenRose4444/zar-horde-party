@@ -113,12 +113,15 @@ unsafe fn start_mod() {
         }
     );
     mod_log!(
-        "Config: max_players={}, money_mode={:?}, extra_player_bonus={:.2}, money_mult={:.2}, ownership={:?}",
+        "Config: max_players={}, money_mode={:?}, coop_bonus={}%, extra_player_bonus={:.2}, money_mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
         cfg.max_players,
         cfg.money_mode,
+        cfg.coop_bonus_percent,
         cfg.extra_player_bonus,
         cfg.money_multiplier,
-        cfg.ownership_mode
+        cfg.ownership_mode,
+        cfg.absent_builds,
+        cfg.absent_money
     );
 
     let cfg_allow_unknown = cfg.allow_unknown_build;

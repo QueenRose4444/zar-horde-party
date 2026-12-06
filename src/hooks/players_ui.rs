@@ -23,11 +23,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::config::{Rgb, MAX_SUPPORTED_PLAYERS};
+use crate::config::{AbsentBuildsMode, Rgb, MAX_SUPPORTED_PLAYERS};
 use crate::game::{self, rva, OdinSlice};
-use crate::hooks::{lockstep, ui};
+use crate::hooks::{lockstep, plan_host, ui};
 use crate::mod_log;
 use crate::mods_page::ui::{draw_texts, text_width, Align, Text};
+use crate::plan;
 use crate::players;
 use crate::state::{self, ModState};
 
@@ -50,6 +51,10 @@ pub(crate) fn mod_session() -> bool {
 
 pub(crate) fn is_host() -> bool {
     unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 }
+}
+
+fn host_controls_absent() -> bool {
+    is_host() && state::lock().session_config.absent_builds == AbsentBuildsMode::HostControls
 }
 
 // ---------------------------------------------------------------- cursors
@@ -278,18 +283,26 @@ unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
 
 // ---------------------------------------------------------------- owners
 
-/// Who built a `p ` board line on this machine (`players::line_owner`; plain lines are the
-/// host's). `owned` is the owned list (`owned_lines`): on the host every guest line, so a line
-/// not in it is the host's own and one in it goes to the owner book; on a guest its own lines,
-/// before the host's owner map lists them. Other lines on a guest go to the owner map (the
-/// host's own lines are in it as the host's; a line not in it yet is unknown).
+/// Who built a `p ` board line on this machine (`players::line_owner`; plain lines also check
+/// `p <line>` before defaulting to the host). On the host, `st.owners` is checked first so a
+/// host-upgraded or moved away player's build keeps its away owner even if vanilla dropped it from
+/// `OWNED_LINES` (D-24); a line in `owned` without a book entry is unknown (`None`), and any other
+/// line is the host's own. On a guest, its own lines (`owned`) are `me`, else `owner_map`.
 pub(crate) fn owner_lookup<'a>(st: &'a ModState, is_host: bool, owned: &'a [String], me: u8) -> impl Fn(&str) -> Option<u8> + 'a {
     move |line: &str| {
-        let in_owned = owned.iter().any(|l| l == line);
-        match (is_host, in_owned) {
-            (true, false) => Some(crate::plan::HOST),
-            (false, true) => Some(me),
-            _ => st.guest_line_owner(line, is_host),
+        if is_host {
+            if let Some(o) = st.owners.get(line) {
+                return Some(o);
+            }
+            if owned.iter().any(|l| l == line) {
+                return None;
+            }
+            return Some(plan::HOST);
+        }
+        if owned.iter().any(|l| l == line) {
+            Some(me)
+        } else {
+            st.guest_line_owner(line, false)
         }
     }
 }
@@ -312,9 +325,16 @@ pub(crate) unsafe fn owned_lines() -> Vec<String> {
 
 /// Detour for the planning tick's guard: when it refuses a change because it touched another
 /// player's builds, put the builders' names in `peer_name` for the flash the tick writes next.
+/// D-24: on the host when `absent_builds = host_controls`, hide parked lines during the guard so
+/// the host can upgrade, move and sell away players' builds while active guests' builds stay safe.
 unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const OdinSlice<u8>, ctx: *mut c_void) -> u64 {
     let orig: FnGuard = unsafe { std::mem::transmute(ORIG_TOUCH_GUARD.load(Ordering::Relaxed)) };
-    let r = unsafe { orig(old, new, ctx) };
+    let host_ctrl = mod_session() && host_controls_absent();
+    let r = if host_ctrl {
+        unsafe { plan_host::with_parked_hidden_in_owned(|| orig(old, new, ctx)) }
+    } else {
+        unsafe { orig(old, new, ctx) }
+    };
     if r as u32 == 0 || !mod_session() {
         return r;
     }
@@ -330,7 +350,11 @@ unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const O
         if crate::logger::verbose() {
             mod_log!("Touch guard ({r}): removed {} line(s), owners {owners:?}.", removed.len());
         }
-        owners.into_iter().map(|o| st.name_of(o)).collect()
+        owners
+            .into_iter()
+            .filter(|&o| !(host_ctrl && plan::parked_slot(o).is_some()))
+            .map(|o| st.name_of(o))
+            .collect()
     };
     if !names.is_empty() {
         unsafe { ui::begin_name_override(&players::join_names(&names)) };
@@ -532,6 +556,9 @@ pub(crate) unsafe fn panel_owner(panel: *const u8) -> Option<u8> {
 }
 
 /// Detour for the stats panel's "Owned by {name}" row: the builder of the unit or zone it shows.
+/// D-24: when the host hovers an away player's build under `absent_builds = host_controls`,
+/// temporarily rebuild the unfiltered partner index (including any host-upgraded/moved away lines)
+/// so vanilla still draws "Owned by <Name> (away)", then restore the filtered index.
 unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
     type FnRow = unsafe extern "C" fn(*mut u8, *mut c_void);
     let orig: FnRow = unsafe { std::mem::transmute(ORIG_STATS_OWNER_ROW.load(Ordering::Relaxed)) };
@@ -541,10 +568,30 @@ unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
     }
     let owner = unsafe { panel_owner(panel) };
     let name = owner.map(|o| state::lock().name_of(o));
+    let show_parked_on_host = owner.is_some_and(|o| plan::parked_slot(o).is_some()) && host_controls_absent();
     if let Some(n) = &name {
         unsafe { ui::begin_name_override(n) };
     }
-    unsafe { orig(panel, ctx) };
+    if show_parked_on_host {
+        let extra: Vec<String> = {
+            let own = unsafe { owned_lines() };
+            let st = state::lock();
+            st.owners
+                .iter()
+                .filter(|(l, o)| plan::parked_slot(*o).is_some() && !own.iter().any(|x| x == *l))
+                .map(|(l, _)| l.to_string())
+                .collect()
+        };
+        unsafe {
+            plan_host::with_extra_owned_lines(&extra, || {
+                plan_host::call_orig_partner_index(ctx);
+            });
+            orig(panel, ctx);
+            plan_host::rebuild_partner_index(ctx);
+        }
+    } else {
+        unsafe { orig(panel, ctx) };
+    }
     if name.is_some() {
         unsafe { ui::end_name_override() };
     }
@@ -552,6 +599,9 @@ unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
 
 /// Detour for Refund (X) on the selection: the builders of the selected units and zones that are
 /// not this player's become `{name}` for vanilla's "that belongs to {name}" flash.
+/// D-24: on the host under `absent_builds = host_controls`, away players' builds are allowed to be
+/// sold (not added to the "not yours" flash), and their refund delta is handed to `plan_host` to
+/// split equally among every present player.
 unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
     let orig: FnCtx = unsafe { std::mem::transmute(ORIG_REFUND_SELECTION.load(Ordering::Relaxed)) };
     if !mod_session() {
@@ -559,6 +609,7 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
         return;
     }
     let host = is_host();
+    let host_ctrl = host_controls_absent();
     let units = unsafe { read_i64_list(rva::UNIT_SELECTION, rva::UNIT_SELECTION_LEN) };
     let zones = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
     let zone_own = if zones.is_empty() { Vec::new() } else { unsafe { zone_owners_of(&zones) } };
@@ -567,21 +618,46 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
     // Parsed once for the whole selection (review finding 6).
     let lines = players::unit_lines(&board);
     let own = unsafe { owned_lines() };
-    let names: Vec<String> = {
+    let (names, parked_units, parked_zones, host_sel) = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
         let lookup = owner_lookup(&st, host, &own, me);
         let mut ids: Vec<u8> = Vec::new();
-        let unit_owners = unit_pts.iter().map(|&pts| unit_builder(pts, &lines, &lookup));
-        for o in unit_owners.chain(zone_own.iter().copied()).flatten() {
-            if o != me && !ids.contains(&o) {
+        let mut pu = 0usize;
+        let mut pz = 0usize;
+        let mut hs = 0usize;
+        for &pts in &unit_pts {
+            if let Some(o) = unit_builder(pts, &lines, &lookup) {
+                if host_ctrl && plan::parked_slot(o).is_some() {
+                    pu += 1;
+                } else if o == me {
+                    hs += 1;
+                } else if !ids.contains(&o) {
+                    ids.push(o);
+                }
+            }
+        }
+        for o in zone_own.iter().copied().flatten() {
+            if host_ctrl && plan::parked_slot(o).is_some() {
+                pz += 1;
+            } else if o == me {
+                hs += 1;
+            } else if !ids.contains(&o) {
                 ids.push(o);
             }
         }
         if crate::logger::verbose() {
-            mod_log!("Refund selection: {} unit(s), {} zone(s); other builders {ids:?}.", units.len(), zones.len());
+            mod_log!("Refund selection: {} unit(s), {} zone(s); other builders {ids:?}, parked u={pu} z={pz}.", units.len(), zones.len());
         }
-        ids.into_iter().map(|o| st.name_of(o)).collect()
+        (ids.into_iter().map(|o| st.name_of(o)).collect::<Vec<_>>(), pu, pz, hs)
+    };
+    let parked_sel = parked_units + parked_zones;
+    let track_parked = host_ctrl && parked_sel > 0;
+    let money_before = if track_parked { unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) } } else { 0.0 };
+    let parked_unit_val_before = if track_parked && parked_units > 0 && host_sel > 0 {
+        unsafe { plan_host::measure_parked_units_value(ctx) }
+    } else {
+        0.0
     };
     let named = !names.is_empty();
     if named {
@@ -590,6 +666,30 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
     unsafe { orig(ctx) };
     if named {
         unsafe { ui::end_name_override() };
+    }
+    if track_parked {
+        let money_after = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        let delta = (money_after - money_before).max(0.0);
+        if delta > 0.5 {
+            let parked_part = if host_sel == 0 {
+                delta
+            } else {
+                let unit_drop = if parked_units > 0 {
+                    (parked_unit_val_before - unsafe { plan_host::measure_parked_units_value(ctx) }).max(0.0)
+                } else {
+                    0.0
+                };
+                if parked_zones == 0 {
+                    unit_drop.min(delta)
+                } else {
+                    let rem = (delta - unit_drop).max(0.0);
+                    (unit_drop + rem * (parked_zones as f32 / (parked_zones + host_sel) as f32)).min(delta)
+                }
+            };
+            if parked_part > 0.5 {
+                state::lock().parked_refund_pending += parked_part;
+            }
+        }
     }
 }
 
@@ -600,21 +700,28 @@ unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
         unsafe { orig(ctx) };
         return;
     }
+    let host_ctrl = host_controls_absent();
     let selected = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
     let owners = unsafe { zone_owners_of(&selected) };
-    let names: Vec<String> = {
+    let (names, parked_sel, host_sel) = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
         let mut ids: Vec<u8> = Vec::new();
+        let mut ps = 0usize;
+        let mut hs = 0usize;
         for o in owners.iter().flatten() {
-            if *o != me
-                && !ids.contains(o)
-            {
+            if host_ctrl && plan::parked_slot(*o).is_some() {
+                ps += 1;
+            } else if *o == me {
+                hs += 1;
+            } else if !ids.contains(o) {
                 ids.push(*o);
             }
         }
-        ids.into_iter().map(|o| st.name_of(o)).collect()
+        (ids.into_iter().map(|o| st.name_of(o)).collect::<Vec<_>>(), ps, hs)
     };
+    let track_parked = host_ctrl && parked_sel > 0;
+    let money_before = if track_parked { unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) } } else { 0.0 };
     let named = !names.is_empty();
     if named {
         unsafe { ui::begin_name_override(&players::join_names(&names)) };
@@ -622,6 +729,20 @@ unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
     unsafe { orig(ctx) };
     if named {
         unsafe { ui::end_name_override() };
+    }
+    if track_parked {
+        let money_after = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        let delta = (money_after - money_before).max(0.0);
+        if delta > 0.5 {
+            let parked_part = if host_sel == 0 {
+                delta
+            } else {
+                delta * (parked_sel as f32 / (parked_sel + host_sel) as f32)
+            };
+            if parked_part > 0.5 {
+                state::lock().parked_refund_pending += parked_part;
+            }
+        }
     }
 }
 

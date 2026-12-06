@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::{AbsentBuildsMode, MAX_SUPPORTED_PLAYERS};
+use crate::config::{AbsentBuildsMode, AbsentMoneyMode, MAX_SUPPORTED_PLAYERS};
 use crate::coop_book::{
     self, AssignConfig, Assignment, CoopBook, Joiner, Outcome, PlayerId, ResumeKind, SlotRecord, HOST_SLOT,
     MAX_SLOT,
@@ -89,9 +89,16 @@ pub fn progress_fingerprint(p: &ProgressText) -> u64 {
     coop_book::fingerprint(p.resume_stage.unwrap_or(0), &p.board_and_carry, p.board_money, p.resume_money)
 }
 
-/// Whether a sidecar belongs to this `.progress` (same campaign, stage and fingerprint).
+/// Whether a sidecar belongs to this `.progress` (F3: the `.progress` must have a co-op block,
+/// its `resume_board` must match the book's `resume_kind`, and campaign/stage/fingerprint must
+/// match).
 pub fn sidecar_matches(book: &CoopBook, stem: &str, p: &ProgressText) -> bool {
-    book.campaign_key == stem && Some(book.stage) == p.resume_stage && book.fingerprint == progress_fingerprint(p)
+    let kind = if p.resume_board { ResumeKind::Board } else { ResumeKind::Start };
+    p.coop.is_some()
+        && book.resume_kind == kind
+        && book.campaign_key == stem
+        && Some(book.stage) == p.resume_stage
+        && book.fingerprint == progress_fingerprint(p)
 }
 
 // ---------------------------------------------------------------- matching builds
@@ -163,6 +170,9 @@ pub struct Parked {
     pub carry: f64,
     /// The player count `cash` is for (0 = the book's `money_players`).
     pub money_n: u32,
+    /// F5: explicit "granted this stage" flag (true when `cash` already includes this stage's
+    /// grant; false when the player still needs this stage's grant on return).
+    pub granted: bool,
 }
 
 /// What one guest gets back on a continue or a join.
@@ -198,7 +208,7 @@ impl SaveSession {
     /// A session with no save behind it: the host holds slot 0.
     pub fn new(stem: &str, host: &Joiner, cfg: AssignConfig) -> Self {
         let mut book = empty_book(stem);
-        book.slots.push(slot_record(HOST_SLOT, host));
+        book.slots.push(slot_record(HOST_SLOT, host, true));
         let assignment = Assignment {
             per_joiner: vec![(host.session_slot, Outcome::Known { original: HOST_SLOT })],
             absent: Vec::new(),
@@ -247,28 +257,37 @@ impl SaveSession {
         } else {
             (1..=MAX_SLOT).find(|s| !used(*s))?
         };
-        self.book.slots.push(slot_record(slot, joiner));
+        let mut rec = slot_record(slot, joiner, true);
+        // F23: never duplicate an ID that is already bound to another slot in the book.
+        rec.ids.retain(|id| !self.book.slots.iter().any(|s| s.ids.contains(id)));
+        self.book.slots.push(rec);
         self.book.slots.sort_by_key(|s| s.slot);
         self.holder.insert(slot, pid);
         Some(slot)
     }
 
     /// A player left: their slot is parked with this money; returns the slot.
-    pub fn park(&mut self, pid: u8, cash: f64, carry: f64, money_n: u32) -> Option<u8> {
+    pub fn park(&mut self, pid: u8, cash: f64, carry: f64, money_n: u32, granted: bool) -> Option<u8> {
+        if pid == HOST_SLOT {
+            return None;
+        }
+        // F18: drop every assignment entry (and WHERE override) for this leaving pid first, even
+        // if they had no book slot (no ID or full book) or appeared more than once.
+        self.where_carry[pid as usize % MAX_SUPPORTED_PLAYERS] = None;
+        for i in (0..self.assignment.per_joiner.len()).rev() {
+            if self.assignment.per_joiner[i].0 == pid {
+                self.assignment.per_joiner.remove(i);
+                if i < self.assignment.joiners.len() {
+                    self.assignment.joiners.remove(i);
+                }
+            }
+        }
         let slot = self.slot_of(pid)?;
         if slot == HOST_SLOT {
             return None;
         }
         self.holder.remove(&slot);
-        self.parked.insert(slot, Parked { cash, carry, money_n });
-        self.where_carry[pid as usize % MAX_SUPPORTED_PLAYERS] = None;
-        // Any provisional takeover of theirs is over; the slot is free to be claimed again.
-        if let Some(i) = self.assignment.per_joiner.iter().position(|(s, _)| *s == pid) {
-            self.assignment.per_joiner.remove(i);
-            if i < self.assignment.joiners.len() {
-                self.assignment.joiners.remove(i);
-            }
-        }
+        self.parked.insert(slot, Parked { cash, carry, money_n, granted });
         if !self.assignment.absent.contains(&slot) {
             self.assignment.absent.push(slot);
             self.assignment.absent.sort_unstable();
@@ -283,7 +302,16 @@ impl SaveSession {
             p.carry += p.cash;
             p.cash = 0.0;
             p.money_n = 0;
+            p.granted = false;
         }
+    }
+
+    /// Stage advance (F1: results-screen CONTINUE or stage number change): clear previous-stage
+    /// `where_carry` overrides and `loaded_kind`, and roll parked slots' cash into ungranted carry.
+    pub fn on_stage_advance(&mut self) {
+        self.where_carry = [None; MAX_SUPPORTED_PLAYERS];
+        self.loaded_kind = None;
+        self.parked_to_carry();
     }
 
     /// Battle start: provisional takeovers by battle members become final, and their IDs are
@@ -320,7 +348,7 @@ fn empty_book(stem: &str) -> CoopBook {
     }
 }
 
-fn slot_record(slot: u8, j: &Joiner) -> SlotRecord {
+fn slot_record(slot: u8, j: &Joiner, granted: bool) -> SlotRecord {
     SlotRecord {
         slot,
         ids: j.id.into_iter().collect(),
@@ -329,30 +357,42 @@ fn slot_record(slot: u8, j: &Joiner) -> SlotRecord {
         last_seen: 0,
         cash: 0.0,
         carry: 0.0,
+        granted,
         loadout: Vec::new(),
         lines: Vec::new(),
     }
 }
 
-/// What a guest in slot `rec` gets back: a mid-planning save gives its cash (moved to the player
-/// count now by `rescale`); a slot that holds only leftover (away when its stage began) and a
-/// stage-start save give it as the carried savings of the guest's own stage cash.
+/// What a guest in slot `rec` gets back (F5): a mid-planning save whose slot was already granted
+/// this stage gives its cash (moved to the player count now by `rescale`); an ungranted slot or a
+/// stage-start save gives its money as carried savings for the guest's own stage grant.
 pub fn guest_restore(rec: &SlotRecord, kind: ResumeKind, rescale: f64) -> GuestRestore {
     match kind {
-        ResumeKind::Board if !(rec.cash == 0.0 && rec.carry > 0.0) => {
+        ResumeKind::Board if rec.granted => {
             GuestRestore { gmoney: Some(rec.cash + rec.carry + rescale), where_carry: 0.0 }
         }
         _ => GuestRestore { gmoney: None, where_carry: rec.cash + rec.carry },
     }
 }
 
-/// The same for a parked slot coming back (`terms` gives the stage money of one player for n).
-pub fn parked_restore(p: &Parked, book_n: u32, n_now: u32, terms: &dyn Fn(u32) -> f64) -> GuestRestore {
-    if p.cash == 0.0 && p.carry > 0.0 {
-        return GuestRestore { gmoney: None, where_carry: p.carry };
+/// The same for a parked slot coming back (F5, F10, D-23): `rescale_enabled` must be true only
+/// when `ModConfig::should_rescale()` holds (`money_rescale = recompute` and not `per_player`).
+pub fn parked_restore(
+    p: &Parked,
+    book_n: u32,
+    n_now: u32,
+    rescale_enabled: bool,
+    terms: &dyn Fn(u32) -> f64,
+) -> GuestRestore {
+    if !p.granted {
+        return GuestRestore { gmoney: None, where_carry: p.cash + p.carry };
     }
     let from = if p.money_n == 0 { book_n } else { p.money_n };
-    let d = if from == 0 || from == n_now { 0.0 } else { terms(n_now) - terms(from) };
+    let d = if !rescale_enabled || from == 0 || from == n_now {
+        0.0
+    } else {
+        terms(n_now) - terms(from)
+    };
     GuestRestore { gmoney: Some(p.cash + p.carry + d), where_carry: 0.0 }
 }
 
@@ -366,10 +406,12 @@ pub struct LoadInput<'a> {
     /// The host first, then the guests here, in join order.
     pub joiners: Vec<Joiner>,
     pub cfg: AssignConfig,
-    pub absent_mode: AbsentBuildsMode,
+    pub absent_builds: AbsentBuildsMode,
+    pub absent_money: AbsentMoneyMode,
     /// The player count now.
     pub n_now: u32,
-    /// What one player's planning cash moves by from the book's player count to `n_now`.
+    /// What one player's planning cash moves by from the book's player count to `n_now`
+    /// (`0.0` whenever rescaling is off or `money_mode = per_player`).
     pub rescale: f64,
 }
 
@@ -428,21 +470,23 @@ fn checked_steps(before: &CoopBook, a: &Assignment, fresh_cash: f64, log: &mut V
     (working, out)
 }
 
-/// `refund_to_team` for money: every absent slot's cash and carry is split evenly among the
-/// present slots (as cash in a mid-planning save, as carry in a stage-start one). Their builds
-/// stay, locked, in their slots. Returns the share per present slot.
+/// `share_with_team` (D-24, formerly `refund_to_team`) for money: every absent slot's cash and
+/// carry is split evenly among the present slots (as cash in a mid-planning save, as carry in a
+/// stage-start one). Absent slots are marked `granted = false` (F5) so if they return later they
+/// receive a fresh stage grant rather than `$0`. Returns the share per present slot.
 pub fn refund_money_to_team(book: &mut CoopBook, absent: &[u8], present: &[u8], log: &mut Vec<String>) -> f64 {
     let n = book.slots.iter().filter(|s| present.contains(&s.slot) && !absent.contains(&s.slot)).count();
     if n == 0 {
-        log.push("ABSENT mode=refund_to_team -> nobody here to share with; kept".to_string());
+        log.push("ABSENT money=share_with_team -> nobody here to share with; kept".to_string());
         return 0.0;
     }
     let mut pool = 0.0;
     for s in book.slots.iter_mut().filter(|s| absent.contains(&s.slot)) {
         pool += s.cash + s.carry;
-        log.push(format!("ABSENT slot={} mode=refund_to_team -> cash {:.2} + carry {:.2} shared", s.slot, s.cash, s.carry));
+        log.push(format!("ABSENT slot={} money=share_with_team -> cash {:.2} + carry {:.2} shared", s.slot, s.cash, s.carry));
         s.cash = 0.0;
         s.carry = 0.0;
+        s.granted = false;
     }
     let share = pool / n as f64;
     let kind = book.resume_kind;
@@ -453,7 +497,7 @@ pub fn refund_money_to_team(book: &mut CoopBook, absent: &[u8], present: &[u8], 
         }
     }
     if pool != 0.0 {
-        log.push(format!("ABSENT mode=refund_to_team -> {pool:.2} split over {n} players ({share:.2} each)"));
+        log.push(format!("ABSENT money=share_with_team -> {pool:.2} split over {n} players ({share:.2} each)"));
     }
     share
 }
@@ -471,8 +515,11 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         other => {
             if let Some(b) = other {
                 log.push(format!(
-                    "Co-op save record {} does not match this save (stage {} vs {:?}, fingerprint {:016x} vs {:016x}): stale.",
+                    "Co-op save record {} does not match this save (coop={}, kind {} vs {}, stage {} vs {:?}, fingerprint {:016x} vs {:016x}): stale.",
                     b.campaign_key,
+                    p.coop.is_some(),
+                    b.resume_kind.as_str(),
+                    kind_now.as_str(),
                     b.stage,
                     p.resume_stage,
                     b.fingerprint,
@@ -492,7 +539,8 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         }
     };
     if book.slot(HOST_SLOT).is_none() {
-        book.slots.insert(0, slot_record(HOST_SLOT, &host));
+        let host_granted = book.resume_kind == ResumeKind::Board;
+        book.slots.insert(0, slot_record(HOST_SLOT, &host, host_granted));
     }
     let guests_here: Vec<&Joiner> = input.joiners.iter().filter(|j| j.session_slot != 0).collect();
     // Option B: the guests' money is shared out evenly; each guest is a fresh slot holding its share.
@@ -520,6 +568,7 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         for s in after.slots.iter_mut().filter(|s| s.slot != HOST_SLOT && before.slot(s.slot).is_none()) {
             s.carry += s.cash;
             s.cash = 0.0;
+            s.granted = false;
         }
     }
     let mut holder = BTreeMap::new();
@@ -532,41 +581,59 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
                 Some(original)
             }
             Outcome::Fresh { .. } => {
+                // F14: only look at slots newly created during this load (`before.slot(s).is_none()`),
+                // so a joiner downgraded by `checked_steps` never re-acquires its corrupt prior slot.
                 let id = assignment.joiners.get(i).and_then(|j| j.id);
-                id.and_then(|id| after.slots.iter().find(|s| s.ids.contains(&id)).map(|s| s.slot))
-                    .filter(|s| !holder.contains_key(s))
+                id.and_then(|id| {
+                    after
+                        .slots
+                        .iter()
+                        .find(|s| before.slot(s.slot).is_none() && s.ids.contains(&id))
+                        .map(|s| s.slot)
+                })
+                .filter(|s| !holder.contains_key(s))
             }
         };
         if let Some(s) = slot {
             holder.insert(s, *pid);
         }
     }
-    // Absent slots: their builds stay (locked); their money waits, or is shared out.
+    // Absent slots: their builds stay (host_controls or locked); their money waits or is shared.
     let absent: Vec<u8> = after.slots.iter().map(|s| s.slot).filter(|s| !holder.contains_key(s)).collect();
-    let present: Vec<u8> = holder.keys().copied().collect();
+    // F6: fresh Board slots keep their own stage cash rather than `gmoney`, so leave them out of
+    // `present` when sharing absent money to avoid dropping their share.
+    let present: Vec<u8> = holder
+        .keys()
+        .copied()
+        .filter(|s| !(before.slot(*s).is_none() && source == Source::Sidecar && after.resume_kind == ResumeKind::Board))
+        .collect();
     let mut refund_share = 0.0;
     if !absent.is_empty() {
-        match input.absent_mode {
-            AbsentBuildsMode::RefundToTeam => {
+        match input.absent_money {
+            AbsentMoneyMode::ShareWithTeam => {
                 let mut refunded = after.clone();
                 refund_share = refund_money_to_team(&mut refunded, &absent, &present, &mut log);
                 match coop_book::check_invariant(&after, &refunded, 0.0) {
                     Ok(()) => after = refunded,
                     Err(e) => {
-                        log.push(format!("{e} (refund_to_team refused: kept)"));
+                        log.push(format!("{e} (share_with_team refused: kept)"));
                         refund_share = 0.0;
                     }
                 }
             }
-            mode => {
+            AbsentMoneyMode::Wait => {
+                let builds_label = match input.absent_builds {
+                    AbsentBuildsMode::HostControls => "host_controls",
+                    AbsentBuildsMode::Locked => "locked",
+                };
                 for s in &absent {
                     if let Some(r) = after.slot(*s) {
                         log.push(format!(
-                            "ABSENT slot={s} mode={} -> parked (lines={}, cash={:.2}, carry={:.2})",
-                            if mode == AbsentBuildsMode::GiveHost { "give_host" } else { "keep" },
+                            "ABSENT slot={s} builds={builds_label} money=wait -> parked (lines={}, cash={:.2}, carry={:.2}, granted={})",
                             r.lines.len(),
                             r.cash,
-                            r.carry
+                            r.carry,
+                            r.granted
                         ));
                     }
                 }
@@ -575,7 +642,11 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
     }
     let parked: BTreeMap<u8, Parked> = absent
         .iter()
-        .filter_map(|s| after.slot(*s).map(|r| (*s, Parked { cash: r.cash, carry: r.carry, money_n: 0 })))
+        .filter_map(|s| {
+            after.slot(*s).map(|r| {
+                (*s, Parked { cash: r.cash, carry: r.carry, money_n: 0, granted: r.granted })
+            })
+        })
         .collect();
     let mut restore = Vec::new();
     let mut where_carry = [None; MAX_SUPPORTED_PLAYERS];
@@ -595,14 +666,29 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
             }
             _ => GuestRestore::default(),
         };
-        where_carry[*pid as usize % MAX_SUPPORTED_PLAYERS] = Some(r.where_carry as f32);
+        // F2: for Source::New leave where_carry as None so vanilla's solo-to-co-op carry split runs.
+        if source != Source::New {
+            where_carry[*pid as usize % MAX_SUPPORTED_PLAYERS] = Some(r.where_carry as f32);
+        }
         restore.push((*pid, r));
     }
     for j in &guests_here {
         if !holder.values().any(|p| *p == j.session_slot) {
-            // Fresh with no slot (no ID, or the book is full): a new player's stage money.
-            where_carry[j.session_slot as usize % MAX_SUPPORTED_PLAYERS] = Some(0.0);
-            restore.push((j.session_slot, GuestRestore::default()));
+            // F7: in Source::Group every guest here gets its equal share even without a slot (no
+            // ID or duplicate ID); otherwise a fresh player keeps its own stage cash.
+            let r = if source == Source::Group {
+                match kind_now {
+                    ResumeKind::Board => GuestRestore { gmoney: Some(cfg.fresh_cash), where_carry: 0.0 },
+                    ResumeKind::Start => GuestRestore { gmoney: None, where_carry: cfg.fresh_cash },
+                }
+            } else {
+                GuestRestore::default()
+            };
+            // F2: leave where_carry None for Source::New.
+            if source != Source::New {
+                where_carry[j.session_slot as usize % MAX_SUPPORTED_PLAYERS] = Some(r.where_carry as f32);
+            }
+            restore.push((j.session_slot, r));
         }
     }
     // A refund_to_team share is in each present slot's money already, so it reaches the guests
@@ -645,6 +731,7 @@ pub struct LiveSlot {
     pub color: [u8; 3],
     pub cash: f64,
     pub carry: f64,
+    pub granted: bool,
     pub lines: Vec<String>,
 }
 
@@ -667,6 +754,7 @@ pub fn build_save_book(stem: &str, stage: u32, kind: ResumeKind, money_players: 
                 last_seen: now,
                 cash: s.cash,
                 carry: s.carry,
+                granted: s.granted,
                 loadout: Vec::new(),
                 lines: s.lines,
             })
@@ -693,20 +781,30 @@ pub struct VanillaFields {
 /// - Mid-planning: every guest's money goes to the one vanilla guest as `gmoney` (a guest's
 ///   leftover too: vanilla's guest gets it only that way). `board_money` = vanilla's solo value
 ///   for the host plus each guest's money without its co-op stage grant (`grant_term`, the grant
-///   of one player at the book's count): a solo host keeps the team's real savings without the
-///   extra players' grants. A slot holding only leftover had no grant this stage.
+///   of one player at the book's count) and without `solo_carry_guests` (F12: when the stage's
+///   carried savings came from solo play, vanilla's `board_money` already added back the guests'
+///   share of solo carry, so it must not be added a second time).
 /// - Stage start: every guest's leftover is the vanilla guest's carry; `resume_money` is the
 ///   host's own leftover, or (`fair`) the whole team's.
-pub fn vanilla_fields(book: &CoopBook, vanilla_board_money: f64, grant_term: f64, fair: bool) -> VanillaFields {
+pub fn vanilla_fields(
+    book: &CoopBook,
+    vanilla_board_money: f64,
+    grant_term: f64,
+    solo_carry_guests: f64,
+    fair: bool,
+) -> VanillaFields {
     let guests: Vec<&SlotRecord> = book.slots.iter().filter(|s| s.slot != HOST_SLOT).collect();
     let guest_money: f64 = guests.iter().map(|s| s.cash + s.carry).sum();
     match book.resume_kind {
         ResumeKind::Board => {
-            let granted = guests.iter().filter(|s| !(s.cash == 0.0 && s.carry > 0.0)).count() as f64;
+            // F5: count granted slots via the explicit `granted` flag.
+            let granted = guests.iter().filter(|s| s.granted).count() as f64;
             VanillaFields {
                 carry: 0.0,
                 gmoney: guest_money as f32,
-                board_money: Some((vanilla_board_money + guest_money - granted * grant_term) as f32),
+                board_money: Some(
+                    (vanilla_board_money + guest_money - granted * grant_term - solo_carry_guests) as f32,
+                ),
                 resume_money: None,
             }
         }
@@ -770,6 +868,7 @@ mod tests {
             last_seen: 5,
             cash,
             carry,
+            granted: true,
             loadout: vec![],
             lines: lines.iter().map(|s| s.to_string()).collect(),
         }
@@ -792,8 +891,18 @@ mod tests {
         }
     }
 
-    fn input<'a>(p: &'a ProgressText, sidecar: Option<CoopBook>, joiners: Vec<Joiner>, mode: AbsentBuildsMode) -> LoadInput<'a> {
-        LoadInput { stem: "Miami__FL", progress: p, sidecar, joiners, cfg: cfg(), absent_mode: mode, n_now: 4, rescale: 0.0 }
+    fn input<'a>(p: &'a ProgressText, sidecar: Option<CoopBook>, joiners: Vec<Joiner>, money: AbsentMoneyMode) -> LoadInput<'a> {
+        LoadInput {
+            stem: "Miami__FL",
+            progress: p,
+            sidecar,
+            joiners,
+            cfg: cfg(),
+            absent_builds: AbsentBuildsMode::HostControls,
+            absent_money: money,
+            n_now: 4,
+            rescale: 0.0,
+        }
     }
 
     #[test]
@@ -819,6 +928,11 @@ mod tests {
         let solo = parse_progress(&MIDPLAN.replace("board_money = 6327.900", "board_money = 6423.900"));
         assert!(!sidecar_matches(&sidecar_for(&p), "Miami__FL", &solo));
         assert!(sidecar_matches(&sidecar_for(&p), "Miami__FL", &p));
+        // F3: a solo-overwritten save with no coop block, or a mismatched resume_board, must NOT match.
+        assert!(!sidecar_matches(&sidecar_for(&p), "Miami__FL", &q));
+        let mut wrong_kind = sidecar_for(&p);
+        wrong_kind.resume_kind = ResumeKind::Start;
+        assert!(!sidecar_matches(&wrong_kind, "Miami__FL", &p));
     }
 
     #[test]
@@ -844,7 +958,7 @@ mod tests {
         let p = parse_progress(MIDPLAN);
         // P4 joined first (session 1), then P2 (2), then P3 (3).
         let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P4, "D"), j(2, STEAM_P2, "B"), j(3, STEAM_P3, "C")];
-        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentMoneyMode::Wait));
         assert_eq!(plan.session.source, Source::Sidecar);
         assert!(plan.failed.is_empty());
         assert_eq!(plan.session.holder.get(&3), Some(&1));
@@ -862,21 +976,21 @@ mod tests {
     }
 
     #[test]
-    fn a_3p_continue_parks_the_absent_player_and_refund_to_team_shares_their_money() {
+    fn a_3p_continue_parks_the_absent_player_and_share_with_team_shares_their_money() {
         let p = parse_progress(MIDPLAN);
         let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B"), j(2, STEAM_P3, "C")];
-        let keep = plan_load(input(&p, Some(sidecar_for(&p)), joiners.clone(), AbsentBuildsMode::Keep));
-        assert_eq!(keep.session.parked.get(&3), Some(&Parked { cash: 4581.75, carry: 0.0, money_n: 0 }));
-        assert!(keep.log.iter().any(|l| l.contains("ABSENT slot=3 mode=keep")));
+        let keep = plan_load(input(&p, Some(sidecar_for(&p)), joiners.clone(), AbsentMoneyMode::Wait));
+        assert_eq!(keep.session.parked.get(&3), Some(&Parked { cash: 4581.75, carry: 0.0, money_n: 0, granted: true }));
+        assert!(keep.log.iter().any(|l| l.contains("ABSENT slot=3 builds=host_controls money=wait")));
         // Parked builds keep their slot so they can be matched to the owned list.
         assert!(keep.saved_lines.iter().any(|(k, l)| *k == 3 && l.len() == 1));
-        let refund = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentBuildsMode::RefundToTeam));
+        let refund = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentMoneyMode::ShareWithTeam));
         assert!((refund.refund_share - 4581.75 / 3.0).abs() < 1e-9);
-        assert_eq!(refund.session.parked.get(&3).map(|p| p.cash), Some(0.0));
+        assert_eq!(refund.session.parked.get(&3).map(|p| (p.cash, p.granted)), Some((0.0, false)));
         let r: BTreeMap<u8, GuestRestore> = refund.restore.iter().cloned().collect();
         assert!((r[&1].gmoney.unwrap() - (4611.75 + 4581.75 / 3.0)).abs() < 1e-9);
-        // With a rescale to 3 players each restored cash moves by it.
-        let mut i3 = input(&p, Some(sidecar_for(&p)), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B")], AbsentBuildsMode::Keep);
+        // With a rescale to 2 players each restored cash moves by it.
+        let mut i3 = input(&p, Some(sidecar_for(&p)), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B")], AbsentMoneyMode::Wait);
         i3.rescale = 250.0;
         i3.n_now = 2;
         let r3 = plan_load(i3);
@@ -887,7 +1001,7 @@ mod tests {
     fn a_new_id_takes_over_the_lowest_absent_slot_and_a_fifth_player_is_fresh() {
         let p = parse_progress(MIDPLAN);
         let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B"), j(2, STEAM_SAM, "Sam"), j(3, STEAM_P4, "D")];
-        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentMoneyMode::Wait));
         assert_eq!(plan.takeovers, vec![(2, 2)]);
         assert_eq!(plan.session.holder.get(&2), Some(&2));
         assert_eq!(plan.restore.iter().find(|(p, _)| *p == 2).unwrap().1.gmoney, Some(4394.55));
@@ -899,7 +1013,7 @@ mod tests {
             j(3, STEAM_P4, "D"),
             j(4, STEAM_SAM, "Sam"),
         ];
-        let plan5 = plan_load(input(&p, Some(sidecar_for(&p)), five, AbsentBuildsMode::Keep));
+        let plan5 = plan_load(input(&p, Some(sidecar_for(&p)), five, AbsentMoneyMode::Wait));
         let r5 = plan5.restore.iter().find(|(p, _)| *p == 4).unwrap().1;
         assert_eq!(r5, GuestRestore { gmoney: None, where_carry: 0.0 });
         assert_eq!(plan5.session.slot_of(4), Some(4));
@@ -910,7 +1024,7 @@ mod tests {
     fn a_duplicate_id_gets_no_second_copy_of_the_money() {
         let p = parse_progress(MIDPLAN);
         let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B"), j(2, STEAM_P2, "B again"), j(3, STEAM_P3, "C")];
-        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentMoneyMode::Wait));
         // The second claimant of slot 1 takes over the absent slot 3 (unknown_players = take_over).
         assert_eq!(plan.session.holder.get(&1), Some(&1));
         assert_eq!(plan.session.holder.get(&3), Some(&2));
@@ -924,7 +1038,7 @@ mod tests {
         let mut stale = sidecar_for(&p);
         stale.fingerprint ^= 1;
         let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B"), j(2, STEAM_P3, "C")];
-        let plan = plan_load(input(&p, Some(stale), joiners, AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(stale), joiners, AbsentMoneyMode::Wait));
         assert_eq!(plan.session.source, Source::Group);
         assert!(plan.log.iter().any(|l| l.contains("stale")));
         assert_eq!(plan.saved_lines, vec![(GROUP, p.coop.as_ref().unwrap().lines.clone())]);
@@ -932,17 +1046,18 @@ mod tests {
         for (_, r) in &plan.restore {
             assert!((r.gmoney.unwrap() - 4394.55 / 2.0).abs() < 1e-6);
         }
-        // No coop block and no record: nothing to restore.
+        // No coop block and no record: nothing to restore, and F2 leaves where_carry = None.
         let solo = parse_progress(MIDPLAN.lines().filter(|l| !l.starts_with("coop_guest")).collect::<Vec<_>>().join("\n").as_str());
-        let n = plan_load(input(&solo, None, vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B")], AbsentBuildsMode::Keep));
+        let n = plan_load(input(&solo, None, vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B")], AbsentMoneyMode::Wait));
         assert_eq!(n.session.source, Source::New);
         assert_eq!(n.restore, vec![(1, GuestRestore::default())]);
+        assert_eq!(n.session.where_carry[1], None);
     }
 
     #[test]
     fn player_ids_off_matches_by_join_order() {
         let p = parse_progress(MIDPLAN);
-        let mut i = input(&p, Some(sidecar_for(&p)), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P4, "D"), j(2, STEAM_P2, "B")], AbsentBuildsMode::Keep);
+        let mut i = input(&p, Some(sidecar_for(&p)), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P4, "D"), j(2, STEAM_P2, "B")], AbsentMoneyMode::Wait);
         i.cfg.player_ids = false;
         let plan = plan_load(i);
         assert_eq!(plan.session.holder.get(&1), Some(&1));
@@ -958,26 +1073,31 @@ mod tests {
         for s in &mut b.slots {
             s.carry = s.cash;
             s.cash = 0.0;
+            s.granted = false;
         }
-        let plan = plan_load(input(&p, Some(b), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C"), j(2, STEAM_P2, "B")], AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(b), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C"), j(2, STEAM_P2, "B")], AbsentMoneyMode::Wait));
         let r: BTreeMap<u8, GuestRestore> = plan.restore.iter().cloned().collect();
         assert_eq!(r[&1], GuestRestore { gmoney: None, where_carry: 4394.55 });
         assert_eq!(r[&2], GuestRestore { gmoney: None, where_carry: 4611.75 });
         assert_eq!(plan.session.where_carry[1], Some(4394.55f32));
         // Option B for a stage-start save shares field 2 as carry.
-        let g = plan_load(input(&p, None, vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C"), j(2, STEAM_P2, "B")], AbsentBuildsMode::Keep));
+        let g = plan_load(input(&p, None, vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C"), j(2, STEAM_P2, "B")], AbsentMoneyMode::Wait));
         assert!(g.restore.iter().all(|(_, r)| r.gmoney.is_none() && (r.where_carry - 1500.0).abs() < 1e-9));
     }
 
     #[test]
-    fn invariant_failures_make_the_player_fresh() {
-        // A book whose money is not finite cannot pass the check.
+    fn invariant_failures_make_the_player_fresh_and_never_reacquire_corrupt_slot() {
+        // F14: a book whose money is not finite cannot pass the check, and the downgraded joiner
+        // must NOT re-acquire its old NaN slot from `before`.
         let p = parse_progress(MIDPLAN);
         let mut b = sidecar_for(&p);
         b.slots[2].cash = f64::NAN;
-        let plan = plan_load(input(&p, Some(b), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C")], AbsentBuildsMode::Keep));
+        let plan = plan_load(input(&p, Some(b), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C")], AbsentMoneyMode::Wait));
         assert_eq!(plan.failed, vec![0, 1]);
         assert!(plan.log.iter().any(|l| l.contains("INVARIANT FAIL")));
+        assert_eq!(plan.session.slot_of(1), None);
+        let r1 = plan.restore.iter().find(|(pid, _)| *pid == 1).unwrap().1;
+        assert_eq!(r1, GuestRestore::default());
     }
 
     #[test]
@@ -985,20 +1105,25 @@ mod tests {
         // Run 2 mid-planning: H 4392.15, P2 4611.75, P3 4394.55, P4 4581.75; grant 3226.25 each.
         let p = parse_progress(MIDPLAN);
         let b = sidecar_for(&p);
-        let v = vanilla_fields(&b, 6327.90, 3226.25, false);
+        let v = vanilla_fields(&b, 6327.90, 3226.25, 0.0, false);
         assert!((f64::from(v.gmoney) - 13588.05).abs() < 0.01);
         assert_eq!(v.carry, 0.0);
         assert!((f64::from(v.board_money.unwrap()) - 10237.20).abs() < 0.01);
+        // F12: when solo carry was split across guests, vanilla_board_money already restored the
+        // guests' share of solo carry, so subtracting solo_carry_guests prevents double-counting.
+        let v_solo = vanilla_fields(&b, 6327.90 + 1555.0, 3226.25, 1555.0, false);
+        assert!((f64::from(v_solo.board_money.unwrap()) - 10237.20).abs() < 0.01);
         let mut s = b.clone();
         s.resume_kind = ResumeKind::Start;
         for r in &mut s.slots {
             r.carry = r.cash;
             r.cash = 0.0;
+            r.granted = false;
         }
-        let vs = vanilla_fields(&s, 0.0, 3226.25, false);
+        let vs = vanilla_fields(&s, 0.0, 3226.25, 0.0, false);
         assert!((f64::from(vs.carry) - 13588.05).abs() < 0.01);
         assert_eq!(vs.resume_money, None);
-        let fair = vanilla_fields(&s, 0.0, 3226.25, true);
+        let fair = vanilla_fields(&s, 0.0, 3226.25, 0.0, true);
         assert!((f64::from(fair.resume_money.unwrap()) - 17980.20).abs() < 0.01);
     }
 
@@ -1008,18 +1133,134 @@ mod tests {
         let mut s = SaveSession::new("Miami__FL", &host, cfg());
         assert_eq!(s.add_slot(2, &j(2, STEAM_P2, "B"), 2), Some(2));
         assert_eq!(s.add_slot(3, &j(3, STEAM_P3, "C"), 2), Some(1));
-        assert_eq!(s.park(2, 1000.0, 0.0, 3), Some(2));
+        assert_eq!(s.park(2, 1000.0, 0.0, 3, true), Some(2));
         assert_eq!(s.slot_of(2), None);
         assert_eq!(s.parked[&2].money_n, 3);
+        assert!(s.parked[&2].granted);
         assert_eq!(s.slot_label(2), "B");
-        // Back with 2 players now: the stage money for 2 replaces the one for 3.
+        // Back with 2 players now: under rescale_enabled=true, the stage money for 2 replaces 3.
         let terms = |n: u32| f64::from(10 - n) * 100.0;
-        let r = parked_restore(&s.parked[&2], 0, 2, &terms);
+        let r = parked_restore(&s.parked[&2], 0, 2, true, &terms);
         assert_eq!(r.gmoney, Some(1100.0));
+        // F10 / D-23: under rescale_enabled=false, returning player keeps exact cash with no rescale.
+        let r_no = parked_restore(&s.parked[&2], 0, 2, false, &terms);
+        assert_eq!(r_no.gmoney, Some(1000.0));
         s.parked_to_carry();
-        assert_eq!(s.parked[&2], Parked { cash: 0.0, carry: 1000.0, money_n: 0 });
-        assert_eq!(parked_restore(&s.parked[&2], 0, 2, &terms), GuestRestore { gmoney: None, where_carry: 1000.0 });
+        assert_eq!(s.parked[&2], Parked { cash: 0.0, carry: 1000.0, money_n: 0, granted: false });
+        assert_eq!(parked_restore(&s.parked[&2], 0, 2, true, &terms), GuestRestore { gmoney: None, where_carry: 1000.0 });
         // The host's slot is never parked.
-        assert_eq!(s.park(0, 1.0, 0.0, 2), None);
+        assert_eq!(s.park(0, 1.0, 0.0, 2, true), None);
+    }
+
+    #[test]
+    fn f1_stage_advance_clears_where_carry_and_loaded_kind() {
+        let p = parse_progress(MIDPLAN);
+        let joiners = vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P2, "B")];
+        let mut plan = plan_load(input(&p, Some(sidecar_for(&p)), joiners, AbsentMoneyMode::Wait));
+        assert_eq!(plan.session.loaded_kind, Some(ResumeKind::Board));
+        assert!(plan.session.where_carry[1].is_some());
+        assert!(plan.session.parked[&2].granted);
+        plan.session.on_stage_advance();
+        assert_eq!(plan.session.loaded_kind, None);
+        assert!(plan.session.where_carry.iter().all(|w| w.is_none()));
+        assert!(!plan.session.parked[&2].granted);
+        assert_eq!(plan.session.parked[&2].cash, 0.0);
+        assert_eq!(plan.session.parked[&2].carry, 4394.55);
+    }
+
+    #[test]
+    fn f5_zero_zero_distinguishes_granted_vs_ungranted() {
+        let terms = |_: u32| 3000.0;
+        let mut ungranted = rec(3, STEAM_P4, 0.0, 0.0, &[]);
+        ungranted.granted = false;
+        // Ungranted (0, 0) gets own stage cash (gmoney: None), not $0!
+        assert_eq!(guest_restore(&ungranted, ResumeKind::Board, 0.0), GuestRestore { gmoney: None, where_carry: 0.0 });
+        let p_un = Parked { cash: 0.0, carry: 0.0, money_n: 0, granted: false };
+        assert_eq!(parked_restore(&p_un, 4, 3, true, &terms), GuestRestore { gmoney: None, where_carry: 0.0 });
+        // Granted (0, 0) (player spent every dollar) gets gmoney = Some(0.0), not a free fresh grant!
+        let mut granted = rec(3, STEAM_P4, 0.0, 0.0, &[]);
+        granted.granted = true;
+        assert_eq!(guest_restore(&granted, ResumeKind::Board, 0.0), GuestRestore { gmoney: Some(0.0), where_carry: 0.0 });
+        let p_gr = Parked { cash: 0.0, carry: 0.0, money_n: 4, granted: true };
+        assert_eq!(parked_restore(&p_gr, 4, 4, true, &terms), GuestRestore { gmoney: Some(0.0), where_carry: 0.0 });
+    }
+
+    #[test]
+    fn f6_fresh_board_slot_does_not_drop_share_with_team_money() {
+        let p = parse_progress(MIDPLAN);
+        // Host + unknown guest with unknown_players = fresh, absent_money = share_with_team.
+        let mut inp = input(&p, Some(sidecar_for(&p)), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_SAM, "Sam")], AbsentMoneyMode::ShareWithTeam);
+        inp.cfg.unknown = UnknownPlayers::Fresh;
+        let plan = plan_load(inp);
+        // Absent slots 1, 2, 3 total = 4611.75 + 4394.55 + 4581.75 = 13588.05.
+        // Because Sam is a fresh Board slot (keeps own stage cash), the whole pool goes to the
+        // non-fresh present slot (host), conserving 100% of team money.
+        let absent_total = 4611.75 + 4394.55 + 4581.75;
+        assert!((plan.refund_share - absent_total).abs() < 1e-6);
+        assert_eq!(plan.restore.iter().find(|(pid, _)| *pid == 1).unwrap().1, GuestRestore::default());
+        assert!(plan.session.parked.values().all(|pk| pk.cash == 0.0 && pk.carry == 0.0 && !pk.granted));
+    }
+
+    #[test]
+    fn f7_group_fallback_gives_idless_and_duplicate_id_guests_their_share() {
+        let p = parse_progress(MIDPLAN);
+        // Guest 1 has an ID, Guest 2 has NO ID, Guest 3 has a duplicate of Guest 1's ID.
+        let joiners = vec![
+            j(0, STEAM_HOST, "Rose"),
+            j(1, STEAM_P2, "B"),
+            Joiner { session_slot: 2, id: None, name: "Anon".into(), provisional: false },
+            j(3, STEAM_P2, "B-dup"),
+        ];
+        let plan = plan_load(input(&p, None, joiners, AbsentMoneyMode::Wait));
+        assert_eq!(plan.session.source, Source::Group);
+        assert_eq!(plan.restore.len(), 3);
+        let each = 4394.55 / 3.0;
+        for (pid, r) in &plan.restore {
+            assert!((r.gmoney.unwrap() - each).abs() < 1e-6, "pid={pid}: {r:?}");
+        }
+        // Same for a Stage-Start group fallback (carry split).
+        let ps = ProgressText {
+            resume_stage: Some(2),
+            resume_money: 1000.0,
+            coop: Some(CoopBlock { played: 1, carry: 900.0, gmoney: 0.0, host_cash: 0.0, lines: vec![] }),
+            ..Default::default()
+        };
+        let joiners_s = vec![
+            j(0, STEAM_HOST, "Rose"),
+            Joiner { session_slot: 1, id: None, name: "Anon1".into(), provisional: false },
+            Joiner { session_slot: 2, id: None, name: "Anon2".into(), provisional: false },
+        ];
+        let plan_s = plan_load(input(&ps, None, joiners_s, AbsentMoneyMode::Wait));
+        for (pid, r) in &plan_s.restore {
+            assert_eq!(r.gmoney, None, "pid={pid}");
+            assert!((r.where_carry - 450.0).abs() < 1e-6, "pid={pid}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn f18_park_cleans_all_assignment_entries_even_without_slot() {
+        let host = j(0, STEAM_HOST, "Rose");
+        let mut s = SaveSession::new("Miami__FL", &host, cfg());
+        let anon = Joiner { session_slot: 2, id: None, name: "Anon".into(), provisional: true };
+        s.assignment.per_joiner.push((2, Outcome::Fresh { cash: 1000.0 }));
+        s.assignment.joiners.push(anon.clone());
+        s.assignment.per_joiner.push((2, Outcome::Fresh { cash: 1000.0 }));
+        s.assignment.joiners.push(anon);
+        s.where_carry[2] = Some(123.0);
+        // pid 2 has no slot in `holder`, yet `park` must clean every assignment entry and where_carry.
+        assert_eq!(s.park(2, 0.0, 0.0, 2, false), None);
+        assert!(!s.assignment.per_joiner.iter().any(|(p, _)| *p == 2));
+        assert!(!s.assignment.joiners.iter().any(|j| j.session_slot == 2));
+        assert_eq!(s.where_carry[2], None);
+    }
+
+    #[test]
+    fn f23_add_slot_never_duplicates_existing_id() {
+        let host = j(0, STEAM_HOST, "Rose");
+        let mut s = SaveSession::new("Miami__FL", &host, cfg());
+        assert_eq!(s.add_slot(1, &j(1, STEAM_P2, "B"), 1), Some(1));
+        assert_eq!(s.add_slot(2, &j(2, STEAM_P2, "B-clone"), 2), Some(2));
+        assert_eq!(s.book.slot(1).unwrap().ids, vec![STEAM_P2]);
+        assert!(s.book.slot(2).unwrap().ids.is_empty());
     }
 }
