@@ -2,7 +2,7 @@
 //! and multi-guest wire message dispatch (`coop_handle_msg`).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 
@@ -18,11 +18,58 @@ type FnCoopHandleMsg = unsafe extern "C" fn(*const OdinSlice<u8>, *mut c_void);
 type FnStageReset = unsafe extern "C" fn(*mut c_void);
 type FnMoneyDelta = unsafe extern "C" fn(f32, *mut c_void);
 type FnStageCash = unsafe extern "C" fn(*mut c_void) -> f32;
+type FnPartnerCarry = unsafe extern "C" fn() -> f32;
 
 static ORIG_CALC_STAGE_MONEY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_COOP_HANDLE_MSG: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STAGE_RESET: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STAGE_CASH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PARTNER_CARRY: AtomicUsize = AtomicUsize::new(0);
+static LAST_PARTNER_CARRY_LOGGED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// `(campaign stage, savings bits)` and the player count its carry was split for.
+static CARRY_SPLIT: std::sync::Mutex<Option<((i64, u32), usize)>> = std::sync::Mutex::new(None);
+
+/// A session ended: the next session's stages are split for their own players.
+pub fn forget_carry_split() {
+    *CARRY_SPLIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Detour for `FN_PARTNER_CARRY` (bug B): the solo savings the host gives each guest. Vanilla
+/// gives its one partner the half the host does not keep; with more players, or another
+/// `carry_share`, each guest gets their share of what the host does not keep
+/// (`ModConfig::guest_carry`), so the team gets the savings once. The WHERE message carries the
+/// value to every guest, whose stage cash adds it in full (their carry factor is 1.0). The split
+/// is for the players there when the stage first asks (`players::carry_split_count`).
+/// Only vanilla's own computed case changes; a set value, co-op-earned carry, a guest, plain
+/// vanilla 2P and solo keep vanilla's answer.
+unsafe extern "C" fn detour_partner_carry() -> f32 {
+    let orig: FnPartnerCarry = unsafe { std::mem::transmute(ORIG_PARTNER_CARRY.load(Ordering::Relaxed)) };
+    let vanilla = unsafe { orig() };
+    let host_solo_carry = unsafe {
+        *game::ptr_at::<u8>(rva::COOP_PHASE) == 2
+            && *game::ptr_at::<u8>(rva::COOP_SIDE) == 0
+            && *game::ptr_at::<u8>(rva::COOP_CARRY_FROM_COOP) == 0
+            && *game::ptr_at::<u8>(rva::CARRY_ON) != 0
+            && *game::ptr_at::<u8>(rva::PARTNER_CARRY_SET) == 0
+    };
+    if !host_solo_carry || state::vanilla_session() {
+        return vanilla;
+    }
+    let savings = unsafe { *game::ptr_at::<f32>(rva::CARRY_SAVINGS) };
+    let stage = unsafe { *game::ptr_at::<i64>(rva::CAMPAIGN_STAGE) };
+    let (out, n, mode) = {
+        let st = state::lock();
+        let mut memo = CARRY_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
+        let n = crate::players::carry_split_count(&mut memo, (stage, savings.to_bits()), st.active_player_count());
+        (st.session_config.guest_carry(savings, vanilla, n), n, st.session_config.carry_share)
+    };
+    if LAST_PARTNER_CARRY_LOGGED.swap(out.to_bits(), Ordering::Relaxed) != out.to_bits() {
+        mod_log!(
+            "Carried savings {savings:.2}: each guest gets {out:.2} ({mode:?}, {n} players; vanilla's partner share {vanilla:.2})."
+        );
+    }
+    out
+}
 
 /// Announce our current planning loadout (`0x98` bytes at `0x723510`). Guests send it right before
 /// every READY (see `transport::detour_link_send`), so the host's battle table always holds the
@@ -176,33 +223,45 @@ pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
 /// player's stage money to the new count through vanilla's own delta path (`sub_1401e7600`, which
 /// also updates the stage totals), so the team total matches the formula (T2-09).
 ///
-/// Not in battle: a player who leaves or joins in battle is rescaled for once the battle is over
-/// (review finding 12). Through vanilla's delta path, so the battle's starting money (`0x723940`)
+/// Only in planning (`players::money_gate`): a player who leaves or joins in battle, or on a lost
+/// battle's results, is rescaled for once planning is back (the retry; review finding 12). After
+/// a win the stage's money is done: its results screen (still game state 2, battle phase 2) shows
+/// the unspent money that carries on, so a count change there is left to the next stage's cash
+/// (bug A: a leave on the results screen re-split the stage just won, +259.25 each at L1). Through vanilla's delta path, so the battle's starting money (`0x723940`)
 /// moves too, and a retry (`sub_14023e780`, money set from `0x723940` after its own stage-cash
 /// call) gets the money for the players there. A new stage's cash is worked out for the players
 /// then (`detour_stage_cash`), so the count is taken from it, not rescaled again.
 ///
-/// Only while the money is a stage's money (T-32): outside a stage (menu, globe, results; vanilla's
-/// game state is not 1..=2) there is nothing to rescale, and when a stage starts its cash is set
+/// Only while the money is a stage's money (T-32): outside a stage (vanilla's game state not 1..=2:
+/// 0 no scene, 3 the map editor, 4 the main menu; `players::is_stage_state`) there is nothing to
+/// rescale. Any of the three clears the gate, not only 0: vanilla sets 4 right after 0 in the same
+/// call, so a tick almost never sees 0 (review finding 3). When a stage starts its cash is set
 /// a few frames after the state turns to planning (seen live: a rescale in between took
 /// "cash 0 -> -125", which showed vanilla's one-time "over budget" hint on a fresh profile). So a
 /// count change outside a stage is left to the next stage cash, and after entering a stage
 /// nothing is rescaled until that stage's cash was worked out.
 unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
-    if unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0 {
-        return;
-    }
+    use crate::players::MoneyGate;
     let game_state = unsafe { *game::ptr_at::<i64>(rva::GAME_STATE) };
+    let battle_phase = unsafe { *game::ptr_at::<i64>(rva::BATTLE_PHASE) };
+    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
     {
         let mut st = state::lock();
-        if !crate::players::is_stage_state(game_state) {
-            if st.money_live {
-                st.money_live = false;
-                if crate::logger::verbose() {
-                    mod_log!("Left the stage (game state {game_state}): money is rescaled again once a stage's cash is set.");
+        match crate::players::money_gate(game_state, battle_phase, in_battle) {
+            MoneyGate::Live => {}
+            MoneyGate::Wait => return,
+            gate @ (MoneyGate::OutOfStage | MoneyGate::StageCleared) => {
+                if st.money_live {
+                    st.money_live = false;
+                    if crate::logger::verbose() {
+                        mod_log!(
+                            "{} (game state {game_state}, battle phase {battle_phase}): money is rescaled again once a stage's cash is set.",
+                            if gate == MoneyGate::StageCleared { "Stage cleared" } else { "Left the stage" }
+                        );
+                    }
                 }
+                return;
             }
-            return;
         }
         if let Some(n_cash) = st.stage_cash_n.take() {
             let money = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
@@ -620,5 +679,12 @@ pub unsafe fn install() -> Result<usize, String> {
     };
     ORIG_STAGE_CASH.store(orig_cash as usize, Ordering::SeqCst);
 
-    Ok(4)
+    let t_carry = unsafe { game::ptr_at::<c_void>(rva::FN_PARTNER_CARRY) };
+    let orig_carry = unsafe {
+        MinHook::create_hook(t_carry, detour_partner_carry as *mut c_void)
+            .map_err(|e| format!("partner_carry hook: {e:?}"))?
+    };
+    ORIG_PARTNER_CARRY.store(orig_carry as usize, Ordering::SeqCst);
+
+    Ok(5)
 }

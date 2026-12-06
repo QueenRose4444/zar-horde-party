@@ -13,9 +13,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use minhook::MinHook;
-
-use crate::game::{self, rva};
+use crate::game::rva;
 use crate::mods_page::{self, ui};
 
 type FnCtx = unsafe extern "C" fn(*mut c_void);
@@ -64,16 +62,14 @@ unsafe extern "C" fn detour_labels(ctx: *mut c_void) {
     }
 }
 
+/// All four or none (`hooks::create_group`).
 pub unsafe fn install() -> Result<usize, String> {
-    for (rva, detour, slot, name) in [
-        (rva::FN_SETTINGS_LAYOUT, detour_layout as *mut c_void, &ORIG_LAYOUT, "settings_layout"),
-        (rva::FN_MENU_DISPATCH, detour_dispatch as *mut c_void, &ORIG_DISPATCH, "menu_dispatch"),
-        (rva::FN_SETTINGS_DRAW, detour_draw as *mut c_void, &ORIG_DRAW, "settings_draw"),
-        (rva::FN_WIDGET_LABELS, detour_labels as *mut c_void, &ORIG_LABELS, "widget_labels"),
-    ] {
-        let target = unsafe { game::ptr_at::<c_void>(rva) };
-        let orig = unsafe { MinHook::create_hook(target, detour).map_err(|e| format!("{name} hook: {e:?}"))? };
-        slot.store(orig as usize, Ordering::SeqCst);
+    unsafe {
+        crate::hooks::create_group(&[
+            (rva::FN_SETTINGS_LAYOUT, detour_layout as *mut c_void, &ORIG_LAYOUT, "settings_layout"),
+            (rva::FN_MENU_DISPATCH, detour_dispatch as *mut c_void, &ORIG_DISPATCH, "menu_dispatch"),
+            (rva::FN_SETTINGS_DRAW, detour_draw as *mut c_void, &ORIG_DRAW, "settings_draw"),
+            (rva::FN_WIDGET_LABELS, detour_labels as *mut c_void, &ORIG_LABELS, "widget_labels"),
+        ])
     }
-    Ok(4)
 }

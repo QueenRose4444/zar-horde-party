@@ -91,8 +91,26 @@ impl NumberSpec {
             .unwrap_or(self.min)
     }
 
+    /// Digits after the point that `x` needs (0..=6; 6 when it needs more).
+    fn decimals_needed(x: f64) -> u8 {
+        (0..=6u8)
+            .find(|&d| {
+                let scaled = x * 10f64.powi(i32::from(d));
+                (scaled - scaled.round()).abs() < 1e-6
+            })
+            .unwrap_or(6)
+    }
+
+    /// The digits written to the ini: the spec's, raised to what `step`, `min` and `max` need, so
+    /// a step always shows (review finding 8: step 0.25 with 0 decimals wrote `1` for 1.25 and never
+    /// moved).
+    pub fn write_decimals(&self) -> u8 {
+        let need = Self::decimals_needed(self.step).max(Self::decimals_needed(self.min)).max(Self::decimals_needed(self.max));
+        self.decimals.max(need)
+    }
+
     pub fn write(&self, v: f64) -> String {
-        format!("{:.*}", self.decimals as usize, v)
+        format!("{:.*}", self.write_decimals() as usize, v)
     }
 
     fn display(&self, v: f64) -> String {
@@ -228,6 +246,33 @@ mod tests {
         // garbage in the ini: the default is used
         assert_eq!(d.step("abc", 1).as_deref(), Some("1.05"));
         assert_eq!(d.effective(Some("abc")), "1.00");
+    }
+
+    /// Review finding 8: a step finer than the decimals still moves the value.
+    #[test]
+    fn number_decimals_grow_to_fit_the_step() {
+        let d = number(0.0, 3.0, 0.25, 0, NumFormat::Plain, "1");
+        let Kind::Number(n) = &d.kind else { unreachable!() };
+        assert_eq!(n.write_decimals(), 2);
+        assert_eq!(d.step("1", 1).as_deref(), Some("1.25"));
+        assert_eq!(d.step("1.25", 1).as_deref(), Some("1.50"));
+        assert_eq!(d.step("1", -1).as_deref(), Some("0.75"));
+        assert!(d.can_step("1", 1));
+        assert_eq!(d.effective(Some("junk")), "1.00");
+        // Every press moves: walk the whole range both ways.
+        let mut v = "0".to_string();
+        let mut presses = 0;
+        while let Some(next) = d.step(&v, 1) {
+            assert_ne!(next, v);
+            v = next;
+            presses += 1;
+            assert!(presses <= 12);
+        }
+        assert_eq!((v.as_str(), presses), ("3.00", 12));
+        // Min and max count too; decimals already enough stay as they are.
+        assert_eq!(number(0.5, 10.0, 1.0, 0, NumFormat::Plain, "1").step("1", 1).as_deref(), Some("2.0"));
+        assert_eq!(number(2.0, 8.0, 1.0, 0, NumFormat::Plain, "4").step("4", 1).as_deref(), Some("5"));
+        assert_eq!(number(0.0, 1.0, 0.1, 3, NumFormat::Plain, "0").step("0", 1).as_deref(), Some("0.100"));
     }
 
     #[test]

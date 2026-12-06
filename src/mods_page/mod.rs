@@ -60,6 +60,10 @@ struct Page {
     summary: String,
     /// The last save problem, shown in red.
     error: Option<String>,
+    /// Why the selected mod's ini can't be read (it exists but is not UTF-8, is locked, ...).
+    /// Shown in red; every row is greyed out and nothing is saved until it reads again, so an
+    /// unreadable ini is never replaced (review finding 1).
+    load_error: Option<String>,
     actions: Vec<(u8, PageAction)>,
     texts: Vec<Text>,
     /// Tabs whose stock widget list was written to the debug log (calibration aid).
@@ -77,6 +81,7 @@ static PAGE: Mutex<Page> = Mutex::new(Page {
     info: Vec::new(),
     summary: String::new(),
     error: None,
+    load_error: None,
     actions: Vec::new(),
     texts: Vec::new(),
     dumped: 0,
@@ -136,15 +141,27 @@ fn refresh_values(pg: &mut Page) {
                 });
                 pg.info = vec![(more_players::money_summary(&cfg), ui::GREY)];
                 pg.stamp = None;
+                pg.load_error = None;
             } else {
                 let path = crate::paths::config_path(&game_dir());
                 let stamp = mtime(&path);
-                if forced || stamp != pg.stamp || pg.read_only.is_some() || pg.values.is_empty() {
-                    let cfg = std::fs::read_to_string(&path)
-                        .map(|t| crate::config::ModConfig::parse(&t))
-                        .unwrap_or_default();
-                    pg.values = more_players::values(&cfg);
-                    pg.summary = more_players::money_summary(&cfg);
+                let stale = pg.load_error.is_some() || pg.read_only.is_some() || pg.values.is_empty();
+                if forced || stamp != pg.stamp || stale {
+                    match crate::ini_edit::read_file(&path) {
+                        Ok(text) => {
+                            let cfg = text.map(|t| crate::config::ModConfig::parse(&t)).unwrap_or_default();
+                            pg.values = more_players::values(&cfg);
+                            pg.summary = more_players::money_summary(&cfg);
+                            pg.load_error = None;
+                        }
+                        Err(e) => {
+                            if pg.values_for != Some(pg.selected) || pg.values.is_empty() {
+                                pg.values = more_players::values(&crate::config::ModConfig::default());
+                                pg.summary.clear();
+                            }
+                            note_load_error(pg, e);
+                        }
+                    }
                     pg.stamp = stamp;
                 }
                 pg.read_only = None;
@@ -156,13 +173,21 @@ fn refresh_values(pg: &mut Page) {
         }
         Backend::Ini { path, .. } => {
             let stamp = mtime(path);
-            if forced || stamp != pg.stamp || pg.values.is_empty() {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
-                pg.values = m
-                    .settings
-                    .iter()
-                    .map(|d| d.effective(crate::ini_edit::get(&text, &d.section, &d.key).as_deref()))
-                    .collect();
+            if forced || stamp != pg.stamp || pg.values.is_empty() || pg.load_error.is_some() {
+                let read = crate::ini_edit::read_file(path);
+                if read.is_ok() || pg.values_for != Some(pg.selected) || pg.values.is_empty() {
+                    // On a read error the rows show the defaults (greyed out), never saved.
+                    let text = read.as_ref().ok().cloned().flatten().unwrap_or_default();
+                    pg.values = m
+                        .settings
+                        .iter()
+                        .map(|d| d.effective(crate::ini_edit::get(&text, &d.section, &d.key).as_deref()))
+                        .collect();
+                }
+                match read {
+                    Ok(_) => pg.load_error = None,
+                    Err(e) => note_load_error(pg, e),
+                }
                 pg.stamp = stamp;
             }
             pg.read_only = None;
@@ -171,10 +196,20 @@ fn refresh_values(pg: &mut Page) {
         Backend::None => {
             pg.values.clear();
             pg.read_only = None;
+            pg.load_error = None;
             pg.info.clear();
         }
     }
     pg.values_for = Some(pg.selected);
+}
+
+/// Keep a read error for the page (logged once per new message).
+fn note_load_error(pg: &mut Page, e: String) {
+    let msg = format!("{e}. Nothing is saved until the file can be read again.");
+    if pg.load_error.as_deref() != Some(msg.as_str()) {
+        mod_log!("Mods page: {msg}");
+        pg.load_error = Some(msg);
+    }
 }
 
 /// `text` split at spaces into lines no wider than `max_w` pixels (a single longer word is cut).
@@ -304,6 +339,7 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
 
     // Settings rows.
     let read_only = pg.read_only.is_some();
+    let unreadable = pg.load_error.is_some();
     let value_of = |key: &str| -> Option<&str> {
         m.settings.iter().position(|d| d.key == key).and_then(|i| pg.values.get(i)).map(String::as_str)
     };
@@ -314,7 +350,7 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
         let Some(raw) = pg.values.get(row).cloned() else { break };
         let active = def.active_when.as_ref().is_none_or(|(k, v)| value_of(k) == Some(v.as_str()));
         let personal = matches!(m.backend, Backend::MorePlayers) && more_players::is_personal(&def.key);
-        let enabled = active && (!read_only || personal);
+        let enabled = active && (!read_only || personal) && !unreadable;
         let (label_rgb, mut value_rgb) = if enabled { (ui::WHITE, ui::YELLOW) } else { (ui::GREY, ui::GREY) };
         if personal && let Some(c) = more_players::swatch(&raw) {
             value_rgb = (c.r, c.g, c.b);
@@ -357,6 +393,9 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     }
     if m.settings.len() > MAX_ROWS {
         notes.push((format!("{} more setting(s): edit the ini.", m.settings.len() - MAX_ROWS), ui::GREY));
+    }
+    if let Some(e) = &pg.load_error {
+        notes.push((e.clone(), ui::RED));
     }
     if let Some(e) = &pg.error {
         notes.push((e.clone(), ui::RED));
@@ -434,6 +473,15 @@ pub unsafe fn after_layout(ctx: *mut c_void, open: bool) {
     if !open {
         unsafe { dump_once(ui::tab(), items) };
     }
+    // The page keeps the list up to BACK; GAME FILES must be in that part (review finding 8).
+    if open && gf > back {
+        let mut pg = page();
+        if !pg.warned {
+            pg.warned = true;
+            mod_log!("Mods page: GAME FILES comes after BACK in the settings list; page not shown.");
+        }
+        return;
+    }
     let pitch = if gf > 0 && (ui::ACT_TAB_FIRST..=ui::ACT_TAB_ADMIN).contains(&items[gf - 1].action) {
         items[gf].y0 - items[gf - 1].y0
     } else {
@@ -464,9 +512,10 @@ pub unsafe fn after_layout(ctx: *mut c_void, open: bool) {
     }
     let list = unsafe { ui::widgets() };
     let p = list.data;
+    let Some(tail) = len.checked_sub(gf + 1) else { return };
     unsafe {
         // Insert the MODS row right after GAME FILES; later tab rows (ADMIN) move down one row.
-        std::ptr::copy(p.add(gf + 1), p.add(gf + 2), len - (gf + 1));
+        std::ptr::copy(p.add(gf + 1), p.add(gf + 2), tail);
         let mut row = *p.add(gf);
         row.action = ui::ACT_OPEN_MODS;
         row.label = ui::label_of("MODS");
@@ -539,7 +588,7 @@ fn apply_step(row: usize, dir: i32) {
         let Some(m) = mods.get(pg.selected) else { return };
         let (Some(def), Some(old)) = (m.settings.get(row), pg.values.get(row)) else { return };
         let personal = matches!(m.backend, Backend::MorePlayers) && more_players::is_personal(&def.key);
-        if pg.read_only.is_some() && !personal {
+        if (pg.read_only.is_some() && !personal) || pg.load_error.is_some() {
             return;
         }
         let Some(new) = def.step(old, dir) else { return };
@@ -581,13 +630,9 @@ fn apply_step(row: usize, dir: i32) {
     }
 }
 
+/// A mod's ini: a missing file starts empty; one that exists but can't be read is left alone.
 fn save_mod_ini(path: &std::path::Path, def: &SettingDef, value: &str) -> Result<(), String> {
-    let current = std::fs::read_to_string(path).unwrap_or_default();
-    let text = crate::ini_edit::set(&current, &def.section, &def.key, value);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+    crate::ini_edit::set_in_file(path, &def.section, &def.key, value, "")
 }
 
 /// After the game drew the settings screen: our free text, when the Mods page is open.

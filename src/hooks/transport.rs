@@ -1598,6 +1598,7 @@ unsafe extern "C" fn detour_coop_leave(ctx: *mut c_void) {
         let mut st = state::lock();
         st.reset_session();
     }
+    crate::hooks::planning::forget_carry_split();
     IN_COOP_LEAVE.store(false, Ordering::SeqCst);
     mod_log!("Co-op session left and mod state reset.");
 }

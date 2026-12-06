@@ -1,6 +1,6 @@
 [package]
 name = "zar-more-players"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Drop-in winhttp.dll proxy mod for Zombies Aren't Real adding 3-8 player co-op and configurable money scaling"
 

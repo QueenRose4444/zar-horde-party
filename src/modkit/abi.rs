@@ -15,7 +15,8 @@
 //!     const char *choices;        /* CHOICE: "value=LABEL|value=LABEL" (a bare value shows in capitals) */
 //!     const char *default_value;  /* used while the ini has no value */
 //!     double min, max, step;      /* NUMBER */
-//!     uint32_t decimals;          /* NUMBER: digits after the point written to the ini */
+//!     uint32_t decimals;          /* NUMBER: digits after the point written to the ini (raised
+//!                                    to what step, min and max need; at most 6) */
 //! } ZarSetting;
 //!
 //! typedef struct {
@@ -24,7 +25,7 @@
 //!     const char *version;
 //!     const char *description;    /* one short line, may be NULL */
 //!     const ZarSetting *settings; /* may be NULL when setting_count is 0 */
-//!     uint32_t setting_count;     /* at most 11 rows are shown */
+//!     uint32_t setting_count;     /* at most 64; the page shows the first 10 */
 //!     void (*settings_changed)(const char *ini_path); /* may be NULL */
 //! } ZarModInfo;
 //!
@@ -35,10 +36,16 @@
 //! strings only have to live until it returns. The page keeps the values in
 //! `mods/configs/<dll file name without extension>.ini` and writes one key at a time; then it calls
 //! `settings_changed` (on the game's main thread) with that ini's full path.
+//!
+//! Text rules (a row that breaks them is skipped and logged): section and key must not be empty
+//! and must not hold `[`, `]`, `=`, `#` or a control character (a line break would write a second
+//! ini line); choice values must not hold `#`, `[`, `]` or a control character (`#` starts a
+//! comment, so the value would not read back). Control characters in names and labels are shown
+//! as spaces.
 
 use std::ffi::{c_char, CStr};
 
-use super::settings::{parse_choices, Kind, NumFormat, NumberSpec, SettingDef};
+use super::settings::{parse_choices, Choice, Kind, NumFormat, NumberSpec, SettingDef};
 
 pub const ZAR_MOD_ABI: u32 = 1;
 pub const EXPORT_NAME: &[u8] = b"zar_mod_info\0";
@@ -84,11 +91,31 @@ pub struct ModInfo {
     pub skipped: Vec<String>,
 }
 
+/// A C string, trimmed, with control characters (line breaks, tabs) turned into spaces.
 unsafe fn text(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy();
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string()
+}
+
+/// The raw C string (trimmed, control characters kept), for the checks below.
+unsafe fn raw_text(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
     unsafe { CStr::from_ptr(p) }.to_string_lossy().trim().to_string()
+}
+
+/// A section or key name that `ini_edit` writes as one line and reads back as the same name.
+pub fn valid_ini_name(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_control() || matches!(c, '[' | ']' | '=' | '#'))
+}
+
+/// A value written to the ini that reads back unchanged (`#` would start a comment).
+pub fn valid_ini_value(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '[' | ']' | '#'))
 }
 
 /// Copy a mod's `ZarModInfo`. Errors describe why the whole info was refused.
@@ -116,21 +143,29 @@ pub unsafe fn read_info(p: *const ZarModInfo) -> Result<ModInfo, String> {
     }
     for i in 0..info.setting_count as usize {
         let s = unsafe { &*info.settings.add(i) };
-        let (section, key, label) = unsafe { (text(s.section), text(s.key), text(s.label)) };
+        let (section, key, label) = unsafe { (raw_text(s.section), raw_text(s.key), text(s.label)) };
         let default = unsafe { text(s.default_value) };
-        let bad = |why: &str| format!("setting {i} ({section}.{key}): {why}");
-        if section.is_empty() || key.is_empty() || section.contains(['[', ']', '#']) || key.contains(['=', '#']) {
-            out.skipped.push(bad("empty or invalid section/key"));
+        let bad = |why: &str| format!("setting {i} ({}.{}): {why}", section.escape_debug(), key.escape_debug());
+        if !valid_ini_name(&section) || !valid_ini_name(&key) {
+            out.skipped.push(bad("empty section/key, or one with [ ] = # or a control character"));
             continue;
         }
         let kind = match s.kind {
             0 => Kind::Toggle,
             1 => {
-                let cs = parse_choices(&unsafe { text(s.choices) });
+                let cs = parse_choices(&unsafe { raw_text(s.choices) });
                 if cs.is_empty() {
                     out.skipped.push(bad("choice without choices"));
                     continue;
                 }
+                if let Some(c) = cs.iter().find(|c| !valid_ini_value(&c.value)) {
+                    out.skipped.push(bad(&format!("choice value {:?} has [ ] # or a control character", c.value)));
+                    continue;
+                }
+                let cs = cs
+                    .into_iter()
+                    .map(|c| Choice { label: c.label.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect(), ..c })
+                    .collect();
                 Kind::Choice(cs)
             }
             2 => {
@@ -139,13 +174,18 @@ pub unsafe fn read_info(p: *const ZarModInfo) -> Result<ModInfo, String> {
                     out.skipped.push(bad("number needs finite min < max and step > 0"));
                     continue;
                 }
-                Kind::Number(NumberSpec {
+                let spec = NumberSpec {
                     min: s.min,
                     max: s.max,
                     step: s.step,
                     decimals: s.decimals.min(6) as u8,
                     format: NumFormat::Plain,
-                })
+                };
+                if spec.write(s.min + s.step) == spec.write(s.min) {
+                    out.skipped.push(bad("step is too small to show in 6 decimals"));
+                    continue;
+                }
+                Kind::Number(spec)
             }
             k => {
                 out.skipped.push(bad(&format!("unknown kind {k}")));
@@ -230,5 +270,63 @@ mod tests {
         assert_eq!(m.skipped.len(), 1);
         let wrong = ZarModInfo { abi: 2, ..info };
         assert!(unsafe { read_info(&wrong) }.is_err());
+    }
+
+    fn row(section: &'static CStr, key: &'static CStr, kind: u32, choices: Option<&'static CStr>) -> ZarSetting {
+        ZarSetting {
+            section: section.as_ptr(),
+            key: key.as_ptr(),
+            label: c"Label\nwith a break".as_ptr(),
+            kind,
+            choices: choices.map_or(std::ptr::null(), CStr::as_ptr),
+            default_value: c"a".as_ptr(),
+            min: 0.0,
+            max: 1.0,
+            step: 0.25,
+            decimals: 0,
+        }
+    }
+
+    /// Review finding 8: nothing that would break or not read back from the ini gets through.
+    #[test]
+    fn rows_that_would_corrupt_the_ini_are_skipped() {
+        let settings = [
+            row(c"main", c"ok", 1, Some(c"a=A|b=B")),
+            row(c"main", c"two\nlines", 0, None),
+            row(c"main", c"[evil]", 0, None),
+            row(c"ma]in", c"x", 0, None),
+            row(c"main", c"has#hash", 0, None),
+            row(c"main", c"choice_hash", 1, Some(c"a|b#c")),
+            row(c"main", c"choice_break", 1, Some(c"a|b\nc")),
+            row(c"main", c"choice_bracket", 1, Some(c"a|[b]")),
+            row(c"main", c"num", 2, None),
+            ZarSetting { step: 1e-9, ..row(c"main", c"tiny", 2, None) },
+        ];
+        let info = ZarModInfo {
+            abi: 1,
+            name: c"Bad\r\nName".as_ptr(),
+            version: std::ptr::null(),
+            description: c"one\nline".as_ptr(),
+            settings: settings.as_ptr(),
+            setting_count: settings.len() as u32,
+            settings_changed: None,
+        };
+        let m = unsafe { read_info(&info) }.unwrap();
+        let keys: Vec<&str> = m.settings.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, ["ok", "num"]);
+        assert_eq!(m.skipped.len(), settings.len() - 2, "{:?}", m.skipped);
+        assert!(!m.name.chars().any(char::is_control) && !m.description.contains('\n'));
+        assert_eq!(m.settings[0].label, "Label with a break");
+        // The number row writes enough decimals for its step.
+        assert_eq!(m.settings[1].step("0", 1).as_deref(), Some("0.25"));
+        // Whatever passed reads back through ini_edit unchanged.
+        let mut t = String::new();
+        for d in &m.settings {
+            let v = d.step(&d.effective(None), 1).unwrap();
+            t = crate::ini_edit::set(&t, &d.section, &d.key, &v);
+            assert_eq!(crate::ini_edit::get(&t, &d.section, &d.key), Some(v));
+        }
+        assert!(valid_ini_name("max_players") && !valid_ini_name("") && !valid_ini_name("a=b"));
+        assert!(valid_ini_value("") && valid_ini_value("1.25") && !valid_ini_value("x#y"));
     }
 }

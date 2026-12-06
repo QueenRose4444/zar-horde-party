@@ -114,12 +114,11 @@ pub fn edited_ini(current: Option<&str>, def: &SettingDef, value: &str) -> Strin
     crate::ini_edit::set(current.unwrap_or(DEFAULT_CONFIG_INI), &def.section, &def.key, value)
 }
 
-/// Save one value to `mods/configs/zar-more-players.ini` and apply it at once.
+/// Save one value to `mods/configs/zar-more-players.ini` and apply it at once. A missing ini starts
+/// from the shipped text; an ini that exists but can't be read is left alone (an error).
 pub fn save_and_apply(game_dir: &Path, def: &SettingDef, value: &str) -> Result<(), String> {
     let path = crate::paths::config_path(game_dir);
-    let current = std::fs::read_to_string(&path).ok();
-    let text = edited_ini(current.as_deref(), def, value);
-    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    crate::ini_edit::set_in_file(&path, &def.section, &def.key, value, DEFAULT_CONFIG_INI)?;
     unsafe { crate::hooks::transport::reload_config_now() };
     Ok(())
 }

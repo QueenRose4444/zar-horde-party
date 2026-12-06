@@ -2,7 +2,8 @@
 //! players never have to choose between our DLL and an Ultimate ASI Loader one.
 //!
 //! For each file, in name order (`mods/` first, then `scripts/`): `LoadLibraryExW`, then
-//! `InitializeASI()` if exported (the Ultimate ASI Loader convention), then `zar_mod_info()` if
+//! `InitializeASI()` if exported (the Ultimate ASI Loader convention; not for a file another
+//! loader already loaded), then `zar_mod_info()` if
 //! exported (settings rows on the Mods page, see `abi.rs`). Every step and failure is written to
 //! `mods/logs/mod-loader.log`, whatever `debug_log` says. A file that fails to load is listed on
 //! the Mods page as failed and skipped; it does not stop the game or More Players.
@@ -128,7 +129,20 @@ fn load_error_text(code: u32) -> String {
 /// Load one file; add its entry to the registry.
 unsafe fn load_one(c: &Candidate, game_dir: &Path, log: &mut LoaderLog) {
     log.line(&format!("loading {}", c.shown));
-    let h = unsafe { LoadLibraryExW(wide(&c.path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    // Already in the process (another ASI loader, such as Ultimate ASI Loader under another proxy
+    // name, loaded the same file): use it as it is and do not call InitializeASI a second time
+    // (review finding 2).
+    let mut existing = std::ptr::null_mut();
+    let already = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, wide(&c.path).as_ptr(), &mut existing)
+    } != 0
+        && !existing.is_null();
+    let h = if already {
+        log.line(&format!("{} is already loaded (by another loader): not initialised again", c.shown));
+        existing
+    } else {
+        unsafe { LoadLibraryExW(wide(&c.path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }
+    };
     if h.is_null() {
         let why = load_error_text(unsafe { GetLastError() });
         log.line(&format!("FAILED {}: {why}", c.shown));
@@ -144,7 +158,7 @@ unsafe fn load_one(c: &Candidate, game_dir: &Path, log: &mut LoaderLog) {
         });
         return;
     }
-    if let Some(init) = unsafe { GetProcAddress(h, c"InitializeASI".as_ptr().cast()) } {
+    if let Some(init) = unsafe { GetProcAddress(h, c"InitializeASI".as_ptr().cast()) }.filter(|_| !already) {
         log.line(&format!("{}: calling InitializeASI", c.shown));
         let init: unsafe extern "C" fn() = unsafe { std::mem::transmute(init) };
         unsafe { init() };

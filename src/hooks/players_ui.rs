@@ -23,8 +23,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use minhook::MinHook;
-
 use crate::config::{Rgb, MAX_SUPPORTED_PLAYERS};
 use crate::game::{self, rva, OdinSlice};
 use crate::hooks::{lockstep, ui};
@@ -129,7 +127,9 @@ unsafe extern "C" fn cursor_ring_project(packed: u64, out: *mut [f32; 2], ctx: *
     let last = LAST_CTX.load(Ordering::Relaxed);
     if last != 0 && ctx as usize == last {
         unsafe { draw_cursor_shapes(ctx) };
-    } else if CTX_MISMATCH_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+    } else if last != 0 && CTX_MISMATCH_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+        // (0: no text pass has run yet, the first frame; not a mismatch, so the one-shot warning
+        // stays free for a real one, review finding 7.)
         mod_log!("WARN: cursor draw: context 0x{:x} is not the text pass's 0x{last:x}; cursors not drawn.", ctx as usize);
     }
     0
@@ -319,7 +319,9 @@ struct ZoneCache {
 static ZONE_CACHE: Mutex<Option<ZoneCache>> = Mutex::new(None);
 static LOGGED_ZONE_MATCH: AtomicUsize = AtomicUsize::new(0);
 
-unsafe fn zone_owners() -> Vec<Option<u8>> {
+/// Refresh `ZONE_CACHE` when it is stale (board text or zone list changed, or 300 ms passed).
+/// The board's zone lines are parsed once per refresh, not once per zone (review finding 6).
+unsafe fn refresh_zone_owners() {
     let board_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
     let board_raw = unsafe { *board_ptr };
     let zones = unsafe { (*game::ptr_at::<usize>(rva::ZONES), *game::ptr_at::<i64>(rva::ZONES_LEN)) };
@@ -327,12 +329,13 @@ unsafe fn zone_owners() -> Vec<Option<u8>> {
     let now = crate::hooks::transport::now_ms();
     {
         let c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = c.as_ref().filter(|c| c.key == key && now.saturating_sub(c.at_ms) < 300) {
-            return c.owners.clone();
+        if c.as_ref().is_some_and(|c| c.key == key && now.saturating_sub(c.at_ms) < 300) {
+            return;
         }
     }
     let host = is_host();
     let board = unsafe { read_str(board_ptr) };
+    let lines = players::zone_lines(&board);
     let own = unsafe { owned_lines_if_guest(host) };
     let owners: Vec<Option<u8>> = {
         let st = state::lock();
@@ -341,8 +344,8 @@ unsafe fn zone_owners() -> Vec<Option<u8>> {
         (0..zones.1.clamp(0, 100_000))
             .map(|i| {
                 let (abs, raw) = unsafe { zone_corners(i) }?;
-                let by_abs = players::zone_owner(&abs, &board, &lookup);
-                let found = by_abs.or_else(|| players::zone_owner(&raw, &board, &lookup));
+                let by_abs = players::zone_owner_in(&abs, &lines, &lookup);
+                let found = by_abs.or_else(|| players::zone_owner_in(&raw, &lines, &lookup));
                 if found.is_some() && LOGGED_ZONE_MATCH.swap(1, Ordering::Relaxed) == 0 {
                     mod_log!(
                         "Zone owners: zone lines match zone corners {} the world origin.",
@@ -353,8 +356,21 @@ unsafe fn zone_owners() -> Vec<Option<u8>> {
             })
             .collect()
     };
-    *ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneCache { key, at_ms: now, owners: owners.clone() });
-    owners
+    *ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneCache { key, at_ms: now, owners });
+}
+
+/// The builder of zone `zone` (None: nobody known, or no such zone), read from the cache without
+/// copying it (the Ownership View asks once per zone per frame).
+unsafe fn zone_owner(zone: i64) -> Option<u8> {
+    unsafe { zone_owners_of(&[zone]) }.into_iter().next().flatten()
+}
+
+/// The builders of `zones`, in order.
+unsafe fn zone_owners_of(zones: &[i64]) -> Vec<Option<u8>> {
+    unsafe { refresh_zone_owners() };
+    let c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let owners: &[Option<u8>] = c.as_ref().map_or(&[], |c| &c.owners);
+    zones.iter().map(|&z| usize::try_from(z).ok().and_then(|i| owners.get(i).copied().flatten())).collect()
 }
 
 static ORIG_REFUND_SELECTION: AtomicUsize = AtomicUsize::new(0);
@@ -401,10 +417,43 @@ unsafe fn unit_points_at(idx: i64) -> Option<((f32, f32), (f32, f32))> {
     }
 }
 
-/// The builder of the unit at `(abs, raw)` (`unit_points`), from the board text.
-fn unit_builder(pts: ((f32, f32), (f32, f32)), board: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+/// The builder of the unit at `(abs, raw)` (`unit_points`), from the board's unit lines
+/// (`players::unit_lines`).
+fn unit_builder(pts: ((f32, f32), (f32, f32)), lines: &[(&str, (f32, f32))], lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
     let (abs, raw) = pts;
-    players::unit_owner(abs, board, UNIT_LINE_EPS, lookup).or_else(|| players::unit_owner(raw, board, UNIT_LINE_EPS, lookup))
+    players::unit_owner_in(abs, lines, UNIT_LINE_EPS, lookup).or_else(|| players::unit_owner_in(raw, lines, UNIT_LINE_EPS, lookup))
+}
+
+/// The stats panel's last answer: `(board data, board len, unit index, position bits)`, when, and
+/// the builder. The panel asks every frame; the board is parsed again only when its text or the
+/// unit changed, or 300 ms passed (the owner book can change on its own), like `ZONE_CACHE`
+/// (review finding 6).
+type UnitOwnerKey = (usize, isize, i64, u32, u32);
+static UNIT_OWNER_CACHE: Mutex<Option<(UnitOwnerKey, u64, Option<u8>)>> = Mutex::new(None);
+
+unsafe fn cached_unit_owner(unit: i64, pts: ((f32, f32), (f32, f32))) -> Option<u8> {
+    let board_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
+    let board_raw = unsafe { *board_ptr };
+    let key = (board_raw.data as usize, board_raw.len, unit, pts.1 .0.to_bits(), pts.1 .1.to_bits());
+    let now = crate::hooks::transport::now_ms();
+    if let Some((k, at, owner)) = *UNIT_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        && k == key
+        && now.saturating_sub(at) < 300
+    {
+        return owner;
+    }
+    let host = is_host();
+    let board = unsafe { read_str(board_ptr) };
+    let lines = players::unit_lines(&board);
+    let own = unsafe { owned_lines_if_guest(host) };
+    let owner = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        let lookup = owner_lookup(&st, host, &own, me);
+        unit_builder(pts, &lines, &lookup)
+    };
+    *UNIT_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, now, owner));
+    owner
 }
 
 static ORIG_STATS_OWNER_ROW: AtomicUsize = AtomicUsize::new(0);
@@ -423,17 +472,9 @@ unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
     }
     let (unit, zone) = unsafe { (*(panel.add(PANEL_UNIT) as *const i64), *(panel.add(PANEL_ZONE) as *const i64)) };
     let owner = if unit >= 0 {
-        unsafe { unit_points_at(unit) }.and_then(|pts| {
-            let host = is_host();
-            let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
-            let own = unsafe { owned_lines_if_guest(host) };
-            let st = state::lock();
-            let me = lockstep::local_player_id(&st);
-            let lookup = owner_lookup(&st, host, &own, me);
-            unit_builder(pts, &board, &lookup)
-        })
+        unsafe { unit_points_at(unit) }.and_then(|pts| unsafe { cached_unit_owner(unit, pts) })
     } else if zone >= 0 {
-        unsafe { zone_owners() }.get(zone as usize).copied().flatten()
+        unsafe { zone_owner(zone) }
     } else {
         None
     };
@@ -458,18 +499,19 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
     let host = is_host();
     let units = unsafe { read_i64_list(rva::UNIT_SELECTION, rva::UNIT_SELECTION_LEN) };
     let zones = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
-    let zone_own = if zones.is_empty() { Vec::new() } else { unsafe { zone_owners() } };
+    let zone_own = if zones.is_empty() { Vec::new() } else { unsafe { zone_owners_of(&zones) } };
     let unit_pts: Vec<_> = units.iter().filter_map(|&u| unsafe { unit_points(u) }).collect();
     let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
+    // Parsed once for the whole selection (review finding 6).
+    let lines = players::unit_lines(&board);
     let own = unsafe { owned_lines_if_guest(host) };
     let names: Vec<String> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
         let lookup = owner_lookup(&st, host, &own, me);
         let mut ids: Vec<u8> = Vec::new();
-        let unit_owners = unit_pts.iter().map(|&pts| unit_builder(pts, &board, &lookup));
-        let zone_owners = zones.iter().map(|&z| usize::try_from(z).ok().and_then(|z| zone_own.get(z).copied().flatten()));
-        for o in unit_owners.chain(zone_owners).flatten() {
+        let unit_owners = unit_pts.iter().map(|&pts| unit_builder(pts, &lines, &lookup));
+        for o in unit_owners.chain(zone_own.iter().copied()).flatten() {
             if o != me && !ids.contains(&o) {
                 ids.push(o);
             }
@@ -496,23 +538,14 @@ unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
         unsafe { orig(ctx) };
         return;
     }
-    let owners = unsafe { zone_owners() };
-    let selected: Vec<i64> = unsafe {
-        let data = *game::ptr_at::<*const i64>(rva::ZONE_SELECTION);
-        let len = *game::ptr_at::<i64>(rva::ZONE_SELECTION_LEN);
-        if data.is_null() || !(1..=100_000).contains(&len) {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(data, len as usize).to_vec()
-        }
-    };
+    let selected = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
+    let owners = unsafe { zone_owners_of(&selected) };
     let names: Vec<String> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
         let mut ids: Vec<u8> = Vec::new();
-        for z in selected {
-            if let Some(Some(o)) = owners.get(z.max(0) as usize).filter(|_| z >= 0)
-                && *o != me
+        for o in owners.iter().flatten() {
+            if *o != me
                 && !ids.contains(o)
             {
                 ids.push(*o);
@@ -536,7 +569,7 @@ unsafe extern "C" fn detour_owner_zone_color(zone: i64) -> u32 {
     if !mod_session() {
         return unsafe { orig(zone) };
     }
-    let owner = unsafe { zone_owners() }.get(zone.max(0) as usize).copied().flatten().filter(|_| zone >= 0);
+    let owner = unsafe { zone_owner(zone) };
     let Some(owner) = owner.filter(|o| (*o as usize) < MAX_SUPPORTED_PLAYERS) else {
         return unsafe { orig(zone) };
     };
@@ -555,22 +588,37 @@ unsafe extern "C" fn detour_owner_zone_color(zone: i64) -> u32 {
     }
 }
 
+/// All seven or none (`hooks::create_group`), and only when vanilla's two partner-cursor
+/// projections still call `FN_WORLD_TO_SCREEN` at the return addresses the detour matches on
+/// (review finding 5; the same check `game::fill_rect_addr` makes for its call).
 pub unsafe fn install() -> Result<usize, String> {
     let base = game::base();
+    let w2s = base + rva::FN_WORLD_TO_SCREEN;
+    for (ret, what) in [(rva::RET_CURSOR_PROJECT, "cursor ring"), (rva::RET_CURSOR_LABEL_PROJECT, "cursor label")] {
+        let target = unsafe { game::call_target(ret) };
+        if target != Some(w2s) {
+            return Err(format!(
+                "the {what} projection at RVA 0x{ret:x} is not a call to world_to_screen (target {})",
+                target.map_or("none".to_string(), |t| format!("RVA 0x{:x}", t.wrapping_sub(base)))
+            ));
+        }
+    }
     RET_CURSOR_PROJECT_ABS.store(base + rva::RET_CURSOR_PROJECT, Ordering::SeqCst);
     RET_CURSOR_LABEL_PROJECT_ABS.store(base + rva::RET_CURSOR_LABEL_PROJECT, Ordering::SeqCst);
-    for (rva, detour, slot, name) in [
-        (rva::FN_WORLD_TO_SCREEN, detour_world_to_screen as *mut c_void, &ORIG_WORLD_TO_SCREEN, "world_to_screen"),
-        (rva::FN_UI_TEXT_PASS, detour_ui_text_pass as *mut c_void, &ORIG_UI_TEXT_PASS, "ui_text_pass"),
-        (rva::FN_TOUCH_GUARD, detour_touch_guard as *mut c_void, &ORIG_TOUCH_GUARD, "touch_guard"),
-        (rva::FN_CONFIRM_DELETE_ZONES, detour_confirm_delete_zones as *mut c_void, &ORIG_CONFIRM_ZONES, "confirm_delete_zones"),
-        (rva::FN_REFUND_SELECTION, detour_refund_selection as *mut c_void, &ORIG_REFUND_SELECTION, "refund_selection"),
-        (rva::FN_STATS_OWNER_ROW, detour_stats_owner_row as *mut c_void, &ORIG_STATS_OWNER_ROW, "stats_owner_row"),
-        (rva::FN_OWNER_ZONE_COLOR, detour_owner_zone_color as *mut c_void, &ORIG_OWNER_COLOR, "owner_zone_color"),
-    ] {
-        let target = unsafe { game::ptr_at::<c_void>(rva) };
-        let orig = unsafe { MinHook::create_hook(target, detour).map_err(|e| format!("{name} hook: {e:?}"))? };
-        slot.store(orig as usize, Ordering::SeqCst);
+    let made = unsafe {
+        crate::hooks::create_group(&[
+            (rva::FN_WORLD_TO_SCREEN, detour_world_to_screen as *mut c_void, &ORIG_WORLD_TO_SCREEN, "world_to_screen"),
+            (rva::FN_UI_TEXT_PASS, detour_ui_text_pass as *mut c_void, &ORIG_UI_TEXT_PASS, "ui_text_pass"),
+            (rva::FN_TOUCH_GUARD, detour_touch_guard as *mut c_void, &ORIG_TOUCH_GUARD, "touch_guard"),
+            (rva::FN_CONFIRM_DELETE_ZONES, detour_confirm_delete_zones as *mut c_void, &ORIG_CONFIRM_ZONES, "confirm_delete_zones"),
+            (rva::FN_REFUND_SELECTION, detour_refund_selection as *mut c_void, &ORIG_REFUND_SELECTION, "refund_selection"),
+            (rva::FN_STATS_OWNER_ROW, detour_stats_owner_row as *mut c_void, &ORIG_STATS_OWNER_ROW, "stats_owner_row"),
+            (rva::FN_OWNER_ZONE_COLOR, detour_owner_zone_color as *mut c_void, &ORIG_OWNER_COLOR, "owner_zone_color"),
+        ])
+    };
+    if made.is_err() {
+        RET_CURSOR_PROJECT_ABS.store(usize::MAX, Ordering::SeqCst);
+        RET_CURSOR_LABEL_PROJECT_ABS.store(usize::MAX, Ordering::SeqCst);
     }
-    Ok(7)
+    made
 }

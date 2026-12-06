@@ -33,14 +33,15 @@ pub enum MoneyRescale {
     Keep,
 }
 
-/// How much of the host's carried solo savings the host keeps when a co-op stage starts (T2-15).
+/// How the host's carried solo savings are shared when a co-op stage starts (T2-15). The team gets
+/// them once: the host keeps its share, the guests split the rest (`ModConfig::guest_carry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarryShare {
-    /// Vanilla 2-player behaviour: the host keeps half.
+    /// Vanilla 2-player behaviour: the host keeps half; the guests split the other half.
     VanillaHalf,
-    /// The host keeps 1/N.
+    /// Everyone gets 1/N.
     OneOverN,
-    /// The host keeps all of it.
+    /// The host keeps all of it; the guests get none.
     KeepAll,
 }
 
@@ -102,6 +103,10 @@ pub struct ModConfig {
     pub ownership_mode: OwnershipMode,
     pub debug_log: bool,
     pub allow_unknown_build: bool,
+    /// Start before the game's own code (`early_init`): hooks, then `mods/*.dll` and
+    /// `scripts/*.asi`, on the game's main thread at its entry point. false = on a thread of its
+    /// own beside the game, as v0.1.0 did.
+    pub early_start: bool,
     /// Default colour of each player slot (p1 = host, p2 = first guest, ...): used for a player
     /// who keeps `mine = auto`, and for any player whose own colour has not arrived yet.
     pub player_colors: [Rgb; MAX_SUPPORTED_PLAYERS],
@@ -139,6 +144,7 @@ impl Default for ModConfig {
             ownership_mode: OwnershipMode::PerPlayer,
             debug_log: true,
             allow_unknown_build: false,
+            early_start: true,
             player_colors: [
                 Rgb::new(70, 170, 255),  // P1 Host: Blue (vanilla)
                 Rgb::new(255, 140, 40),  // P2 Guest 1: Orange (vanilla)
@@ -200,10 +206,11 @@ money_multiplier = 1.00
 #   keep      = players keep what they started with; only the new player gets the new share
 money_rescale = recompute
 
-# Host's carried savings from solo play when a co-op stage starts:
-#   vanilla_half = the host keeps half (like vanilla 2-player)
-#   one_over_n   = the host keeps 1/N
-#   keep_all     = the host keeps all of it
+# The host's savings carried from solo play when a co-op stage starts. The team gets them once:
+# the host keeps a share and the guests split the rest equally.
+#   vanilla_half = the host keeps half, the guests split the other half (2 players: vanilla)
+#   one_over_n   = everyone gets 1/N
+#   keep_all     = the host keeps all of it, the guests get none
 carry_share = vanilla_half
 
 [colors]
@@ -248,6 +255,10 @@ debug_log = true
 # The mod only patches game builds it was made for. After a game update it stays off until it is
 # updated. true = try anyway on an unknown build if every code signature still matches (at your own risk).
 allow_unknown_build = false
+# true = start the mod (its hooks, then mods/*.dll and scripts/*.asi) before the game's own code
+# runs, like Ultimate ASI Loader does. false = start it on a thread of its own beside the game
+# (how v0.1.0 started; .asi plugins then start while the game is already running).
+early_start = true
 "#;
 
 impl ModConfig {
@@ -298,6 +309,31 @@ impl ModConfig {
             CarryShare::OneOverN => 1.0 / n,
             CarryShare::KeepAll => 1.0,
         }
+    }
+
+    /// The host's own part of its carried savings as vanilla's stage cash works it out (rounded up).
+    pub fn host_carry_kept(savings: f32, share: f32) -> f32 {
+        (f64::from(savings) * f64::from(share)).ceil() as f32
+    }
+
+    /// What each guest gets of the host's solo savings `savings` when a co-op stage starts with
+    /// `player_count` players. The team gets the savings once: the host keeps its share
+    /// (`per_player_carry_share`) and the guests split the rest equally. `vanilla_partner` is what
+    /// vanilla gives its one partner (the savings minus vanilla's rounded half), so `vanilla_half`
+    /// with 2 players is exactly vanilla.
+    pub fn guest_carry(&self, savings: f32, vanilla_partner: f32, player_count: usize) -> f32 {
+        let n = player_count.clamp(1, MAX_SUPPORTED_PLAYERS);
+        if n < 2 {
+            return vanilla_partner;
+        }
+        let guests = (n - 1) as f32;
+        let out = match self.carry_share {
+            CarryShare::VanillaHalf => vanilla_partner / guests,
+            // What the host's stage cash gives the host: vanilla rounds its carry term up (seen
+            // live: 3111 x f32 1/3 = 1037.00003 gave the host 1038), so the guests split the rest.
+            _ => (savings - Self::host_carry_kept(savings, self.per_player_carry_share(n))) / guests,
+        };
+        out.max(0.0)
     }
 
     pub fn load_or_create(game_dir: &Path) -> Self {
@@ -378,6 +414,9 @@ impl ModConfig {
                 }
                 ("advanced", "allow_unknown_build") => {
                     cfg.allow_unknown_build = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                }
+                ("advanced", "early_start") => {
+                    cfg.early_start = !matches!(val.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off");
                 }
                 ("network", "keepalive_idle_ms") => {
                     if let Ok(n) = val.parse::<u32>() {
@@ -475,11 +514,29 @@ carry_share = one_over_n
 carry_share = keep_all
 ");
         assert!((k.per_player_carry_share(4) - 1.0).abs() < 1e-6);
+        // Bug B (live, 3P, host carrying 3111 solo savings): the team gets the savings once in
+        // every mode, and vanilla_half in 2P is vanilla's own split.
+        let (s, van) = (3111.0f32, 1555.0f32);
+        assert_eq!(d.guest_carry(s, van, 2), van);
+        assert_eq!(d.guest_carry(s, van, 3), van / 2.0);
+        let kept = |cfg: &ModConfig, n| ModConfig::host_carry_kept(s, cfg.per_player_carry_share(n));
+        assert_eq!(kept(&c, 3), 1038.0);
+        for (cfg, n, host) in [(&d, 3usize, s - van), (&c, 3, kept(&c, 3)), (&k, 3, s), (&c, 4, kept(&c, 4)), (&k, 2, s)] {
+            let team = host + (n - 1) as f32 * cfg.guest_carry(s, van, n);
+            assert!((team - s).abs() < 0.01, "{:?} {n}: {team}", cfg.carry_share);
+        }
+        assert!((c.guest_carry(s, van, 3) - 1036.5).abs() < 0.01);
+        assert_eq!(k.guest_carry(s, van, 3), 0.0);
+        assert_eq!(c.guest_carry(s, van, 1), van);
         // the shipped ini parses back to the defaults
         let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
         assert_eq!(shipped.money_rescale, MoneyRescale::Recompute);
         assert_eq!(shipped.carry_share, CarryShare::VanillaHalf);
         assert_eq!((shipped.battle_load_timeout_ms, shipped.hello_timeout_ms), (0, 120_000));
+        assert!(shipped.early_start && d.early_start);
+        assert!(!ModConfig::parse("[advanced]
+early_start = false
+").early_start);
     }
 
     #[test]

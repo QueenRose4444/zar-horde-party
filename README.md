@@ -79,7 +79,9 @@ At startup, after its own hooks, `winhttp.dll` loads:
 1. `mods/*.dll`, then
 2. `scripts/*.asi`,
 
-each folder in name order (subfolders are not searched). For each file it calls `InitializeASI()` if the file exports it (the Ultimate ASI Loader convention), then `zar_mod_info()` if exported (settings on the Mods page, below). Every load and every failure is written to `mods/logs/mod-loader.log`. A file that fails to load (missing dependency, not a 64-bit DLL, ...) is skipped and shown as failed on the Mods page; the game and More Players carry on. The loader runs on every game build: each mod checks the build itself. To switch a mod off, move it out of the folder or rename it (for example to `name.dll.off`).
+each folder in name order (subfolders are not searched). For each file it calls `InitializeASI()` if the file exports it (the Ultimate ASI Loader convention; not for a file that another loader already loaded into the game), then `zar_mod_info()` if exported (settings on the Mods page, below). Every load and every failure is written to `mods/logs/mod-loader.log`. A file that fails to load (missing dependency, not a 64-bit DLL, ...) is skipped and shown as failed on the Mods page; the game and More Players carry on. The loader runs on every game build: each mod checks the build itself. To switch a mod off, move it out of the folder or rename it (for example to `name.dll.off`).
+
+When it runs: the game imports `winhttp.dll`, so Windows loads it before the game starts. Nothing may load another DLL at that moment, so the mod sends the game's entry point through itself first: on the game's main thread, before any of the game's own code, it installs its hooks and then loads the files above, the same moment Ultimate ASI Loader uses. With `early_start = false` in `[advanced]` (or when something loads `winhttp.dll` later on its own), it starts on a thread of its own instead, while the game is already starting: a plugin's `InitializeASI` then runs a little after the game's first frames, so a plugin that must patch the game before it starts may miss that moment.
 
 Mods run native code in the game with your rights. Only install mods you trust.
 
@@ -100,7 +102,7 @@ typedef struct {
     const char *default_value;  /* used while the ini has no value */
     double min, max, step;      /* NUMBER */
     uint32_t decimals;          /* NUMBER: digits after the point written to the ini */
-} ZarSetting;
+} ZarSetting;                   /*   (raised to what step, min and max need; at most 6) */
 
 typedef struct {
     uint32_t abi;               /* ZAR_MOD_ABI */
@@ -108,7 +110,7 @@ typedef struct {
     const char *version;
     const char *description;    /* one short line, may be NULL */
     const ZarSetting *settings; /* may be NULL when setting_count is 0 */
-    uint32_t setting_count;     /* the page shows up to 10 rows */
+    uint32_t setting_count;     /* at most 64; the page shows up to 10 rows */
     void (*settings_changed)(const char *ini_path); /* may be NULL */
 } ZarModInfo;
 
@@ -118,7 +120,9 @@ __declspec(dllexport) const ZarModInfo *zar_mod_info(void);
 - The loader calls `zar_mod_info` once, right after loading, and copies everything (strings only need to live until it returns).
 - The page keeps the values in `mods/configs/<file name without extension>.ini` (`mods/my-mod.dll` → `mods/configs/my-mod.ini`), writing one `key = value` at a time; your mod reads that file.
 - After each change the page calls `settings_changed` with the ini's full path, on the game's main thread.
-- Toggles are written as `true` / `false`; choices as their `value`; numbers with `decimals` digits, stepped by `step` and kept within `min`..`max`.
+- Toggles are written as `true` / `false`; choices as their `value`; numbers with `decimals` digits (more when `step`, `min` or `max` need them, so every step shows), stepped by `step` and kept within `min`..`max`.
+- A row is skipped (and logged) when its section or key is empty or holds `[`, `]`, `=`, `#` or a line break, when a choice value holds `#`, `[`, `]` or a line break (it would not read back), or when its step is too small for 6 decimals.
+- If the ini exists but can't be read (for example it is not UTF-8, or another program has it locked), the page shows the error, greys the rows out and saves nothing until it reads again. Saves go to a temporary file that then replaces the ini, so a failed save never leaves half a file.
 
 ## Configuration (`mods/configs/zar-more-players.ini`)
 Created on first launch with comments for every setting. The main ones:
@@ -138,11 +142,23 @@ extra_player_bonus = 0.50
 fixed_per_player_share = 0.50
 money_multiplier = 1.00
 money_rescale = recompute       # or keep
-carry_share = vanilla_half      # or one_over_n, keep_all
+carry_share = vanilla_half      # or one_over_n, keep_all (see below)
 
 [debug]
 debug_log = true
+
+[advanced]
+early_start = true              # start before the game's own code (see Mod loader)
 ```
+
+`carry_share`: when the host starts a co-op stage with savings carried from solo play, the team gets those savings once. The host keeps a share and the guests split the rest equally:
+- `vanilla_half`: the host keeps half, the guests split the other half (with 2 players this is vanilla);
+- `one_over_n`: everyone gets 1/N;
+- `keep_all`: the host keeps all of it, the guests get none.
+
+The split is made for the players in the session when the stage starts; a player who joins that stage later gets what each guest got then. Money carried from a co-op stage is not changed by this setting: vanilla handles it.
+
+Money is rescaled for a player who joins or leaves (`money_rescale = recompute`) only while planning. After a won stage its money is final: the results screen's unspent money carries into the next stage, whose money is worked out for the players there.
 
 ## Building From Source
 Requires Rust (`x86_64-pc-windows-msvc`) and MSVC Build Tools:

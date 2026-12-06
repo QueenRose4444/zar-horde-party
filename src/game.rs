@@ -197,6 +197,12 @@ pub mod rva {
     /// `calc_stage_money` that reads the share table (0.5 in co-op) itself, so the calc detour never
     /// sees it; every stage start in co-op set the cash with vanilla's 0.5 split.
     pub const FN_STAGE_CASH: usize = 0x212680;
+    /// `sub_14021ac10() -> f32`: the carried savings the host gives its co-op partner. Vanilla: a set
+    /// value when 0x6bea70 is set; else, for a host in co-op whose carry is solo savings
+    /// (`COOP_CARRY_FROM_COOP` 0) with `CARRY_ON`, the savings minus the host's half; else 0. The
+    /// WHERE builder `sub_140118680` sends it (0x1401187eb, the f32 a guest stores at 0x140340db5
+    /// and applies as its own `CARRY_SAVINGS` at 0x14019c455); `sub_1403c5880` calls it too.
+    pub const FN_PARTNER_CARRY: usize = 0x21ac10;
     /// `sub_1403ed700(bool charge, ctx) -> f32` (host): value of every non-host unit minus its value
     /// at the last call (kept in 0x734310); returned only when `charge`. The local tick adds it to
     /// the reprice (0x73431c).
@@ -318,6 +324,15 @@ pub mod rva {
     pub const COOP_SHARE_DONE: usize = 0x73432c; // u8
     /// Carried money was earned in co-op (set at stage clear); vanilla passes carry 0.5 only if 0.
     pub const COOP_CARRY_FROM_COOP: usize = 0x6bea69; // u8
+    /// u8: `FN_PARTNER_CARRY` returns a set value (0x1406bea6c) instead of computing it.
+    pub const PARTNER_CARRY_SET: usize = 0x6bea70;
+    /// u8: carried savings count this stage (stage cash reads `CARRY_SAVINGS` only then, 0x14021275c).
+    pub const CARRY_ON: usize = 0x733080;
+    /// f32: this player's carried savings (a guest's is the host's `FN_PARTNER_CARRY`).
+    pub const CARRY_SAVINGS: usize = 0x723b94;
+    /// i64: the campaign stage being played (0-based; the end screen compares it + 1 with the stage
+    /// count at 0x1402c4d5e). WHERE carries it; a guest compares it at 0x14019c35b.
+    pub const CAMPAIGN_STAGE: usize = 0x733078;
     /// Constants: lowest cash a player may start a battle with, and the gift-taken tolerance.
     pub const CONST_MIN_START_CASH: usize = 0x66c254; // f32
     pub const CONST_GIFT_EPS: usize = 0x66c328; // f32
@@ -399,8 +414,14 @@ pub mod rva {
     /// the ownership check `sub_1403c7fb0` (0x1403c7ffc, 0x1403c7fdc).
     pub const UNIT_POS: usize = 0x71d100;
     pub const UNIT_COUNT: usize = 0x71d2b8; // i64
-    /// i64 game state: 1..=2 while a stage is loaded and planned (2 = planning), 0 = menus.
+    /// i64 game state: 1..=2 while a stage is loaded (planning, battle or its results), 0 no
+    /// scene, 3 the map editor, 4 the main menu (`players::is_stage_state` has the writers).
     pub const GAME_STATE: usize = 0x7228f0;
+    /// i64 battle phase of the stage: 0 planning, 1 battle (set at 0x1402804c5 by the battle
+    /// init), 2 won and 3 lost (`sub_140491f60(won)` sets `won ^ 3` at 0x140491fd8; a stage clear
+    /// sets 2 at 0x14035b9c8 and 0x14036c60d). The results screen shows while it is 2 or 3; a
+    /// retry and the next stage set 0 again (0x14023eddf, 0x140309fac).
+    pub const BATTLE_PHASE: usize = 0x72b3f8;
     /// Non-null while a full-screen overlay object is up (set at 0x140020135); vanilla then skips
     /// the money delta path and hides the partner cursor (0x1401e761d, 0x1403cbebe).
     pub const PLANNING_OVERLAY: usize = 0x729c08;
@@ -503,6 +524,11 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "coop_handle_msg",
         rva: rva::FN_COOP_HANDLE_MSG,
         prologue: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+    },
+    HookSpec {
+        name: "partner_carry",
+        rva: rva::FN_PARTNER_CARRY,
+        prologue: &[0x80, 0x3D, 0x59, 0x3E, 0x4A, 0x00, 0x00, 0x74, 0x09, 0xF3, 0x0F, 0x10, 0x05],
     },
     HookSpec {
         name: "calc_stage_money",

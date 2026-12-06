@@ -1,6 +1,7 @@
 pub mod build_check;
 pub mod charges;
 pub mod config;
+pub mod early_init;
 pub mod game;
 pub mod hashbook;
 pub mod hooks;
@@ -54,7 +55,35 @@ fn get_exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// How the mod was started, for the log.
+static STARTED_AT_ENTRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
+    unsafe { start_mod() };
+    0
+}
+
+unsafe fn spawn_init_thread() {
+    unsafe {
+        CreateThread(std::ptr::null(), 0, Some(init_thread), std::ptr::null_mut(), 0, std::ptr::null_mut());
+    }
+}
+
+/// On the game's main thread at its entry point, before any game code (`early_init`): start the
+/// mod here, or on its own thread when `[advanced] early_start = false`.
+unsafe fn start_at_entry() {
+    let game_dir = get_exe_dir();
+    paths::prepare(&game_dir);
+    if config::ModConfig::load_or_create(&game_dir).early_start {
+        STARTED_AT_ENTRY.store(true, std::sync::atomic::Ordering::SeqCst);
+        unsafe { start_mod() };
+    } else {
+        unsafe { spawn_init_thread() };
+    }
+}
+
+/// Config, log, hooks, then the shared loader (`mods/*.dll`, `scripts/*.asi`).
+unsafe fn start_mod() {
     let t0 = unsafe { GetTickCount64() };
     let game_dir = get_exe_dir();
     paths::prepare(&game_dir);
@@ -69,6 +98,17 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         env!("CARGO_PKG_VERSION"),
         exe_base,
         game_dir.display()
+    );
+    mod_log!(
+        "{}",
+        if STARTED_AT_ENTRY.load(std::sync::atomic::Ordering::SeqCst) {
+            format!(
+                "Started on the game's main thread at its entry point (0x{:x}), before the game's own code.",
+                early_init::hooked_entry()
+            )
+        } else {
+            "Started on its own thread beside the game (dynamic load, or early_start = false).".to_string()
+        }
     );
     mod_log!(
         "Config: max_players={}, money_mode={:?}, extra_player_bonus={:.2}, money_mult={:.2}, ownership={:?}",
@@ -89,7 +129,6 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
     //    patches the same functions cannot switch More Players off. Runs on every build: each mod
     //    checks the game build itself.
     modkit::loader::load_all(&game_dir);
-    0
 }
 
 /// Build check, prologue check, hooks. False when the game runs unmodified.
@@ -150,24 +189,24 @@ unsafe fn install_more_players(exe_path: &std::path::Path, cfg_allow_unknown: bo
     }
 }
 
+/// Loader lock held: nothing here may load a library of its own (the real winhttp.dll is a known
+/// system DLL). A static load (the game imports winhttp.dll; `reserved` non-null) routes the game's
+/// entry point through `early_init` so the mod and its plugins start before the game's code; a
+/// dynamic load, or a failed patch, starts the mod on its own thread as before.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst: HMODULE,
     reason: u32,
-    _reserved: *mut c_void,
+    reserved: *mut c_void,
 ) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         unsafe {
             DisableThreadLibraryCalls(hinst);
             proxy::load_real_winhttp();
-            CreateThread(
-                std::ptr::null(),
-                0,
-                Some(init_thread),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-            );
+            let static_load = !reserved.is_null();
+            if !(static_load && early_init::hook_entry_point(start_at_entry)) {
+                spawn_init_thread();
+            }
         }
     }
     TRUE

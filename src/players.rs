@@ -7,10 +7,76 @@
 use crate::config::Rgb;
 use crate::plan::{HOST, ORPHAN};
 
-/// Vanilla's game state (0x1407228f0) while a stage is loaded and planned: its money delta path
-/// works only then (0x1401e7609..0x1401e7617) and the partner cursor is drawn only in 2.
+/// Vanilla's game state (`rva::GAME_STATE`, 0x1407228f0), from its 19 writers in v0.45.1:
+/// - 0: no scene. Set at startup (0x1403ec7dd) and when leaving a stage or co-op (0x14015d943,
+///   0x1401cf4ff, 0x1401d01a7, 0x1404cccbc), each time directly followed by the menu backdrop
+///   call `sub_140219670`, which sets 4; so 0 is rarely seen by a tick. Also set on leaving the
+///   map editor (0x1401bb4c7) and at 0x140017e3a.
+/// - 1: in a stage, set by `sub_14012bf10` (the loadout flashes "set during planning" and
+///   "unready loadout"; also reached from REFUND ALL, 0x1403fe404).
+/// - 2: in a stage, planning or battle (8 writers, among them the stage load at 0x14018b211 and
+///   the battle start at 0x14036def0).
+/// - 3: the map editor: opening it (`sub_1401bac60`, whose caller flashes
+///   `editor.status.made_from_postal`) and a failed editor play-test going back to it
+///   (0x14018a757, `editor.status.play_failed`).
+/// - 4: the main menu with its backdrop scene (`sub_140219670`, 0x140219b64). Vanilla's menu
+///   checks test `state & !4 == 0` (0 or 4), e.g. 0x140017e18.
+pub const GAME_STATE_NONE: i64 = 0;
+pub const GAME_STATE_EDITOR: i64 = 3;
+pub const GAME_STATE_MENU: i64 = 4;
+
+/// The game states of a loaded stage (1 and 2): vanilla's money delta path works only then
+/// (0x1401e7609..0x1401e7617) and the partner cursor is drawn only in 2. 0, 3 (map editor) and 4
+/// (main menu) are all outside any stage (review finding 3).
 pub fn is_stage_state(state: i64) -> bool {
     (1..=2).contains(&state)
+}
+
+/// The player count a stage's carried savings are split for: the count when the stage (`key`)
+/// first asked, kept for every later ask of the same stage. Vanilla sends the partner's carry
+/// again (WHERE) when the session changes, and a guest whose carry changes re-applies it to its
+/// money even on a won stage's results screen (0x14019c38b..0x14019c4a8; seen live: a leave on
+/// the results moved the other guest's money by +777.50), so the split must not follow later
+/// joins and leaves.
+pub fn carry_split_count<K: PartialEq>(memo: &mut Option<(K, usize)>, key: K, players_now: usize) -> usize {
+    match memo {
+        Some((k, n)) if *k == key => *n,
+        _ => {
+            *memo = Some((key, players_now));
+            players_now
+        }
+    }
+}
+
+/// Vanilla's battle phase (`rva::BATTLE_PHASE`): 0 planning, 1 battle, 2 won, 3 lost.
+pub const BATTLE_PHASE_PLANNING: i64 = 0;
+pub const BATTLE_PHASE_WON: i64 = 2;
+
+/// What the money rescale may do this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoneyGate {
+    /// Planning in a stage: rescale when the player count changed.
+    Live,
+    /// In battle, or a lost battle's results (the retry puts the battle's starting money back):
+    /// keep the count, rescale once planning is back.
+    Wait,
+    /// A won stage's results: its money is final and carries on (bug A); the next stage's cash
+    /// is worked out for the players then.
+    StageCleared,
+    /// Not in a stage (no scene, map editor, main menu).
+    OutOfStage,
+}
+
+pub fn money_gate(game_state: i64, battle_phase: i64, in_battle: bool) -> MoneyGate {
+    if !is_stage_state(game_state) {
+        MoneyGate::OutOfStage
+    } else if battle_phase == BATTLE_PHASE_WON {
+        MoneyGate::StageCleared
+    } else if in_battle || battle_phase != BATTLE_PHASE_PLANNING {
+        MoneyGate::Wait
+    } else {
+        MoneyGate::Live
+    }
 }
 
 /// The name shown for player `pid` (its Steam persona or Hello name when known).
@@ -131,13 +197,23 @@ pub fn same_polygon(a: &[(f32, f32)], b: &[(f32, f32)], eps: f32) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p.0 - q.0).abs() <= eps && (p.1 - q.1).abs() <= eps)
 }
 
-/// The board line of a zone whose corners are `pts` (in board coordinates), and its builder.
-pub fn zone_owner(pts: &[(f32, f32)], board: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+/// The board's zone lines with their corners (`zone_points`), parsed once for many lookups.
+pub fn zone_lines(board: &str) -> Vec<(&str, Vec<(f32, f32)>)> {
     board
         .lines()
         .map(|l| l.trim_end_matches('\r'))
-        .find(|l| zone_points(l).is_some_and(|z| same_polygon(&z, pts, 0.05)))
-        .and_then(|l| line_owner(l, lookup))
+        .filter_map(|l| zone_points(l).map(|z| (l, z)))
+        .collect()
+}
+
+/// `zone_owner` over lines from `zone_lines`.
+pub fn zone_owner_in(pts: &[(f32, f32)], lines: &[(&str, Vec<(f32, f32)>)], lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+    lines.iter().find(|(_, z)| same_polygon(z, pts, 0.05)).and_then(|(l, _)| line_owner(l, lookup))
+}
+
+/// The board line of a zone whose corners are `pts` (in board coordinates), and its builder.
+pub fn zone_owner(pts: &[(f32, f32)], board: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+    zone_owner_in(pts, &zone_lines(board), lookup)
 }
 
 /// Where a unit's line puts it (`[p ]<kind> = x y ...`, any build but a zone): its first two
@@ -153,16 +229,30 @@ pub fn unit_point(line: &str) -> Option<(f32, f32)> {
     (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
-/// The builder of the unit standing at `pt` (board coordinates): the nearest unit line within
-/// `eps` of it.
-pub fn unit_owner(pt: (f32, f32), board: &str, eps: f32, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+/// The board's unit lines with their points (`unit_point`), parsed once so that looking up many
+/// units costs no text parsing per unit (review finding 6).
+pub fn unit_lines(board: &str) -> Vec<(&str, (f32, f32))> {
     board
         .lines()
         .map(|l| l.trim_end_matches('\r'))
-        .filter_map(|l| unit_point(l).map(|p| (l, (p.0 - pt.0).hypot(p.1 - pt.1))))
+        .filter_map(|l| unit_point(l).map(|p| (l, p)))
+        .collect()
+}
+
+/// `unit_owner` over lines from `unit_lines`.
+pub fn unit_owner_in(pt: (f32, f32), lines: &[(&str, (f32, f32))], eps: f32, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+    lines
+        .iter()
+        .map(|&(l, p)| (l, (p.0 - pt.0).hypot(p.1 - pt.1)))
         .filter(|(_, d)| *d <= eps)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .and_then(|(l, _)| line_owner(l, lookup))
+}
+
+/// The builder of the unit standing at `pt` (board coordinates): the nearest unit line within
+/// `eps` of it.
+pub fn unit_owner(pt: (f32, f32), board: &str, eps: f32, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+    unit_owner_in(pt, &unit_lines(board), eps, lookup)
 }
 
 /// Rows of a filled disc of radius `r` the way vanilla draws its partner cursor (0x1403cc0aa..
@@ -292,6 +382,11 @@ mod tests {
         assert_eq!(unit_owner((30.5, 40.2), board, 1.0, &lookup), Some(HOST));
         assert_eq!(unit_owner((10.0, 20.0), board, 1.0, &lookup), Some(HOST));
         assert_eq!(unit_owner((100.0, 100.0), board, 1.0, &lookup), None);
+        // Parsed once, the same answers.
+        let lines = unit_lines(board);
+        for pt in [(30.1, 40.0), (30.5, 40.2), (10.0, 20.0), (100.0, 100.0)] {
+            assert_eq!(unit_owner_in(pt, &lines, 1.0, &lookup), unit_owner(pt, board, 1.0, &lookup));
+        }
     }
 
     #[test]
@@ -311,6 +406,24 @@ mod tests {
     #[test]
     fn stage_state_and_batching() {
         assert!(!is_stage_state(0) && is_stage_state(1) && is_stage_state(2) && !is_stage_state(3));
+        assert!([GAME_STATE_NONE, GAME_STATE_EDITOR, GAME_STATE_MENU].iter().all(|&s| !is_stage_state(s)));
+        let mut memo = None;
+        assert_eq!(carry_split_count(&mut memo, (1, 3111), 3), 3);
+        assert_eq!(carry_split_count(&mut memo, (1, 3111), 2), 3);
+        assert_eq!(carry_split_count(&mut memo, (2, 3111), 2), 2);
+        assert_eq!(carry_split_count(&mut memo, (2, 500), 4), 4);
+        // Bug A: the won stage's results (state 2, phase 2) are not planning.
+        assert_eq!(money_gate(2, 0, false), MoneyGate::Live);
+        assert_eq!(money_gate(1, 0, false), MoneyGate::Live);
+        assert_eq!(money_gate(2, 2, false), MoneyGate::StageCleared);
+        assert_eq!(money_gate(2, 2, true), MoneyGate::StageCleared);
+        assert_eq!(money_gate(2, 1, false), MoneyGate::Wait);
+        assert_eq!(money_gate(2, 3, false), MoneyGate::Wait);
+        assert_eq!(money_gate(2, 0, true), MoneyGate::Wait);
+        for s in [GAME_STATE_NONE, GAME_STATE_EDITOR, GAME_STATE_MENU] {
+            assert_eq!(money_gate(s, 0, false), MoneyGate::OutOfStage);
+            assert_eq!(money_gate(s, 2, false), MoneyGate::OutOfStage);
+        }
         assert!(!batch_due(false, 0, 1000, 66));
         assert!(!batch_due(true, 1000, 1050, 66));
         assert!(batch_due(true, 1000, 1066, 66));
