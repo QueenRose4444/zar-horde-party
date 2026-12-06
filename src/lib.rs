@@ -4,7 +4,10 @@ pub mod config;
 pub mod game;
 pub mod hashbook;
 pub mod hooks;
+pub mod ini_edit;
 pub mod logger;
+pub mod modkit;
+pub mod mods_page;
 pub mod paths;
 pub mod plan;
 pub mod protocol;
@@ -76,11 +79,22 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
     );
 
     let cfg_allow_unknown = cfg.allow_unknown_build;
-    state::init(cfg, game_dir);
+    state::init(cfg, game_dir.clone());
+    modkit::registry::add(modkit::more_players::entry());
 
+    unsafe { install_more_players(&exe_path(), cfg_allow_unknown, t0) };
+
+    // 3. The shared loader (D-09): mods/*.dll and scripts/*.asi, after our own hooks so a mod that
+    //    patches the same functions cannot switch More Players off. Runs on every build: each mod
+    //    checks the game build itself.
+    modkit::loader::load_all(&game_dir);
+    0
+}
+
+/// Build check, prologue check, hooks. False when the game runs unmodified.
+unsafe fn install_more_players(exe_path: &std::path::Path, cfg_allow_unknown: bool, t0: u64) -> bool {
     // 1. Only patch a game build whose addresses we verified (the game updates about weekly).
-    let exe_path = exe_path();
-    let known = match build_check::identify(&exe_path) {
+    let known = match build_check::identify(exe_path) {
         build_check::Verdict::Known(k) => {
             mod_log!("Game build {} recognised.", k.version);
             true
@@ -116,7 +130,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
              Update the mod to play with 3 or more players."
                 .to_string(),
         );
-        return 0;
+        return false;
     }
     if !known {
         mod_log!("allow_unknown_build = true and every signature matches: installing on an unlisted build.");
@@ -126,12 +140,13 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         Ok(count) => {
             let dt = unsafe { GetTickCount64() }.saturating_sub(t0);
             mod_log!("Installed {count} hooks cleanly in {dt} ms.");
+            true
         }
         Err(e) => {
             mod_log!("ERROR installing hooks: {e}");
+            false
         }
     }
-    0
 }
 
 #[unsafe(no_mangle)]

@@ -1,51 +1,131 @@
 # Zombies Aren't Real — More Players Co-op Mod
 
-A drop-in, non-destructive native `winhttp.dll` proxy mod for **Zombies Aren't Real** that expands co-op from 2 players up to **3–8 players** (default **4**) and adds **configurable co-op money scaling** (including 2-player co-op).
+A drop-in, non-destructive native `winhttp.dll` mod for **Zombies Aren't Real** that expands co-op from 2 players up to **3–8 players** (default **4**) and adds **configurable co-op money scaling** (including 2-player co-op). The same DLL is also a small **mod loader** with an in-game **Settings > MODS** page.
 
 ## Features
 - **3–8 Player Co-op** (default `max_players = 4`): uses the exact same normal **Steam Invite / Join Friend** flow (as well as `--coop-host` / `--coop-join` direct TCP). No special launcher or alternate networking method required.
 - **Host-Relay Star Topology**: guests connect to the host as usual; the host relays lockstep battle commands, seals, state hashes, loadouts, pings, cursors, and stage/rule/plan updates to all players.
 - **Independent Per-Player Battle Loadouts & Cooldowns**: extends the game's per-player battle stock (`PlayerStock[0..N-1]`) so all players keep independent battle abilities, SP, and recharge timers with deterministic lockstep execution.
-- **Configurable Co-op Money Scaling** (`zar_moreplayers.ini`):
+- **Configurable Co-op Money Scaling**:
   - Default `money_mode = scaled`, `extra_player_bonus = 0.50` (+50% stage budget per extra player, split evenly):
     - **2 players**: 150% total (**75%** each)
     - **3 players**: 200% total (**66.7%** each)
     - **4 players**: 250% total (**62.5%** each)
   - Supports `equal_split` (`100% / N`), `fixed_per_player`, custom `extra_player_bonus` (e.g. `0.25`), and `money_multiplier`.
-  - **Live Hot-Reload**: edit `zar_moreplayers.ini` while the game is running (~1s reload) and the Host automatically syncs the updated settings to all connected guests.
+- **Settings > MODS page** in the game's own settings screen (see below): change the mod's settings in game; they are saved and applied at once.
+- **Live Hot-Reload**: editing the ini while the game runs also works (~1 s); in co-op the host sends the new settings to every guest.
+- **Mod loader**: loads `mods/*.dll` and Ultimate ASI Loader style `scripts/*.asi` plugins, so other mods that would also ship as `winhttp.dll` can be used beside this one (see below).
 - **Drop-In & Save Safe**:
   - Leaves `zombies-arent-real.exe`, `steam_api64.dll`, `config.ini`, and `steam_cloud/` saves completely untouched.
   - Delete `winhttp.dll` at any time to return immediately to 100% vanilla and continue the exact same saves solo or with fewer players.
   - Mid-session guest disconnects do not kick remaining players; players joining mid-battle wait cleanly for the next stage/retry without stalling lockstep.
+- **Build check**: the mod only patches the game build it was made for; after a game update it switches itself off (the game runs normally) until the mod is updated.
 
 ## Installation
-1. Download `zar-more-players-v0.1.0-win64.zip` from [Releases](../../releases).
-2. Extract `winhttp.dll` and `zar_moreplayers.ini` into your game folder (beside `zombies-arent-real.exe`, typically `...\steamapps\common\Zombies-Arent-Real\`).
+1. Download the release zip from [Releases](../../releases).
+2. Put `winhttp.dll` in your game folder (beside `zombies-arent-real.exe`, typically `...\steamapps\common\Zombies-Arent-Real\`).
 3. Every player joining a 3+ player lobby installs the same `winhttp.dll`.
 4. Launch the game normally through Steam and invite up to `max_players - 1` friends!
 
 ### Uninstall
-Delete `winhttp.dll` (and optionally `zar_moreplayers.ini`) from the game folder.
+Delete `winhttp.dll` from the game folder. The `mods/` folder can stay or go; the game never reads it.
 
-## Configuration (`zar_moreplayers.ini`)
-`zar_moreplayers.ini` is auto-created on first launch if missing. Host settings automatically sync to all connected guests.
+## Files and folders
+Everything the mod writes lives in a `mods/` folder beside the game exe (created on first launch):
+
+```
+zombies-arent-real.exe
+winhttp.dll                          this mod (and the mod loader)
+mods/
+  configs/zar-more-players.ini       this mod's settings (created on first launch; an old
+                                     zar_moreplayers.ini beside the exe is moved here once)
+  configs/<mod>.ini                  each loaded mod's settings
+  logs/zar-more-players-<pid>.log    this mod's diagnostic log (debug_log; newest 10 kept)
+  logs/mod-loader.log                what the loader loaded or refused, every launch
+  <mod>.dll                          other mods to load
+scripts/
+  <plugin>.asi                       Ultimate ASI Loader style plugins to load
+```
+
+The game cleans its own `logs/` folder at startup, so nothing of ours goes there.
+
+## The Settings > MODS page
+Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The page uses the game's own buttons, toggles and colours.
+
+- The row of buttons at the top lists every loaded mod: **MORE PLAYERS** first, then each file from `mods/` and `scripts/` (one that failed to load is listed with the reason, in red).
+- **More Players** shows: max players, who can change builds (ownership), money mode, bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, and how much of the host's solo savings the host keeps. A row that does not apply to the chosen money mode is greyed out. `<` and `>` change a value; the change is written to `mods/configs/zar-more-players.ini` at once and applied:
+  - outside co-op it is used by the next session you host;
+  - while you host, it applies now and is sent to every guest;
+  - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count).
+- Only the changed line of the ini is rewritten: comments and other settings stay as they are.
+- Settings not on the page (player colours, network timeouts, `debug_log`, `allow_unknown_build`) are still in the ini.
+
+## Mod loader
+At startup, after its own hooks, `winhttp.dll` loads:
+
+1. `mods/*.dll`, then
+2. `scripts/*.asi`,
+
+each folder in name order (subfolders are not searched). For each file it calls `InitializeASI()` if the file exports it (the Ultimate ASI Loader convention), then `zar_mod_info()` if exported (settings on the Mods page, below). Every load and every failure is written to `mods/logs/mod-loader.log`. A file that fails to load (missing dependency, not a 64-bit DLL, ...) is skipped and shown as failed on the Mods page; the game and More Players carry on. The loader runs on every game build: each mod checks the build itself. To switch a mod off, move it out of the folder or rename it (for example to `name.dll.off`).
+
+Mods run native code in the game with your rights. Only install mods you trust.
+
+### Putting a mod's settings on the Mods page
+A mod DLL (or `.asi`) can export one function. Version 1, kept small on purpose:
+
+```c
+#include <stdint.h>
+#define ZAR_MOD_ABI 1
+enum { ZAR_SETTING_TOGGLE = 0, ZAR_SETTING_CHOICE = 1, ZAR_SETTING_NUMBER = 2 };
+
+typedef struct {
+    const char *section;        /* ini section, e.g. "main" */
+    const char *key;            /* ini key */
+    const char *label;          /* row label on the Mods page */
+    uint32_t kind;              /* ZAR_SETTING_* */
+    const char *choices;        /* CHOICE: "value=LABEL|value=LABEL" (a bare value shows in capitals) */
+    const char *default_value;  /* used while the ini has no value */
+    double min, max, step;      /* NUMBER */
+    uint32_t decimals;          /* NUMBER: digits after the point written to the ini */
+} ZarSetting;
+
+typedef struct {
+    uint32_t abi;               /* ZAR_MOD_ABI */
+    const char *name;           /* shown on the Mods page */
+    const char *version;
+    const char *description;    /* one short line, may be NULL */
+    const ZarSetting *settings; /* may be NULL when setting_count is 0 */
+    uint32_t setting_count;     /* the page shows up to 10 rows */
+    void (*settings_changed)(const char *ini_path); /* may be NULL */
+} ZarModInfo;
+
+__declspec(dllexport) const ZarModInfo *zar_mod_info(void);
+```
+
+- The loader calls `zar_mod_info` once, right after loading, and copies everything (strings only need to live until it returns).
+- The page keeps the values in `mods/configs/<file name without extension>.ini` (`mods/my-mod.dll` → `mods/configs/my-mod.ini`), writing one `key = value` at a time; your mod reads that file.
+- After each change the page calls `settings_changed` with the ini's full path, on the game's main thread.
+- Toggles are written as `true` / `false`; choices as their `value`; numbers with `decimals` digits, stepped by `step` and kept within `min`..`max`.
+
+## Configuration (`mods/configs/zar-more-players.ini`)
+Created on first launch with comments for every setting. The main ones:
 
 ```ini
 [coop]
 max_players = 4
-ownership_mode = per_player
+ownership_mode = per_player     # or shared
 
 [economy]
-money_mode = scaled
+money_mode = scaled             # or equal_split, fixed_per_player
 extra_player_bonus = 0.50
 fixed_per_player_share = 0.50
 money_multiplier = 1.00
+money_rescale = recompute       # or keep
+carry_share = vanilla_half      # or one_over_n, keep_all
 
 [debug]
 debug_log = true
 ```
-
-Diagnostic logs are written to `logs/zar-more-players-<pid>.log`.
 
 ## Building From Source
 Requires Rust (`x86_64-pc-windows-msvc`) and MSVC Build Tools:

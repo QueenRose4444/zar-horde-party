@@ -350,7 +350,47 @@ pub mod rva {
     pub const PING_COUNT: usize = 0x6bea58; // i64
     pub const COL_COOP_HOST: usize = 0x71b018; // [f32; 4]
     pub const COL_COOP_GUEST: usize = 0x71b028; // [f32; 4]
+
+    // Settings screen (the Mods page, see `mods_page`). docs/handoff/research/mod-platform.md §A.
+    /// `sub_1401fb180(ctx)`: rebuilds the settings widget list (tab rows, BACK, then `switch(tab)`
+    /// with an unchecked jump table at 0x1401fb6de). Called by draw, click and slider drag.
+    pub const FN_SETTINGS_LAYOUT: usize = 0x1fb180;
+    /// `sub_1402db5c0(ctx)`: draws the settings screen once per frame (calls the layout first).
+    pub const FN_SETTINGS_DRAW: usize = 0x2db5c0;
+    /// `sub_14038f800(action u8, ctx)`: shared menu action dispatcher; 0x82..0xFF are no-ops.
+    pub const FN_MENU_DISPATCH: usize = 0x38f800;
+    /// `sub_1402b2670(ctx)`: draws the labels of every listed widget (shared by 10 menu screens;
+    /// the settings draw calls it at 0x1402df9e8, before its footer and the text flush).
+    pub const FN_WIDGET_LABELS: usize = 0x2b2670;
+    /// `sub_14032c800(arr, elem_size, align, new_cap, loc, ctx)`: Odin dynamic-array reserve.
+    pub const FN_DYN_RESERVE: usize = 0x32c800;
+    /// `sub_1401d8420(fmt ^string, args ^[]any, ctx)`: draws UI text at the current text position.
+    pub const FN_DRAW_TEXT: usize = 0x1d8420;
+    /// `sub_1405161e0(x f32, y f32)`: text position in 16-pixel units.
+    pub const FN_SET_TEXT_POS: usize = 0x5161e0;
+    /// `sub_140515fd0(r u8, g u8, b u8)`: text colour (alpha 255).
+    pub const FN_SET_TEXT_COLOR: usize = 0x515fd0;
+    /// `sub_1401340a0(ctx) -> font`: the UI font (used with `FN_TEXT_WIDTH`).
+    pub const FN_UI_FONT: usize = 0x1340a0;
+    /// `sub_140174110(font, ^string) -> f32`: text width in 16-pixel units (xmm0 low lane).
+    pub const FN_TEXT_WIDTH: usize = 0x174110;
+    /// `[dynamic]Widget` (stride 0x60) the settings screen draws and hit-tests.
+    pub const SETTINGS_WIDGETS: usize = 0x735ab8;
+    /// u8: the settings screen is open.
+    pub const SETTINGS_VISIBLE: usize = 0x735ab0;
+    /// u8: current settings tab, 0..8 in vanilla; the Mods page uses 9.
+    pub const SETTINGS_TAB: usize = 0x752301;
+    /// Source-location constant every widget reserve in the layout passes.
+    pub const SETTINGS_LAYOUT_LOC: usize = 0x6204b0;
+    /// The `"%s"` format string (`string {ptr, len}`) vanilla passes to `FN_DRAW_TEXT`.
+    pub const TEXT_FORMAT_S: usize = 0x668ae8;
+    /// `[2]f32` text position mirror and `u32` ABGR text colour mirror (set beside the calls).
+    pub const TEXT_POS: usize = 0x6bcc28;
+    pub const TEXT_COLOR: usize = 0x6bcc30;
 }
+
+/// Odin `typeid` of `string`, for the `any` arguments of `FN_DRAW_TEXT` (seen at 0x1402dbbb3).
+pub const TYPEID_STRING: u64 = 0x0e28_5d33_3f62_babf;
 
 /// Read an Odin `[dynamic]string` (e.g. `OWNED_LINES`) into owned Rust strings.
 pub unsafe fn read_string_list(rva: usize) -> Vec<String> {
@@ -550,6 +590,76 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "money_delta",
         rva: rva::FN_MONEY_DELTA,
         prologue: &[0x48, 0x83, 0xEC, 0x38, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x8B, 0x05, 0xE0, 0xB2, 0x53, 0x00],
+    },
+    // Settings screen / Mods page (bytes read from the v0.45.1 exe on 2026-12-06).
+    HookSpec {
+        name: "settings_layout",
+        rva: rva::FN_SETTINGS_LAYOUT,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x18,
+            0x02, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "settings_draw",
+        rva: rva::FN_SETTINGS_DRAW,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8,
+            0x08, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "menu_dispatch",
+        rva: rva::FN_MENU_DISPATCH,
+        prologue: &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x58, 0x01, 0x00, 0x00, 0x0F, 0x29, 0xB4, 0x24,
+            0x40, 0x01, 0x00, 0x00, 0x0F, 0xB6, 0xF9,
+        ],
+    },
+    HookSpec {
+        name: "widget_labels",
+        rva: rva::FN_WIDGET_LABELS,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8,
+            0x01, 0x00, 0x00,
+        ],
+    },
+    // Called, not hooked.
+    HookSpec {
+        name: "dyn_reserve",
+        rva: rva::FN_DYN_RESERVE,
+        prologue: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x4C, 0x89, 0xCE, 0x48, 0x89, 0xD0],
+    },
+    HookSpec {
+        name: "draw_text",
+        rva: rva::FN_DRAW_TEXT,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8,
+            0x00, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "set_text_pos",
+        rva: rva::FN_SET_TEXT_POS,
+        prologue: &[0x48, 0x8B, 0x05, 0x09, 0x53, 0x25, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x0A],
+    },
+    HookSpec {
+        name: "set_text_color",
+        rva: rva::FN_SET_TEXT_COLOR,
+        prologue: &[0x4C, 0x8B, 0x0D, 0x19, 0x55, 0x25, 0x00, 0x4D, 0x85, 0xC9, 0x74, 0x26, 0x45, 0x0F, 0xB6, 0xC0],
+    },
+    HookSpec {
+        name: "ui_font",
+        rva: rva::FN_UI_FONT,
+        prologue: &[0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xC8, 0x80, 0x3D],
+    },
+    HookSpec {
+        name: "text_width",
+        rva: rva::FN_TEXT_WIDTH,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58,
+            0x0F, 0x29, 0x74, 0x24, 0x40,
+        ],
     },
 ];
 

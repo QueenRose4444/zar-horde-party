@@ -1128,7 +1128,7 @@ fn stalled_players(is_host: bool) -> Vec<u8> {
         .collect()
 }
 
-/// Poll `zar_moreplayers.ini` (~1s interval) for live hot-reload without restarting the game.
+/// Poll `mods/configs/zar-more-players.ini` (~1s interval) for live hot-reload without restarting the game.
 unsafe fn poll_config_hot_reload(is_host: bool) {
     let now_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     let reloaded_cfg = {
@@ -1160,11 +1160,12 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
     };
     if let Some(cfg) = reloaded_cfg {
         mod_log!(
-            "Hot-reloaded zar_moreplayers.ini: max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}",
+            "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}",
             cfg.max_players,
             cfg.money_mode,
             cfg.extra_player_bonus,
-            cfg.money_multiplier
+            cfg.money_multiplier,
+            cfg.ownership_mode
         );
         if is_host {
             let pids: Vec<u8> = {
@@ -1181,6 +1182,41 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
             }
         }
     }
+}
+
+/// Apply the ini now (the Mods page just saved a change). In a co-op session this is the
+/// hot-reload path above, run at once (a host re-sends its settings to every guest); outside a
+/// session it only refreshes this machine's copy, which the next session starts from.
+pub unsafe fn reload_config_now() {
+    let in_session = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 0;
+    if in_session {
+        let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) } == 0;
+        {
+            let mut st = state::lock();
+            st.config_mtime = None;
+            st.last_config_poll_ms = 0;
+        }
+        unsafe { poll_config_hot_reload(is_host) };
+        return;
+    }
+    let cfg = {
+        let mut st = state::lock();
+        let ini_path = crate::paths::config_path(&st.game_dir);
+        let Ok(txt) = std::fs::read_to_string(&ini_path) else { return };
+        st.config_mtime = std::fs::metadata(&ini_path).and_then(|m| m.modified()).ok();
+        let cfg = crate::config::ModConfig::parse(&txt);
+        st.local_config = cfg.clone();
+        st.session_config = cfg.clone();
+        cfg
+    };
+    mod_log!(
+        "Applied the ini (not in a session): max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}",
+        cfg.max_players,
+        cfg.money_mode,
+        cfg.extra_player_bonus,
+        cfg.money_multiplier,
+        cfg.ownership_mode
+    );
 }
 
 /// Host, Steam, at the start of `link_recv`: vanilla's queue handler (frame start, before this hook)

@@ -1,0 +1,589 @@
+//! Settings > MODS: a page in the game's own settings screen, built from its own widgets.
+//!
+//! Hooks (`hooks::settings_page`): the layout adds a MODS tab row under GAME FILES and, while the
+//! page is open (tab 9), replaces the tab's content with ours; the menu dispatcher sends our
+//! actions (0xE0..0xFE) here; the settings draw adds the free text (setting names, values, notes)
+//! after the game drew its widgets. Everything a player changes is written to the mod's ini at
+//! once and applied through the mod's own path (More Players: the hot-reload path).
+
+pub mod ui;
+
+use std::ffi::{c_void, CString};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use crate::game::{self, rva};
+use crate::mod_log;
+use crate::modkit::more_players;
+use crate::modkit::registry::{self, Backend, Status};
+use crate::modkit::settings::{Kind, SettingDef};
+use crate::state;
+use ui::{Align, Text, Widget};
+
+// Page geometry, in the settings screen's pixels (vanilla: tab rows 36 high on a 42 pitch; content
+// rows 34 high on a 40 pitch (the GAMEPLAY toggles, from the widget dump); `<` `>` 40 wide with the value centred between them).
+const TOP: f32 = 72.0;
+const SELECTOR_H: f32 = 36.0;
+const SELECTOR_GAP: f32 = 10.0;
+const ROW_H: f32 = 34.0;
+const ROW_PITCH: f32 = 40.0;
+const ARROW_W: f32 = 40.0;
+const VALUE_W: f32 = 230.0;
+const TEXT_DY: f32 = 9.0;
+const TEXT_PAD: f32 = 8.0;
+const NOTE_PITCH: f32 = 26.0;
+/// Lines of one wrapped text (vanilla's two-line descriptions are 24 apart).
+const WRAP_PITCH: f32 = 24.0;
+const FOOTER_Y: f32 = 652.0;
+/// Rows that fit above the notes (10 rows use 20 of the 30 page action ids).
+const MAX_ROWS: usize = 10;
+
+#[derive(Clone, Copy, Debug)]
+enum PageAction {
+    Select(usize),
+    Step { row: usize, dir: i32 },
+}
+
+struct Page {
+    selected: usize,
+    /// Values of the selected mod's settings, as its ini spells them.
+    values: Vec<String>,
+    values_for: Option<usize>,
+    stamp: Option<SystemTime>,
+    last_check_ms: u64,
+    /// Why the values can't be changed right now (co-op guest), shown as a note.
+    read_only: Option<String>,
+    /// Extra notes from the value source (More Players: the money line).
+    info: Vec<(String, (u8, u8, u8))>,
+    /// More Players' money line for the values last read from the ini.
+    summary: String,
+    /// The last save problem, shown in red.
+    error: Option<String>,
+    actions: Vec<(u8, PageAction)>,
+    texts: Vec<Text>,
+    /// Tabs whose stock widget list was written to the debug log (calibration aid).
+    dumped: u32,
+    warned: bool,
+}
+
+static PAGE: Mutex<Page> = Mutex::new(Page {
+    selected: 0,
+    values: Vec::new(),
+    values_for: None,
+    stamp: None,
+    last_check_ms: 0,
+    read_only: None,
+    info: Vec::new(),
+    summary: String::new(),
+    error: None,
+    actions: Vec::new(),
+    texts: Vec::new(),
+    dumped: 0,
+    warned: false,
+});
+
+fn page() -> std::sync::MutexGuard<'static, Page> {
+    PAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+fn game_dir() -> PathBuf {
+    state::lock().game_dir.clone()
+}
+
+/// `(in a co-op session, this machine is a guest)`.
+fn coop_role() -> (bool, bool) {
+    let phase = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) };
+    let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
+    (phase != 0, phase != 0 && side != 0)
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Reload the selected mod's values when the mod, the ini or the co-op role changed (at most every
+/// 300 ms while the page is open).
+fn refresh_values(pg: &mut Page) {
+    let now = now_ms();
+    let forced = pg.values_for != Some(pg.selected);
+    if !forced && now.saturating_sub(pg.last_check_ms) < 300 {
+        return;
+    }
+    pg.last_check_ms = now;
+    let (in_session, guest) = coop_role();
+    let mods = registry::lock();
+    let Some(m) = mods.get(pg.selected) else { return };
+    match &m.backend {
+        Backend::MorePlayers => {
+            if guest {
+                let (cfg, modded) = {
+                    let st = state::lock();
+                    (st.session_config.clone(), st.host_modded)
+                };
+                pg.values = more_players::values(&cfg);
+                pg.read_only = Some(if state::vanilla_session() || modded == Some(false) {
+                    "The host's game has no More Players: vanilla 2-player rules.".into()
+                } else {
+                    "Read only: in co-op the host's settings count.".into()
+                });
+                pg.info = vec![(more_players::money_summary(&cfg), ui::GREY)];
+                pg.stamp = None;
+            } else {
+                let path = crate::paths::config_path(&game_dir());
+                let stamp = mtime(&path);
+                if forced || stamp != pg.stamp || pg.read_only.is_some() || pg.values.is_empty() {
+                    let cfg = std::fs::read_to_string(&path)
+                        .map(|t| crate::config::ModConfig::parse(&t))
+                        .unwrap_or_default();
+                    pg.values = more_players::values(&cfg);
+                    pg.summary = more_players::money_summary(&cfg);
+                    pg.stamp = stamp;
+                }
+                pg.read_only = None;
+                pg.info = vec![(pg.summary.clone(), ui::GREY)];
+                if in_session {
+                    pg.info.push(("Hosting: changes apply now, for everyone.".into(), ui::GREY));
+                }
+            }
+        }
+        Backend::Ini { path, .. } => {
+            let stamp = mtime(path);
+            if forced || stamp != pg.stamp || pg.values.is_empty() {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                pg.values = m
+                    .settings
+                    .iter()
+                    .map(|d| d.effective(crate::ini_edit::get(&text, &d.section, &d.key).as_deref()))
+                    .collect();
+                pg.stamp = stamp;
+            }
+            pg.read_only = None;
+            pg.info.clear();
+        }
+        Backend::None => {
+            pg.values.clear();
+            pg.read_only = None;
+            pg.info.clear();
+        }
+    }
+    pg.values_for = Some(pg.selected);
+}
+
+/// `text` split at spaces into lines no wider than `max_w` pixels (a single longer word is cut).
+unsafe fn wrap(ctx: *mut c_void, text: &str, max_w: f32) -> Vec<String> {
+    let fits = |s: &str| unsafe { ui::text_width(ctx, s) } <= max_w;
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ') {
+        let candidate = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if fits(&candidate) || cur.is_empty() {
+            cur = candidate;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+        while !fits(&cur) && cur.chars().count() > 1 {
+            // One word wider than the line: cut it.
+            let mut head: String = cur.clone();
+            while !fits(&head) && head.chars().count() > 1 {
+                head.pop();
+            }
+            let rest = cur[head.len()..].to_string();
+            lines.push(head);
+            cur = rest;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn button(x0: f32, y0: f32, x1: f32, y1: f32, action: u8, label: crate::game::OdinSlice<u8>, rgba: [f32; 4], disabled: bool) -> Widget {
+    let mut w = ui::blank();
+    w.x0 = x0;
+    w.y0 = y0;
+    w.x1 = x1;
+    w.y1 = y1;
+    w.kind = ui::KIND_BUTTON;
+    w.action = action;
+    w.label = label;
+    w.rgba = rgba;
+    w.disabled = u8::from(disabled);
+    w
+}
+
+struct Builder {
+    widgets: Vec<Widget>,
+    texts: Vec<Text>,
+    actions: Vec<(u8, PageAction)>,
+    next: u8,
+    out_of_actions: bool,
+}
+
+impl Builder {
+    fn action(&mut self, a: PageAction) -> Option<u8> {
+        if self.next > ui::ACT_PAGE_LAST {
+            self.out_of_actions = true;
+            return None;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.actions.push((id, a));
+        Some(id)
+    }
+
+    fn text(&mut self, x: f32, y: f32, text: impl Into<String>, rgb: (u8, u8, u8), align: Align) {
+        self.texts.push(Text { x, y, text: text.into(), rgb, align });
+    }
+}
+
+/// The page's widgets for content box `left..right` (texts and actions go to `PAGE`).
+unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
+    let mut pg = page();
+    let count = registry::lock().len();
+    if pg.selected >= count {
+        pg.selected = 0;
+    }
+    refresh_values(&mut pg);
+    let mut b = Builder { widgets: Vec::new(), texts: Vec::new(), actions: Vec::new(), next: ui::ACT_PAGE_FIRST, out_of_actions: false };
+    let mods = registry::lock();
+    if mods.is_empty() {
+        b.text(left + TEXT_PAD, TOP + TEXT_DY, "No mods are loaded.", ui::GREY, Align::Left);
+        pg.texts = b.texts;
+        pg.actions = b.actions;
+        return b.widgets;
+    }
+
+    // Selector: one button per mod, like the tab column but in a row (wraps when it is full).
+    let (mut x, mut y) = (left, TOP);
+    for (i, m) in mods.iter().enumerate() {
+        let w = (unsafe { ui::text_width(ctx, &m.name_upper) } + 32.0).max(120.0);
+        if x > left && x + w > right {
+            x = left;
+            y += SELECTOR_H + 6.0;
+        }
+        let Some(id) = b.action(PageAction::Select(i)) else { break };
+        let rgba = if i == pg.selected { ui::RGBA_TAB_SELECTED } else { ui::RGBA_TAB };
+        b.widgets.push(button(x, y, x + w, y + SELECTOR_H, id, ui::label_borrowed(&m.name_upper), rgba, false));
+        x += w + SELECTOR_GAP;
+    }
+    y += SELECTOR_H + 14.0;
+
+    let m = &mods[pg.selected];
+    let mut head = m.name.clone();
+    if !m.version.is_empty() {
+        head.push_str(&format!(" v{}", m.version));
+    }
+    b.text(left + TEXT_PAD, y + 4.0, head, ui::GREEN, Align::Left);
+    y += NOTE_PITCH;
+    let max_w = right - left - 2.0 * TEXT_PAD;
+    let mut info: Vec<(String, (u8, u8, u8))> = Vec::new();
+    if !m.description.is_empty() {
+        info.push((m.description.clone(), ui::GREY));
+    }
+    match &m.status {
+        Status::Failed(why) => info.push((format!("{} failed to load: {why}", m.file), ui::RED)),
+        _ => info.push((format!("File: {}", m.file), ui::GREY)),
+    }
+    for (line, rgb) in info {
+        for part in unsafe { wrap(ctx, &line, max_w) } {
+            b.text(left + TEXT_PAD, y + 4.0, part, rgb, Align::Left);
+            y += WRAP_PITCH;
+        }
+    }
+    y += 12.0;
+
+    // Settings rows.
+    let read_only = pg.read_only.is_some();
+    let value_of = |key: &str| -> Option<&str> {
+        m.settings.iter().position(|d| d.key == key).and_then(|i| pg.values.get(i)).map(String::as_str)
+    };
+    let arrow_l = right - ARROW_W - VALUE_W - ARROW_W;
+    let arrow_r = right - ARROW_W;
+    let value_x = arrow_l + ARROW_W + VALUE_W / 2.0;
+    for (row, def) in m.settings.iter().enumerate().take(MAX_ROWS) {
+        let Some(raw) = pg.values.get(row).cloned() else { break };
+        let active = def.active_when.as_ref().is_none_or(|(k, v)| value_of(k) == Some(v.as_str()));
+        let enabled = active && !read_only;
+        let (label_rgb, value_rgb) = if enabled { (ui::WHITE, ui::YELLOW) } else { (ui::GREY, ui::GREY) };
+        match def.kind {
+            Kind::Toggle => {
+                let Some(id) = b.action(PageAction::Step { row, dir: 1 }) else { break };
+                let mut w = button(left, y, right, y + ROW_H, id, ui::label_borrowed(&def.label), [0.0; 4], !enabled);
+                w.kind = ui::KIND_TOGGLE;
+                w.on = u8::from(crate::modkit::settings::parse_bool(&raw).unwrap_or(false));
+                b.widgets.push(w);
+            }
+            Kind::Choice(_) | Kind::Number(_) => {
+                b.text(left + TEXT_PAD, y + TEXT_DY, def.label.clone(), label_rgb, Align::Left);
+                b.text(value_x, y + TEXT_DY, def.display(&raw), value_rgb, Align::Center);
+                for (dir, x0, label) in [(-1, arrow_l, "<"), (1, arrow_r, ">")] {
+                    let Some(id) = b.action(PageAction::Step { row, dir }) else { break };
+                    let off = !enabled || !def.can_step(&raw, dir);
+                    b.widgets.push(button(x0, y, x0 + ARROW_W, y + ROW_H, id, ui::label_of(label), ui::RGBA_GREEN, off));
+                }
+            }
+        }
+        y += ROW_PITCH;
+    }
+
+    // Notes.
+    y += 6.0;
+    let mut notes: Vec<(String, (u8, u8, u8))> = pg.info.clone();
+    if let Some(r) = &pg.read_only {
+        notes.push((r.clone(), ui::YELLOW));
+    }
+    match &m.backend {
+        Backend::MorePlayers => notes.push(("Saved in mods/configs/zar-more-players.ini".into(), ui::GREY)),
+        Backend::Ini { path, .. } => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            notes.push((format!("Saved in mods/configs/{name}"), ui::GREY));
+        }
+        Backend::None if matches!(m.status, Status::Failed(_)) => {}
+        Backend::None => notes.push(("This mod has no settings on this page.".into(), ui::GREY)),
+    }
+    if m.settings.len() > MAX_ROWS {
+        notes.push((format!("{} more setting(s): edit the ini.", m.settings.len() - MAX_ROWS), ui::GREY));
+    }
+    if let Some(e) = &pg.error {
+        notes.push((e.clone(), ui::RED));
+    }
+    for (n, rgb) in notes {
+        let parts = unsafe { wrap(ctx, &n, max_w) };
+        let count = parts.len();
+        for (i, part) in parts.into_iter().enumerate() {
+            b.text(left + TEXT_PAD, y, part, rgb, Align::Left);
+            y += if i + 1 < count { WRAP_PITCH } else { NOTE_PITCH };
+        }
+    }
+    drop(mods);
+
+    let (loaded, failed) = registry::load_counts();
+    let footer = if loaded + failed == 0 {
+        "Add mods: DLLs in mods/, .asi plugins in scripts/".to_string()
+    } else if failed == 0 {
+        format!("{loaded} mod file(s) loaded from mods/ and scripts/")
+    } else {
+        format!("{loaded} loaded, {failed} failed: see mods/logs/mod-loader.log")
+    };
+    b.text(left + TEXT_PAD, FOOTER_Y.max(y), footer, if failed > 0 { ui::RED } else { ui::GREY }, Align::Left);
+
+    if b.out_of_actions && !pg.warned {
+        pg.warned = true;
+        mod_log!("Mods page: more buttons than free action ids; some rows are not shown.");
+    }
+    pg.texts = b.texts;
+    pg.actions = b.actions;
+    b.widgets
+}
+
+/// Log a tab's stock widget list once (debug log only): rectangles, kinds, actions and colours,
+/// so the page geometry can be checked against vanilla after a game update.
+unsafe fn dump_once(tab: u8, items: &[Widget]) {
+    if !crate::logger::verbose() || tab >= 32 {
+        return;
+    }
+    {
+        let mut pg = page();
+        if pg.dumped & (1 << tab) != 0 {
+            return;
+        }
+        pg.dumped |= 1 << tab;
+    }
+    mod_log!("Settings tab {tab}: {} widgets", items.len());
+    for (i, w) in items.iter().enumerate() {
+        let label = String::from_utf8_lossy(unsafe { w.label.as_slice() }).into_owned();
+        mod_log!(
+            "  [{i:2}] kind {} act 0x{:02x} ({:.0},{:.0})-({:.0},{:.0}) on {} val {:.2} rgba ({:.2},{:.2},{:.2},{:.2}) dis {} \"{label}\"",
+            w.kind, w.action, w.x0, w.y0, w.x1, w.y1, w.on, w.value, w.rgba[0], w.rgba[1], w.rgba[2], w.rgba[3], w.disabled
+        );
+    }
+}
+
+/// After the game's layout: add the MODS tab row and, when the page is open, our page in place of
+/// the stock tab content. `open` = the tab was 9 (the original ran with tab 1).
+pub unsafe fn after_layout(ctx: *mut c_void, open: bool) {
+    let list = unsafe { ui::widgets() };
+    if list.data.is_null() || list.len <= 0 {
+        return;
+    }
+    let len = list.len as usize;
+    let items = unsafe { std::slice::from_raw_parts_mut(list.data, len) };
+    let find = |act: u8| items.iter().position(|w| w.kind == ui::KIND_BUTTON && w.action == act);
+    let (Some(back), Some(gf)) = (find(ui::ACT_BACK), find(ui::ACT_TAB_GAME_FILES)) else {
+        let mut pg = page();
+        if !pg.warned {
+            pg.warned = true;
+            mod_log!("Mods page: BACK or GAME FILES row not found in the settings list; no MODS tab.");
+        }
+        return;
+    };
+    if !open {
+        unsafe { dump_once(ui::tab(), items) };
+    }
+    let pitch = if gf > 0 && (ui::ACT_TAB_FIRST..=ui::ACT_TAB_ADMIN).contains(&items[gf - 1].action) {
+        items[gf].y0 - items[gf - 1].y0
+    } else {
+        42.0
+    };
+
+    let mut len = len;
+    let mut page_widgets = Vec::new();
+    if open {
+        // Content box from the AUDIO page's full-width toggle row; else vanilla's 1280-wide numbers.
+        let (left, right) = items[back + 1..]
+            .iter()
+            .find(|w| w.kind == ui::KIND_TOGGLE && w.x1 - w.x0 > 400.0)
+            .map(|w| (w.x0, w.x1))
+            .unwrap_or((items[back].x0 + 344.0, items[back].x0 + 1144.0));
+        len = back + 1;
+        for w in items[..len].iter_mut() {
+            if w.action == ui::ACT_TAB_AUDIO {
+                w.rgba = ui::RGBA_TAB;
+            }
+        }
+        list.len = len as isize;
+        page_widgets = unsafe { build(ctx, left, right) };
+    }
+
+    if !unsafe { ui::reserve(len + 1 + page_widgets.len(), ctx) } {
+        return;
+    }
+    let list = unsafe { ui::widgets() };
+    let p = list.data;
+    unsafe {
+        // Insert the MODS row right after GAME FILES; later tab rows (ADMIN) move down one row.
+        std::ptr::copy(p.add(gf + 1), p.add(gf + 2), len - (gf + 1));
+        let mut row = *p.add(gf);
+        row.action = ui::ACT_OPEN_MODS;
+        row.label = ui::label_of("MODS");
+        row.y0 += pitch;
+        row.y1 += pitch;
+        row.rgba = if open { ui::RGBA_TAB_SELECTED } else { ui::RGBA_TAB };
+        row.disabled = 0;
+        *p.add(gf + 1) = row;
+        len += 1;
+        for i in gf + 2..len {
+            let w = &mut *p.add(i);
+            if w.kind == ui::KIND_BUTTON && w.action == ui::ACT_TAB_ADMIN {
+                w.y0 += pitch;
+                w.y1 += pitch;
+            }
+        }
+        for w in &page_widgets {
+            *p.add(len) = *w;
+            len += 1;
+        }
+        list.len = len as isize;
+    }
+}
+
+/// A click on one of our widgets (0xE0..0xFE) while the settings screen is open.
+pub unsafe fn on_action(action: u8) {
+    if action == ui::ACT_OPEN_MODS {
+        unsafe { ui::set_tab(ui::MODS_TAB) };
+        let mut pg = page();
+        pg.values_for = None;
+        pg.error = None;
+        return;
+    }
+    if unsafe { ui::tab() } != ui::MODS_TAB {
+        return;
+    }
+    let act = page().actions.iter().find(|(id, _)| *id == action).map(|(_, a)| *a);
+    match act {
+        Some(PageAction::Select(i)) => {
+            let mut pg = page();
+            if pg.selected != i {
+                pg.selected = i;
+                pg.values_for = None;
+                pg.error = None;
+            }
+        }
+        Some(PageAction::Step { row, dir }) => apply_step(row, dir),
+        None => {}
+    }
+}
+
+/// What a press changes, collected under the locks and used after they are released.
+struct Change {
+    mod_name: String,
+    def: SettingDef,
+    old: String,
+    new: String,
+    target: Target,
+}
+
+enum Target {
+    MorePlayers,
+    Ini { path: PathBuf, changed: Option<crate::modkit::abi::SettingsChanged> },
+}
+
+fn apply_step(row: usize, dir: i32) {
+    let change = {
+        let pg = page();
+        if pg.read_only.is_some() {
+            return;
+        }
+        let mods = registry::lock();
+        let Some(m) = mods.get(pg.selected) else { return };
+        let (Some(def), Some(old)) = (m.settings.get(row), pg.values.get(row)) else { return };
+        let Some(new) = def.step(old, dir) else { return };
+        let target = match &m.backend {
+            Backend::MorePlayers => Target::MorePlayers,
+            Backend::Ini { path, changed } => Target::Ini { path: path.clone(), changed: *changed },
+            Backend::None => return,
+        };
+        Change { mod_name: m.name.clone(), def: def.clone(), old: old.clone(), new, target }
+    };
+    let result = match &change.target {
+        Target::MorePlayers => more_players::save_and_apply(&game_dir(), &change.def, &change.new),
+        Target::Ini { path, changed } => save_mod_ini(path, &change.def, &change.new).map(|()| {
+            if let Some(cb) = changed {
+                if let Ok(c) = CString::new(path.to_string_lossy().into_owned()) {
+                    unsafe { cb(c.as_ptr()) };
+                }
+            }
+        }),
+    };
+    let mut pg = page();
+    match result {
+        Ok(()) => {
+            mod_log!(
+                "Mods page: {} {}.{} = {} (was {})",
+                change.mod_name, change.def.section, change.def.key, change.new, change.old
+            );
+            if let Some(v) = pg.values.get_mut(row) {
+                v.clone_from(&change.new);
+            }
+            pg.error = None;
+            // Re-read from disk on the next frame (the source of truth), whatever the throttle.
+            pg.values_for = None;
+        }
+        Err(e) => {
+            mod_log!("Mods page: saving {}.{} failed: {e}", change.def.section, change.def.key);
+            pg.error = Some(e);
+        }
+    }
+}
+
+fn save_mod_ini(path: &std::path::Path, def: &SettingDef, value: &str) -> Result<(), String> {
+    let current = std::fs::read_to_string(path).unwrap_or_default();
+    let text = crate::ini_edit::set(&current, &def.section, &def.key, value);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// After the game drew the settings screen: our free text, when the Mods page is open.
+pub unsafe fn after_draw(ctx: *mut c_void) {
+    let texts = page().texts.clone();
+    unsafe { ui::draw_texts(ctx, &texts) };
+}

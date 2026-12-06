@@ -1,6 +1,7 @@
 pub mod lockstep;
 pub mod plan_host;
 pub mod planning;
+pub mod settings_page;
 pub mod steam_lobby;
 pub mod transport;
 pub mod ui;
@@ -14,6 +15,11 @@ pub unsafe fn install_all() -> Result<usize, String> {
     total += unsafe { lockstep::install()? };
     total += unsafe { plan_host::install()? };
     total += unsafe { transport::install()? };
+    // The Mods page is not needed for co-op: if its hooks can't be made, co-op still installs.
+    match unsafe { settings_page::install() } {
+        Ok(n) => total += n,
+        Err(e) => crate::mod_log!("Mods page hooks not installed ({e}); no MODS tab in Settings."),
+    }
 
     // Phase B: atomically enable all hooks at once.
     unsafe {
