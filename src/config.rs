@@ -84,6 +84,10 @@ pub struct ModConfig {
     pub keepalive_idle_ms: u32,
     /// TCP keepalive probe interval in ms.
     pub keepalive_interval_ms: u32,
+    /// During a battle: a player whose lockstep this machine is waiting on and from whom nothing
+    /// arrived for this long is treated as gone (0 = off). Catches a frozen or silently dropped
+    /// player that TCP keepalive misses because the other side keeps sending.
+    pub battle_stall_timeout_ms: u32,
 }
 
 impl Default for ModConfig {
@@ -111,6 +115,7 @@ impl Default for ModConfig {
             ],
             keepalive_idle_ms: 5000,
             keepalive_interval_ms: 1000,
+            battle_stall_timeout_ms: 30_000,
         }
     }
 }
@@ -180,6 +185,9 @@ p8 = 255 95 95
 # keepalive_idle_ms = 0 turns it off.
 keepalive_idle_ms = 5000
 keepalive_interval_ms = 1000
+# During a battle, a player everyone is waiting on who has sent nothing for this many ms is
+# treated as having left, so the others can play on (direct and Steam co-op). 0 turns it off.
+battle_stall_timeout_ms = 30000
 
 [debug]
 # Write a diagnostic log to mods/logs/zar-more-players-<pid>.log (the newest 10 are kept)
@@ -302,6 +310,11 @@ impl ModConfig {
                 ("network", "keepalive_idle_ms") => {
                     if let Ok(n) = val.parse::<u32>() {
                         cfg.keepalive_idle_ms = n.min(600_000);
+                    }
+                }
+                ("network", "battle_stall_timeout_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.battle_stall_timeout_ms = if n == 0 { 0 } else { n.clamp(5_000, 600_000) };
                     }
                 }
                 ("network", "keepalive_interval_ms") => {

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -25,7 +26,18 @@ pub struct PeerSlot {
     /// Connected (network-level). A player who left mid-battle is inactive but may still be a
     /// battle member until the battle ends (see `left_final`).
     pub active: bool,
+    /// Host: this guest sent a MOD_HELLO with our protocol version (or legacy envelopes), so it may
+    /// get mod messages and relayed (wrapped) messages. Never send either to a peer without it.
     pub is_modded: bool,
+    /// Host: this guest gets the host's own vanilla messages (unwrapped). True for the guest vanilla
+    /// itself talks to from link-up, and for every other guest once it is onboarded.
+    pub gets_vanilla: bool,
+    /// Host: this guest's vanilla Hello was handled.
+    pub hello_seen: bool,
+    /// Last time anything arrived from this player (GetTickCount64 ms; 0 = never).
+    pub last_rx_ms: u64,
+    /// Host: a send to this guest failed or its send buffer overflowed: drop it on the next poll.
+    pub send_failed: bool,
     pub name: String,
     pub steam_id: u64,
     pub tcp_socket: usize,
@@ -63,6 +75,10 @@ impl PeerSlot {
             player_id,
             active: false,
             is_modded: false,
+            gets_vanilla: false,
+            hello_seen: false,
+            last_rx_ms: 0,
+            send_failed: false,
             name: String::new(),
             steam_id: 0,
             tcp_socket: 0,
@@ -184,6 +200,24 @@ pub struct ModState {
     pub last_coop_shares: Option<(f32, f32)>,
     /// Log-once flags.
     pub logged_share_skip: bool,
+
+    /// Guest: what the host's MOD_HELLO said (None = none seen yet; Some(false) = other version).
+    pub host_modded: Option<bool>,
+    /// Host (Steam): guests that left or were dropped but may still be listed in the lobby for a
+    /// while. They are not re-added until they have left the lobby (T4-5/T4-6).
+    pub departed_sids: Vec<u64>,
+}
+
+/// The session is plain vanilla 2-player co-op with an unmodded (or other-version) game: every hook
+/// passes straight through to the game. Set when that game's Hello arrives, cleared on leave.
+static VANILLA_SESSION: AtomicBool = AtomicBool::new(false);
+
+pub fn vanilla_session() -> bool {
+    VANILLA_SESSION.load(Ordering::Relaxed)
+}
+
+pub fn set_vanilla_session(on: bool) {
+    VANILLA_SESSION.store(on, Ordering::SeqCst);
 }
 
 impl ModState {
@@ -230,6 +264,8 @@ impl ModState {
             money_n: None,
             last_coop_shares: None,
             logged_share_skip: false,
+            host_modded: None,
+            departed_sids: Vec::new(),
         }
     }
 
@@ -258,6 +294,13 @@ impl ModState {
         self.roster_dirty = false;
         self.reset_planning();
         self.money_n = None;
+        self.host_modded = None;
+        self.departed_sids.clear();
+        // The roster label belongs to the session that ended: a later session (vanilla 2P too)
+        // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
+        self.roster_display_buf = Vec::new();
+        self.saved_vanilla_peer_name = None;
+        set_vanilla_session(false);
     }
 
     /// Forget every guest's planning state (session end).
@@ -376,14 +419,30 @@ impl ModState {
         (out, n)
     }
 
-    /// Find existing slot by SteamID, or allocate the lowest free guest slot `1..max_players`.
-    pub fn find_or_alloc_steam_guest(&mut self, steam_id: u64) -> Option<(u8, bool)> {
-        let limit = self.session_config.max_players.min(MAX_SUPPORTED_PLAYERS);
-        for i in 1..limit {
-            if self.peers[i].active && self.peers[i].steam_id == steam_id {
-                return Some((i as u8, false));
-            }
+    /// Active guest slot of a Steam id (never allocates).
+    pub fn find_steam_guest(&self, steam_id: u64) -> Option<u8> {
+        if steam_id == 0 {
+            return None;
         }
+        self.peers[1..]
+            .iter()
+            .find(|p| p.active && p.steam_id == steam_id)
+            .map(|p| p.player_id)
+    }
+
+    /// Find existing slot by SteamID, or allocate the lowest free guest slot `1..max_players`.
+    /// A guest that left is not re-added while it is still listed in `departed_sids`.
+    pub fn find_or_alloc_steam_guest(&mut self, steam_id: u64) -> Option<(u8, bool)> {
+        if steam_id == 0 {
+            return None;
+        }
+        if let Some(pid) = self.find_steam_guest(steam_id) {
+            return Some((pid, false));
+        }
+        if self.departed_sids.contains(&steam_id) {
+            return None;
+        }
+        let limit = self.session_config.max_players.min(MAX_SUPPORTED_PLAYERS);
         for i in 1..limit {
             if !self.peers[i].active && !self.peers[i].is_battle_ghost() {
                 self.peers[i] = PeerSlot::empty(i as u8);
@@ -565,6 +624,33 @@ mod tests {
         st.battle_active = false;
         assert_eq!(st.mark_departed(1, Some(3), false), None);
         assert!(!st.peers[1].battle_member);
+    }
+
+    #[test]
+    fn departed_steam_guest_is_not_re_added() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        assert_eq!(st.find_or_alloc_steam_guest(111), Some((1, true)));
+        assert_eq!(st.find_or_alloc_steam_guest(222), Some((2, true)));
+        assert_eq!(st.find_or_alloc_steam_guest(111), Some((1, false)));
+        st.mark_departed(1, None, false);
+        st.departed_sids.push(111);
+        assert_eq!(st.find_steam_guest(111), None);
+        assert_eq!(st.find_or_alloc_steam_guest(111), None); // late message / still in the lobby
+        st.departed_sids.clear(); // left the lobby, then came back
+        assert_eq!(st.find_or_alloc_steam_guest(111), Some((1, true)));
+        assert_eq!(st.find_or_alloc_steam_guest(0), None);
+    }
+
+    #[test]
+    fn reset_session_clears_roster_label_and_vanilla_mode() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.roster_display_buf = b"A, B (3P)".to_vec();
+        st.saved_vanilla_peer_name = Some((1, 2));
+        st.host_modded = Some(true);
+        set_vanilla_session(true);
+        st.reset_session();
+        assert!(st.roster_display_buf.is_empty() && st.saved_vanilla_peer_name.is_none());
+        assert!(st.host_modded.is_none() && !vanilla_session());
     }
 
     #[test]

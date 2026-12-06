@@ -7,7 +7,15 @@ use crate::config::{ModConfig, MoneyMode, MoneyRescale, OwnershipMode};
 /// Vanilla Zombies Aren't Real packets always begin with Msg_Kind `0x01..=0x19`,
 /// so `0x5A` unambiguously identifies a modded peer.
 pub const MOD_MAGIC: [u8; 2] = [0x5A, 0x4D];
-pub const MOD_PROTO_VERSION: u8 = 1;
+/// 2 = the MOD_HELLO handshake: a player's own vanilla messages go unwrapped, so a modded and an
+/// unmodded game can play plain 2-player co-op together.
+pub const MOD_PROTO_VERSION: u8 = 2;
+
+/// True for a message an unmodded game understands (`coop_handle_msg` drops kinds above 0x19 and 0,
+/// 0x14033e30f..0x14033e341). Envelopes (0x5A) and mod messages (0x80+) are not.
+pub fn is_vanilla_packet(data: &[u8]) -> bool {
+    matches!(data.first(), Some(1..=0x19))
+}
 
 /// Vanilla wire message kinds (verified from `sub_14033e2e0` cases `1..=0x19`).
 pub mod vanilla_msg {
@@ -38,8 +46,12 @@ pub mod vanilla_msg {
     pub const MAP_ACK: u8 = 0x19;
 }
 
-/// Mod-only control message kinds (always carried inside a `MOD_MAGIC` envelope).
+/// Mod-only control message kinds (carried inside a `MOD_MAGIC` envelope, except `MOD_HELLO`).
 pub mod mod_msg {
+    /// `[0x80, 'Z', 'M', proto, max_players]`, sent *unwrapped* by every modded game right before its
+    /// vanilla Hello. An unmodded game drops it (kind > 0x19). A Hello that arrives without one
+    /// comes from an unmodded game (or one with another protocol version).
+    pub const MOD_HELLO: u8 = 0x80;
     pub const ASSIGN_SLOT: u8 = 0x81;
     pub const ROSTER_UPDATE: u8 = 0x82;
     pub const PLAYER_LOADOUT: u8 = 0x84;
@@ -73,6 +85,19 @@ pub fn unwrap_envelope(data: &[u8]) -> Option<Envelope<'_>> {
             flags: data[3],
             payload: &data[4..],
         })
+    } else {
+        None
+    }
+}
+
+pub fn encode_mod_hello(max_players: u8) -> Vec<u8> {
+    vec![mod_msg::MOD_HELLO, MOD_MAGIC[0], MOD_MAGIC[1], MOD_PROTO_VERSION, max_players]
+}
+
+/// `(proto_version, max_players)` of a MOD_HELLO.
+pub fn decode_mod_hello(data: &[u8]) -> Option<(u8, u8)> {
+    if data.len() >= 5 && data[0] == mod_msg::MOD_HELLO && data[1..3] == MOD_MAGIC {
+        Some((data[3], data[4]))
     } else {
         None
     }
@@ -435,6 +460,20 @@ mod tests {
         let mut cut = t.encode();
         cut.pop();
         assert!(BattleTable::decode(&cut).is_none());
+    }
+
+    #[test]
+    fn mod_hello_roundtrip_and_vanilla_kinds() {
+        let h = encode_mod_hello(4);
+        assert_eq!(decode_mod_hello(&h), Some((MOD_PROTO_VERSION, 4)));
+        assert!(decode_mod_hello(&[mod_msg::MOD_HELLO, b'Z', b'X', 2, 4]).is_none());
+        assert!(!is_vanilla_packet(&h));
+        assert!(!is_vanilla_packet(&wrap_envelope(0, 0, &[vanilla_msg::HELLO])));
+        assert!(!is_vanilla_packet(&[]));
+        assert!(!is_vanilla_packet(&[0]));
+        assert!(is_vanilla_packet(&[vanilla_msg::HELLO]));
+        assert!(is_vanilla_packet(&[vanilla_msg::MAP_ACK]));
+        assert!(!is_vanilla_packet(&[0x1a]));
     }
 
     #[test]

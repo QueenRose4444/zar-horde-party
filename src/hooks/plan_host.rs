@@ -21,7 +21,7 @@ use crate::game::{self, rva, OdinDynArray, LOADOUT_BYTES};
 use crate::hooks::{planning, transport};
 use crate::mod_log;
 use crate::plan::{self, PlanMsg, PlannerSlot, RecipientVals, StartMsg};
-use crate::protocol::{wrap_envelope, BattleTable};
+use crate::protocol::BattleTable;
 use crate::state::{self, HostTickSnap, ModState};
 
 type FnCoopTick = unsafe extern "C" fn(f32, *mut c_void);
@@ -344,7 +344,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
 
 unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     let orig: FnLocalTick = unsafe { std::mem::transmute(ORIG_LOCAL_TICK.load(Ordering::Relaxed)) };
-    if !is_host() || !in_coop() {
+    if !is_host() || !in_coop() || state::vanilla_session() {
         unsafe { orig(force, ctx) };
         return;
     }
@@ -400,10 +400,10 @@ unsafe fn plan_for(st: &ModState, msg: &PlanMsg, pid: u8) -> Vec<u8> {
 pub unsafe fn host_send_plan(payload: &[u8], target: Option<u8>) {
     let Some(msg) = PlanMsg::decode(payload) else {
         mod_log!("WARN: undecodable Plan ({} bytes) sent unchanged.", payload.len());
-        let w = wrap_envelope(0, 0, payload);
+        // The host's own vanilla messages go unwrapped (only relays and mod messages are wrapped).
         match target {
-            Some(p) => unsafe { transport::host_send_raw_to_peer(p, &w) },
-            None => unsafe { transport::host_broadcast_raw(&w, None) },
+            Some(p) => unsafe { transport::host_send_raw_to_peer(p, payload) },
+            None => unsafe { transport::host_broadcast_raw(payload, None) },
         }
         return;
     };
@@ -431,7 +431,7 @@ pub unsafe fn host_send_plan(payload: &[u8], target: Option<u8>) {
                         );
                     }
                 }
-                (p, wrap_envelope(0, 0, &body))
+                (p, body)
             })
             .collect()
     };
@@ -476,7 +476,7 @@ pub fn start_for(start_payload: &[u8], pid: u8, table: &BattleTable) -> Vec<u8> 
 /// per tick with that guest's planning values swapped in.
 unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
     let orig: FnCoopTick = unsafe { std::mem::transmute(ORIG_COOP_TICK.load(Ordering::Relaxed)) };
-    if !in_coop() {
+    if !in_coop() || state::vanilla_session() {
         unsafe { orig(dt, ctx) };
         return;
     }
@@ -529,7 +529,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
 /// partner slots and send each member its own START (T2-04, T2-11).
 unsafe extern "C" fn detour_host_start(ctx: *mut c_void) {
     let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_HOST_START.load(Ordering::Relaxed)) };
-    if !is_host() || !in_coop() {
+    if !is_host() || !in_coop() || state::vanilla_session() {
         unsafe { orig(ctx) };
         return;
     }
@@ -581,7 +581,7 @@ unsafe extern "C" fn detour_host_start(ctx: *mut c_void) {
 unsafe extern "C" fn detour_share_check(force: u8, ctx: *mut c_void) {
     let orig: FnShareCheck = unsafe { std::mem::transmute(ORIG_SHARE_CHECK.load(Ordering::Relaxed)) };
     let n = state::lock().active_player_count();
-    if in_coop() && n > 2 {
+    if in_coop() && n > 2 && !state::vanilla_session() {
         unsafe { wr::<u8>(rva::COOP_SHARE_DONE, 1) };
         let mut st = state::lock();
         if !st.logged_share_skip {
@@ -598,7 +598,7 @@ unsafe extern "C" fn detour_share_check(force: u8, ctx: *mut c_void) {
 /// skips that step there (the refund itself is unchanged).
 unsafe extern "C" fn detour_refund_all(ctx: *mut c_void) {
     let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_REFUND_ALL.load(Ordering::Relaxed)) };
-    let many = is_host() && in_coop() && state::lock().active_guests().len() > 1;
+    let many = is_host() && in_coop() && !state::vanilla_session() && state::lock().active_guests().len() > 1;
     if !many {
         unsafe { orig(ctx) };
         return;

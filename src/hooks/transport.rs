@@ -107,14 +107,33 @@ static ORIG_LINK_CLOSE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_COOP_LEAVE: AtomicUsize = AtomicUsize::new(0);
 
 static IN_COOP_LEAVE: AtomicBool = AtomicBool::new(false);
+/// Messages for the local player, shown after this poll's messages were dispatched, so vanilla's
+/// own "X joined" for the same Hello does not overwrite them.
+static PENDING_TELLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn queue_tell(text: String) {
+    PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+}
 static IN_LINK_RECV: AtomicBool = AtomicBool::new(false);
 
 pub fn is_in_coop_leave() -> bool {
     IN_COOP_LEAVE.load(Ordering::Relaxed)
 }
 
+/// A TCP peer whose unsent bytes pass this is treated as gone (it stopped reading). Far above any
+/// normal backlog: vanilla's largest message is capped at 0x100040 bytes.
+const TCP_SEND_BUF_LIMIT: usize = 16 << 20;
+
+fn now_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
 /// Queue a raw framed packet (`[u32 LE len][payload]`) onto a TCP peer's send buffer and try flushing.
+/// `false` = the socket failed or the peer stopped reading (send buffer over the limit).
 fn tcp_queue_and_flush(sock: usize, send_buf: &mut Vec<u8>, frame: &[u8]) -> bool {
+    if send_buf.len() + 4 + frame.len() > TCP_SEND_BUF_LIMIT {
+        return false;
+    }
     let len = frame.len() as u32;
     send_buf.extend_from_slice(&len.to_le_bytes());
     send_buf.extend_from_slice(frame);
@@ -185,8 +204,15 @@ fn tcp_poll_frames(sock: usize, recv_buf: &mut Vec<u8>) -> (Vec<Vec<u8>>, bool, 
     (frames, alive, sock_err)
 }
 
-/// Send an already-wrapped packet to a specific guest slot `pid` on Host (handles Steam & TCP).
-pub unsafe fn host_send_raw_to_peer(pid: u8, wrapped: &[u8]) {
+/// Host send policy (T4-3): the host's own vanilla messages go unwrapped to guests that get vanilla
+/// traffic; wrapped (relayed) and mod messages only to guests known to run this mod. An unmodded
+/// game never gets anything but vanilla messages (and the one MOD_HELLO sent before we knew).
+fn may_send(p: &PeerSlot, bytes: &[u8]) -> bool {
+    p.active && if protocol::is_vanilla_packet(bytes) { p.gets_vanilla } else { p.is_modded }
+}
+
+/// Host: send `bytes` as they are to guest `pid`, with no policy check (MOD_HELLO, a refusing BYE).
+unsafe fn host_send_unchecked(pid: u8, bytes: &[u8]) {
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
     let mut st = state::lock();
     let idx = pid as usize;
@@ -198,105 +224,147 @@ pub unsafe fn host_send_raw_to_peer(pid: u8, wrapped: &[u8]) {
         drop(st);
         if sid != 0 {
             unsafe {
-                let _ = steam_lobby::send_message(sid, wrapped);
+                let _ = steam_lobby::send_message(sid, bytes);
             }
         }
     } else if link_kind == 2 {
-        let sock = st.peers[idx].tcp_socket;
-        let ok = tcp_queue_and_flush(sock, &mut st.peers[idx].tcp_send_buf, wrapped);
-        if !ok {
-            mod_log!("Host TCP send failed to player {pid}; marking inactive.");
+        let p = &mut st.peers[idx];
+        if !tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes) && !p.send_failed {
+            p.send_failed = true;
+            mod_log!("Host TCP send failed to player {pid} (or it stopped reading); dropping it on the next poll.");
         }
     }
 }
 
-/// Broadcast an already-wrapped packet from Host to all active guests except optional `exclude_pid`.
-pub unsafe fn host_broadcast_raw(wrapped: &[u8], exclude_pid: Option<u8>) {
-    unsafe { host_send_where(wrapped, |p| Some(p.player_id) != exclude_pid) };
+/// Send a packet (vanilla unwrapped, or wrapped / mod) to guest slot `pid` on the host, if the send
+/// policy allows it for that guest (handles Steam & TCP).
+pub unsafe fn host_send_raw_to_peer(pid: u8, bytes: &[u8]) {
+    let ok = {
+        let st = state::lock();
+        let idx = pid as usize;
+        idx != 0 && idx < MAX_SUPPORTED_PLAYERS && may_send(&st.peers[idx], bytes)
+    };
+    if ok {
+        unsafe { host_send_unchecked(pid, bytes) };
+    }
+}
+
+/// Broadcast a packet from Host to all guests it may go to, except optional `exclude_pid`.
+pub unsafe fn host_broadcast_raw(bytes: &[u8], exclude_pid: Option<u8>) {
+    unsafe { host_send_where(bytes, |p| Some(p.player_id) != exclude_pid) };
 }
 
 /// Host: send a vanilla message to the right guests. While a battle runs, lockstep traffic goes only
 /// to battle members, so a player who joined mid-battle never sees commands for a battle they are
 /// not in (B9). `exclude_pid` = the original sender of a relayed message.
-pub unsafe fn host_send_vanilla(kind: u8, wrapped: &[u8], exclude_pid: Option<u8>) {
+pub unsafe fn host_send_vanilla(kind: u8, bytes: &[u8], exclude_pid: Option<u8>) {
     let members_only = is_battle_traffic(kind)
         && unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0
         && state::lock().battle_active;
     unsafe {
-        host_send_where(wrapped, |p| {
+        host_send_where(bytes, |p| {
             Some(p.player_id) != exclude_pid && (!members_only || p.battle_member)
         })
     };
 }
 
-/// Send an already-wrapped packet to every active guest for which `pred` holds.
-pub unsafe fn host_send_where(wrapped: &[u8], pred: impl Fn(&PeerSlot) -> bool) {
+/// Send a packet to every guest for which `pred` holds and the send policy allows it.
+pub unsafe fn host_send_where(bytes: &[u8], pred: impl Fn(&PeerSlot) -> bool) {
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
-    let targets: Vec<(u8, u64, usize)> = {
+    let targets: Vec<(u8, u64)> = {
         let st = state::lock();
         st.peers[1..]
             .iter()
-            .filter(|p| p.active && pred(p))
-            .map(|p| (p.player_id, p.steam_id, p.tcp_socket))
+            .filter(|p| may_send(p, bytes) && pred(p))
+            .map(|p| (p.player_id, p.steam_id))
             .collect()
     };
 
     if link_kind == 3 {
-        for (_pid, sid, _) in targets {
+        for (_pid, sid) in targets {
             if sid != 0 {
                 unsafe {
-                    let _ = steam_lobby::send_message(sid, wrapped);
+                    let _ = steam_lobby::send_message(sid, bytes);
                 }
             }
         }
     } else if link_kind == 2 {
         let mut st = state::lock();
-        for (pid, _, sock) in targets {
+        for (pid, _) in targets {
             let p = &mut st.peers[pid as usize];
-            if p.active {
-                let _ = tcp_queue_and_flush(sock, &mut p.tcp_send_buf, wrapped);
+            if p.active && !tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes) && !p.send_failed {
+                p.send_failed = true;
+                mod_log!("Host TCP send failed to player {pid} (or it stopped reading); dropping it on the next poll.");
             }
         }
     }
 }
 
-/// Send an already-wrapped packet from Guest to Host.
-pub unsafe fn guest_send_raw_to_host(wrapped: &[u8]) {
+/// Send a packet from Guest to Host. Once the session is plain vanilla 2P (the host has no mod),
+/// only vanilla messages go out.
+pub unsafe fn guest_send_raw_to_host(bytes: &[u8]) {
+    if state::vanilla_session() && !protocol::is_vanilla_packet(bytes) {
+        return;
+    }
+    unsafe { guest_send_unchecked(bytes) };
+}
+
+unsafe fn guest_send_unchecked(bytes: &[u8]) {
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
     if link_kind == 3 {
         let host_sid = unsafe { *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) };
         if host_sid != 0 {
             unsafe {
-                let _ = steam_lobby::send_message(host_sid, wrapped);
+                let _ = steam_lobby::send_message(host_sid, bytes);
             }
         }
     } else if link_kind == 2 {
         let sock = unsafe { *game::ptr_at::<usize>(rva::LINK_TCP_PEER) };
         let mut st = state::lock();
-        let _ = tcp_queue_and_flush(sock, &mut st.peers[0].tcp_send_buf, wrapped);
+        let p = &mut st.peers[0];
+        if !tcp_queue_and_flush(sock, &mut p.tcp_send_buf, bytes) && !p.send_failed {
+            p.send_failed = true;
+            mod_log!("Guest TCP send to the host failed (or the host stopped reading).");
+        }
     }
 }
 
-/// Send `AssignSlot`, `RosterUpdate`, and cached `Hello`/`Where`/`Rules`/`Plan` to a newly joined guest.
+fn mod_hello_packet() -> Vec<u8> {
+    let max = state::lock().session_config.max_players.min(255) as u8;
+    protocol::encode_mod_hello(max)
+}
+
+/// Host: is `pid` the guest vanilla's own link talks to (0x733ea8 on Steam, the socket at 0x733e50
+/// on TCP)?
+unsafe fn is_vanilla_peer(st: &state::ModState, pid: u8) -> bool {
+    let p = &st.peers[pid as usize];
+    match unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) } {
+        3 => p.steam_id != 0 && p.steam_id == unsafe { *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) },
+        2 => p.tcp_socket != 0 && p.tcp_socket == unsafe { *game::ptr_at::<usize>(rva::LINK_TCP_PEER) },
+        _ => false,
+    }
+}
+
+/// Send `AssignSlot`, `RosterUpdate`, and (to a guest vanilla is not already talking to) MOD_HELLO and
+/// the cached `Hello`/`Where`/`Rules`/`Plan` to a newly joined modded guest.
 unsafe fn host_onboard_new_guest(pid: u8) {
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) != 0 };
     if in_battle {
         mod_log!("Guest slot {pid} joined during a battle: spectator until the next battle starts.");
     }
-    let (assign_pkt, roster_pkt, cached_hello, cached_where, cached_rules, cached_plan, existing_loadouts) = {
+    let (assign_pkt, cached_hello, cached_where, cached_rules, cached_plan, existing_loadouts, vanilla_sync) = {
         let mut st = state::lock();
         st.peers[0].active = true;
         if st.peers[0].name.is_empty() {
             let local_name = unsafe { steam_lobby::local_persona_name() };
-            st.peers[0].name = if local_name.is_empty() {
-                "Host".to_string()
-            } else {
-                local_name
-            };
+            st.peers[0].name = if local_name.is_empty() { "Host".to_string() } else { local_name };
         }
         let assign = AssignSlotMsg::from_config(pid, &st.session_config).encode();
-        let roster = encode_roster(&st.build_roster());
-        st.peers[pid as usize].sent_initial_sync = true;
+        let p = &mut st.peers[pid as usize];
+        p.sent_initial_sync = true;
+        // The guest vanilla talks to already got (or is about to get) vanilla's own Hello/Where/...
+        let vanilla_sync = !p.gets_vanilla;
+        p.gets_vanilla = true;
         let mut loadouts = Vec::new();
         for p in &st.peers {
             if p.active && p.player_id != pid && p.loadout_known {
@@ -305,17 +373,17 @@ unsafe fn host_onboard_new_guest(pid: u8) {
         }
         (
             wrap_envelope(0, 0, &assign),
-            wrap_envelope(0, 0, &roster),
             st.cached_hello.clone(),
             st.cached_where.clone(),
             st.cached_rules.clone(),
             st.cached_plan.clone(),
             loadouts,
+            vanilla_sync,
         )
     };
 
     mod_log!(
-        "Host onboarding new guest slot {pid} (hello={}, where={}, rules={}, plan={}, loadouts={})",
+        "Host onboarding new guest slot {pid} (hello={}, where={}, rules={}, plan={}, loadouts={}, vanilla_sync={vanilla_sync})",
         cached_hello.is_some(),
         cached_where.is_some(),
         cached_rules.is_some(),
@@ -324,29 +392,38 @@ unsafe fn host_onboard_new_guest(pid: u8) {
     );
 
     unsafe {
+        // MOD_HELLO first, so the guest knows this host is modded before any Hello from it.
+        host_send_unchecked(pid, &mod_hello_packet());
         host_send_raw_to_peer(pid, &assign_pkt);
-        if let Some(h) = cached_hello {
-            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &h));
+        if vanilla_sync {
+            if let Some(h) = cached_hello {
+                host_send_raw_to_peer(pid, &h);
+            }
         }
-        host_broadcast_raw(&roster_pkt, None);
+        host_broadcast_roster();
         for (lpid, bytes) in existing_loadouts {
             let lpkt = wrap_envelope(lpid, 0, &protocol::encode_player_loadout(lpid, &bytes));
             host_send_raw_to_peer(pid, &lpkt);
         }
-        if let Some(w) = cached_where {
-            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &w));
-        }
-        if let Some(r) = cached_rules {
-            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &r));
-        }
-        if let Some(p) = cached_plan {
-            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &plan_host::plan_for_new_guest(&p, pid)));
+        if vanilla_sync {
+            if let Some(w) = cached_where {
+                host_send_raw_to_peer(pid, &w);
+            }
+            if let Some(r) = cached_rules {
+                host_send_raw_to_peer(pid, &r);
+            }
+            if let Some(p) = cached_plan {
+                host_send_raw_to_peer(pid, &plan_host::plan_for_new_guest(&p, pid));
+            }
         }
     }
 }
 
-/// Broadcast updated roster to all guests and refresh local HUD `peer_name`.
+/// Broadcast updated roster to all modded guests and refresh local HUD `peer_name`.
 pub unsafe fn host_broadcast_roster() {
+    if state::vanilla_session() {
+        return;
+    }
     let (roster_pkt, display) = {
         let st = state::lock();
         let entries = st.build_roster();
@@ -357,6 +434,32 @@ pub unsafe fn host_broadcast_roster() {
         host_broadcast_raw(&roster_pkt, None);
         if !display.is_empty() {
             ui::set_hud_peer_name(&display);
+        }
+    }
+}
+
+/// Host, Steam: make sure the guest vanilla's link talks to (0x733ea8) has a slot that gets the
+/// host's vanilla messages. Never re-adds a guest that left (T4-5).
+unsafe fn host_ensure_steam_vanilla_peer() {
+    let van_sid = unsafe { *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) };
+    if van_sid == 0 {
+        return;
+    }
+    let mut st = state::lock();
+    st.peers[0].active = true;
+    if let Some((pid, is_new)) = st.find_or_alloc_steam_guest(van_sid) {
+        let newly = {
+            let p = &mut st.peers[pid as usize];
+            let newly = !p.gets_vanilla;
+            p.gets_vanilla = true;
+            if p.last_rx_ms == 0 {
+                p.last_rx_ms = now_ms();
+            }
+            newly
+        };
+        drop(st);
+        if newly {
+            mod_log!("Host: Steam guest {van_sid} (vanilla's own peer) is slot {pid}{}.", if is_new { " (new)" } else { "" });
         }
     }
 }
@@ -383,6 +486,7 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
 
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     let msg_kind = payload[0];
+    let vanilla = state::vanilla_session();
 
     // The local battle hash: `sub_140422cf0` sends it right after computing it ([1..9] tick,
     // [9..17] hash, the layout the receiver reads at 0x14033e4c9). Check it against every remote player.
@@ -393,11 +497,27 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
     }
 
     if is_host {
+        if link_kind == 3 {
+            unsafe { host_ensure_steam_vanilla_peer() };
+        }
+        if vanilla {
+            // Plain 2P: vanilla's message, unwrapped, to the one guest.
+            unsafe { host_send_where(payload, |_| true) };
+            return;
+        }
         // Cache key Host initialization messages for late-joining guests (Player 3, 4...).
         let target_override = {
             let mut st = state::lock();
             match msg_kind {
-                vanilla_msg::HELLO => st.cached_hello = Some(payload.to_vec()),
+                vanilla_msg::HELLO => {
+                    st.cached_hello = Some(payload.to_vec());
+                    // The name the guests' vanilla shows for the host.
+                    if let Some(nm) = protocol::parse_vanilla_hello_name(payload) {
+                        if !nm.is_empty() {
+                            st.peers[0].name = nm;
+                        }
+                    }
+                }
                 vanilla_msg::WHERE => st.cached_where = Some(payload.to_vec()),
                 vanilla_msg::RULES => st.cached_rules = Some(payload.to_vec()),
                 vanilla_msg::PLAN => st.cached_plan = Some(payload.to_vec()),
@@ -406,39 +526,42 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
             st.send_target_override
         };
 
-        // Ensure first Steam guest is registered in slot 1 if vanilla connected them first.
-        if link_kind == 3 {
-            let van_sid = unsafe { *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) };
-            if van_sid != 0 {
-                let mut st = state::lock();
-                st.peers[0].active = true;
-                let _ = st.find_or_alloc_steam_guest(van_sid);
+        if msg_kind == vanilla_msg::HELLO {
+            // MOD_HELLO goes just ahead of the Hello on the same ordered stream (T4-3).
+            let hello = mod_hello_packet();
+            let pids: Vec<u8> = {
+                let st = state::lock();
+                st.peers[1..].iter().filter(|p| p.active && p.gets_vanilla).map(|p| p.player_id).collect()
+            };
+            for pid in pids {
+                unsafe { host_send_unchecked(pid, &hello) };
             }
         }
 
-        let wrapped = wrap_envelope(0, 0, payload);
         if msg_kind == vanilla_msg::START_BATTLE {
             unsafe { host_start_battle(payload) };
         } else if msg_kind == vanilla_msg::PLAN {
             // Every guest gets its own Plan: own lines, ack, refused list, gift, reprice (T2-02..05).
             unsafe { plan_host::host_send_plan(payload, target_override) };
         } else if let Some(pid) = target_override {
-            unsafe { host_send_raw_to_peer(pid, &wrapped) };
+            unsafe { host_send_raw_to_peer(pid, payload) };
         } else {
-            unsafe { host_send_vanilla(msg_kind, &wrapped, None) };
+            unsafe { host_send_vanilla(msg_kind, payload, None) };
         }
     } else {
-        let my_id = {
-            let st = state::lock();
-            st.my_player_id.max(1)
-        };
-        // READY(1): the loadout this player readies with goes to the host just ahead of the READY on
-        // the same ordered stream, so the host's battle table always has it (B3).
-        if msg_kind == vanilla_msg::READY && payload.len() >= 18 && payload[17] != 0 {
-            unsafe { planning::broadcast_local_loadout() };
+        if !vanilla {
+            if msg_kind == vanilla_msg::HELLO {
+                // Tell the host this game is modded, just ahead of the Hello (an unmodded host drops it).
+                unsafe { guest_send_unchecked(&mod_hello_packet()) };
+            }
+            // READY(1): the loadout this player readies with goes to the host just ahead of the READY on
+            // the same ordered stream, so the host's battle table always has it (B3).
+            if msg_kind == vanilla_msg::READY && payload.len() >= 18 && payload[17] != 0 {
+                unsafe { planning::broadcast_local_loadout() };
+            }
         }
-        let wrapped = wrap_envelope(my_id, 0, payload);
-        unsafe { guest_send_raw_to_host(&wrapped) };
+        // A player's own vanilla messages go unwrapped: the host knows who sent them (T4-3).
+        unsafe { guest_send_raw_to_host(payload) };
     }
 }
 
@@ -492,7 +615,7 @@ unsafe fn host_start_battle(start_payload: &[u8]) {
     let table_pkt = wrap_envelope(0, 0, &table.encode());
     for pid in targets {
         // Each member's START carries its own cash and loadout, not the last editor's (T2-04).
-        let start = wrap_envelope(0, 0, &plan_host::start_for(start_payload, pid, &table));
+        let start = plan_host::start_for(start_payload, pid, &table);
         unsafe {
             host_send_raw_to_peer(pid, &table_pkt);
             host_send_raw_to_peer(pid, &start);
@@ -500,92 +623,125 @@ unsafe fn host_start_battle(start_payload: &[u8]) {
     }
 }
 
-/// Host: guest `pid` is gone (TCP closed, Bye, left the Steam lobby). Every frame received from them
-/// was already relayed and dispatched, so their sealed tick is final: tell everyone, with that tick,
-/// so all machines keep their slot in the lockstep until exactly that point (B8).
-/// Returns the TCP socket to close, if this call took it.
-pub unsafe fn host_handle_departure(pid: u8, reason: &str) -> Option<usize> {
+/// Host: guest `pid` is gone (TCP closed, Bye, left the Steam lobby, timed out, refused). Every frame
+/// received from them was already relayed and dispatched, so their sealed tick is final: tell
+/// everyone, with that tick, so all machines keep their slot in the lockstep until exactly that
+/// point (B8). Also closes their socket or Steam session (T4-6), keeps a Steam guest from being
+/// re-added while it is still listed in the lobby (T4-5), and moves vanilla's own link off them.
+pub unsafe fn host_handle_departure(pid: u8, reason: &str) {
+    unsafe { host_departure(pid, reason, true) };
+}
+
+/// `close_steam` = false keeps a Steam session open so a last message (a refusing BYE) still gets
+/// there; it is closed once that guest has left the lobby (`host_steam_discover`).
+unsafe fn host_departure(pid: u8, reason: &str, close_steam: bool) {
     let idx = pid as usize;
     if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
-        return None;
+        return;
     }
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
-    let (sock, kept) = {
+    let (sock, sid, kept) = {
         let mut st = state::lock();
         if !st.peers[idx].active {
-            return None;
+            return;
         }
         let sock = st.peers[idx].tcp_socket;
-        (sock, st.mark_departed(pid, None, in_battle))
+        let sid = st.peers[idx].steam_id;
+        if sid != 0 && !st.departed_sids.contains(&sid) {
+            st.departed_sids.push(sid);
+        }
+        (sock, sid, st.mark_departed(pid, None, in_battle))
     };
     if let Some(fin) = kept {
         unsafe { lockstep::on_member_departed(pid, fin) };
     }
     mod_log!("Host: guest slot {pid} {reason}.");
+    if state::vanilla_session() {
+        // Plain 2P: the one guest is gone; vanilla shows "link broken" and leaves, as it would.
+        unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) = 3 };
+    }
     unsafe {
+        if sock != 0 && sock != INVALID_SOCKET {
+            close_socket(sock);
+            // Vanilla's link_close closes 0x733e50 when it is non-zero (0x1400bbd14): never let it
+            // close a handle number Windows may have reused for another socket (review item 5).
+            let van_peer = game::ptr_at::<usize>(rva::LINK_TCP_PEER);
+            if *van_peer == sock {
+                *van_peer = 0;
+            }
+        }
+        if sid != 0 {
+            let van_sid = game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID);
+            if *van_sid == sid && !state::vanilla_session() {
+                // Vanilla tears the whole session down when its one peer leaves (T4-2): point it at a
+                // guest that is still here before its lobby/session events arrive.
+                let next = {
+                    let st = state::lock();
+                    st.peers[1..]
+                        .iter()
+                        .find(|p| p.active && p.gets_vanilla && p.steam_id != 0 && p.steam_id != sid)
+                        .map(|p| (p.player_id, p.steam_id))
+                };
+                if let Some((npid, nsid)) = next {
+                    *van_sid = nsid;
+                    mod_log!("Host: vanilla's Steam peer moved from {sid} to slot {npid} ({nsid}).");
+                }
+            }
+            if *van_sid != sid && close_steam {
+                steam_lobby::close_session_force(sid);
+            }
+        }
         host_broadcast_raw(&wrap_envelope(0, 0, &encode_player_left(pid, kept)), None);
         host_broadcast_roster();
     }
-    if sock != 0 && sock != INVALID_SOCKET { Some(sock) } else { None }
 }
 
-/// Poll Steam lobby membership on Host so Players 2..N are discovered & accepted automatically.
-unsafe fn host_poll_steam_lobby_members() {
-    let is_steam = unsafe { *game::ptr_at::<u8>(rva::COOP_IS_STEAM) != 0 };
-    let lobby_id = unsafe { *game::ptr_at::<u64>(rva::COOP_LOBBY_ID) };
-    if !is_steam || lobby_id == 0 || !unsafe { steam_lobby::steam_ready() } {
-        return;
+/// Host: drop guest `pid` that may not stay (an unmodded game in a modded session): a vanilla BYE
+/// first, so its game leaves cleanly, then the usual departure.
+unsafe fn host_refuse_guest(pid: u8, reason: &str) {
+    unsafe {
+        host_send_unchecked(pid, &[vanilla_msg::BYE]);
+        host_departure(pid, reason, false);
     }
-    let my_sid = unsafe { steam_lobby::my_steam_id() };
-    let members = unsafe { steam_lobby::lobby_members(lobby_id) };
-    if members.is_empty() {
-        return;
-    }
+}
 
+/// Host, Steam: allocate slots for lobby members not seen yet and accept their sessions. Their
+/// MOD_HELLO and Hello then onboard them (`process_incoming_packet`).
+unsafe fn host_steam_discover(members: &[u64]) {
+    let my_sid = unsafe { steam_lobby::my_steam_id() };
     let mut newly_added = Vec::new();
     {
         let mut st = state::lock();
         st.peers[0].active = true;
         st.peers[0].steam_id = my_sid;
-        for &sid in &members {
+        // A guest that left can come back once it is out of the lobby; its session is closed then
+        // at the latest (a refused guest's was kept open for the BYE).
+        let gone: Vec<u64> = st.departed_sids.iter().copied().filter(|s| !members.contains(s)).collect();
+        st.departed_sids.retain(|s| members.contains(s));
+        for sid in gone {
+            unsafe { steam_lobby::close_session_force(sid) };
+        }
+        for &sid in members {
             if sid == 0 || sid == my_sid {
                 continue;
             }
-            if let Some((pid, is_new)) = st.find_or_alloc_steam_guest(sid) {
-                if is_new {
-                    let pname = unsafe { steam_lobby::friend_persona_name(sid) };
-                    if !pname.is_empty() {
-                        st.peers[pid as usize].name = pname;
-                    }
-                    newly_added.push((pid, sid));
-                }
-            }
-        }
-
-        // Detect members who left the Steam lobby.
-        let left_pids: Vec<u8> = st.peers[1..]
-            .iter()
-            .filter(|p| p.active && p.steam_id != 0 && !members.contains(&p.steam_id))
-            .map(|p| p.player_id)
-            .collect();
-        drop(st);
-        for pid in left_pids {
-            unsafe {
-                let _ = host_handle_departure(pid, "left the Steam lobby");
+            if let Some((pid, true)) = st.find_or_alloc_steam_guest(sid) {
+                st.peers[pid as usize].last_rx_ms = now_ms();
+                newly_added.push((pid, sid));
             }
         }
     }
-
     for (pid, sid) in newly_added {
-        mod_log!("Discovered new Steam lobby member slot {pid} (steam_id={sid})");
+        let pname = unsafe { steam_lobby::friend_persona_name(sid) };
+        if !pname.is_empty() {
+            let mut st = state::lock();
+            if st.peers[pid as usize].name.is_empty() {
+                st.peers[pid as usize].name = pname.clone();
+            }
+        }
+        mod_log!("Discovered new Steam lobby member slot {pid} (steam_id={sid}, name {pname:?}); waiting for its Hello.");
         unsafe {
             let _ = steam_lobby::accept_session(sid);
-            // If vanilla hasn't transitioned link to connected yet, let slot 1 kick off vanilla session.
-            if *game::ptr_at::<u8>(rva::LINK_KIND) == 3
-                && *game::ptr_at::<u8>(rva::LINK_STATE) == 2
-            {
-                host_onboard_new_guest(pid);
-            }
         }
     }
 }
@@ -642,7 +798,11 @@ unsafe fn host_poll_tcp_accept() {
         let allocated = {
             let mut st = state::lock();
             st.peers[0].active = true;
-            st.alloc_tcp_guest(client as usize)
+            let pid = st.alloc_tcp_guest(client as usize);
+            if let Some(pid) = pid {
+                st.peers[pid as usize].last_rx_ms = now_ms();
+            }
+            pid
         };
 
         match allocated {
@@ -650,21 +810,15 @@ unsafe fn host_poll_tcp_accept() {
                 mod_log!("Host TCP accepted guest slot {pid} (sock={:#x})", client);
                 let link_state_ptr = unsafe { game::ptr_at::<u8>(rva::LINK_STATE) };
                 if unsafe { *link_state_ptr != 2 } {
-                    // First guest transitions vanilla Host link to Connected so vanilla emits Hello/Where/Rules/Plan.
+                    // First guest: vanilla's own link. State 1 -> 2 inside link_recv makes vanilla send
+                    // its Hello next (0x14000ec46..0x14000ec5b), with our MOD_HELLO just ahead of it.
                     unsafe {
                         *game::ptr_at::<usize>(rva::LINK_TCP_PEER) = client as usize;
                         *link_state_ptr = 2;
                     }
-                    // Still send AssignSlot immediately so Guest 1 knows its player_id and synced config!
-                    let assign = {
-                        let st = state::lock();
-                        wrap_envelope(0, 0, &AssignSlotMsg::from_config(pid, &st.session_config).encode())
-                    };
-                    unsafe { host_send_raw_to_peer(pid, &assign) };
-                } else {
-                    // Guest 2..N: onboard immediately with AssignSlot + Roster + cached Where/Rules/Plan!
-                    unsafe { host_onboard_new_guest(pid) };
+                    state::lock().peers[pid as usize].gets_vanilla = true;
                 }
+                // Guests 2..N: onboarded when their MOD_HELLO + Hello arrive.
             }
             None => {
                 mod_log!("Host TCP lobby full; rejecting extra connection.");
@@ -676,22 +830,98 @@ unsafe fn host_poll_tcp_accept() {
     }
 }
 
-/// Process a single received packet (unwrapping `"ZM"` envelope if present).
+/// Host: a guest's Hello came without a matching MOD_HELLO (no mod, or another version). If it is
+/// vanilla's own peer and nobody else has joined, the session becomes plain vanilla 2P; otherwise
+/// that guest is refused. Returns whether its Hello goes on to vanilla.
+unsafe fn host_on_unmodded_hello(pid: u8, name: &str) -> bool {
+    let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
+    let (vpeer, others_onboarded, others) = {
+        let st = state::lock();
+        let others: Vec<u8> = st.peers[1..]
+            .iter()
+            .filter(|p| p.active && p.player_id != pid)
+            .map(|p| p.player_id)
+            .collect();
+        let onboarded = others.iter().any(|&o| st.peers[o as usize].sent_initial_sync);
+        (unsafe { is_vanilla_peer(&st, pid) }, onboarded, others)
+    };
+    let who = if name.is_empty() { format!("Player {}", pid + 1) } else { name.to_string() };
+    if vpeer && !others_onboarded {
+        state::set_vanilla_session(true);
+        mod_log!(
+            "Host: {who} (slot {pid}) has no More Players mod (or another version): plain vanilla 2-player co-op; {} other connecting guest(s) dropped.",
+            others.len()
+        );
+        for o in others {
+            unsafe { host_refuse_guest(o, "dropped: this game became a plain 2-player game") };
+        }
+        let listen = std::mem::replace(&mut state::lock().host_tcp_listen_socket, 0);
+        if listen != 0 && listen != INVALID_SOCKET {
+            unsafe { close_socket(listen) };
+        }
+        if link_kind == 3 {
+            let lobby = unsafe { *game::ptr_at::<u64>(rva::COOP_LOBBY_ID) };
+            let ok = unsafe { steam_lobby::set_lobby_member_limit(lobby, 2) };
+            mod_log!("Host: Steam lobby {lobby} capped to 2 members (ok={ok}).");
+        }
+        queue_tell(format!("CO-OP: {who} does not have the More Players mod: this is a normal 2-player game."));
+        true
+    } else {
+        unsafe { host_refuse_guest(pid, "refused: no More Players mod (or another version) in a modded game") };
+        queue_tell(format!("CO-OP: {who} tried to join without the More Players mod (all players need it for 3 or more)."));
+        false
+    }
+}
+
+/// Process a single received packet (unwrapping a `"ZM"` envelope if present).
 /// Returns `Some((sender_id, vanilla_payload))` if it should be dispatched to `coop_handle_msg`.
 unsafe fn process_incoming_packet(
     is_host: bool,
     transport_sender_id: u8,
     raw: Vec<u8>,
 ) -> Option<(u8, Vec<u8>)> {
+    let vanilla = state::vanilla_session();
+    {
+        let mut st = state::lock();
+        let idx = transport_sender_id as usize;
+        if idx < MAX_SUPPORTED_PLAYERS {
+            st.peers[idx].last_rx_ms = now_ms();
+        }
+    }
+
+    // MOD_HELLO travels unwrapped (it must be harmless to an unmodded game).
+    if let Some((proto, max)) = protocol::decode_mod_hello(&raw) {
+        let ours = proto == protocol::MOD_PROTO_VERSION;
+        let mut st = state::lock();
+        if is_host {
+            let idx = transport_sender_id as usize;
+            if idx > 0 && idx < MAX_SUPPORTED_PLAYERS {
+                st.peers[idx].is_modded = ours;
+            }
+            drop(st);
+            mod_log!("Host: MOD_HELLO from slot {transport_sender_id}: protocol {proto} (mine {}), max_players {max}.", protocol::MOD_PROTO_VERSION);
+        } else if st.host_modded.is_none() || !ours {
+            st.host_modded = Some(ours);
+            drop(st);
+            mod_log!("Guest: MOD_HELLO from the host: protocol {proto} (mine {}), max_players {max}.", protocol::MOD_PROTO_VERSION);
+        }
+        return None;
+    }
+
     let (sender_id, payload) = match unwrap_envelope(&raw) {
         Some(env) => {
+            let mut st = state::lock();
             if is_host {
-                let mut st = state::lock();
-                if (transport_sender_id as usize) < MAX_SUPPORTED_PLAYERS {
+                // A legacy (pre-handshake) modded guest wraps everything.
+                if (transport_sender_id as usize) < MAX_SUPPORTED_PLAYERS && !st.peers[transport_sender_id as usize].hello_seen {
                     st.peers[transport_sender_id as usize].is_modded = true;
                 }
                 (transport_sender_id, env.payload.to_vec())
             } else {
+                if st.host_modded.is_none() {
+                    // A legacy (pre-handshake) modded host wraps everything.
+                    st.host_modded = Some(true);
+                }
                 (env.sender_id, env.payload.to_vec())
             }
         }
@@ -703,6 +933,21 @@ unsafe fn process_incoming_packet(
     }
 
     let kind = payload[0];
+
+    if vanilla {
+        // Plain 2P: vanilla messages only, straight to vanilla.
+        return protocol::is_vanilla_packet(&payload).then_some((sender_id, payload));
+    }
+
+    // Guest: the host's Hello decides the session kind (its MOD_HELLO came just before it).
+    if !is_host && kind == vanilla_msg::HELLO && sender_id == 0 {
+        let modded = state::lock().host_modded == Some(true);
+        if !modded {
+            state::set_vanilla_session(true);
+            mod_log!("Guest: the host has no More Players mod (or another version): plain vanilla 2-player co-op.");
+            return Some((sender_id, payload));
+        }
+    }
 
     // Handle mod-only control messages (0x80+).
     if kind >= 0x80 {
@@ -737,7 +982,7 @@ unsafe fn process_incoming_packet(
                     }
                 }
             }
-            mod_msg::ROSTER_UPDATE => {
+            mod_msg::ROSTER_UPDATE if !is_host => {
                 if let Some(entries) = decode_roster(&payload) {
                     let display = {
                         let mut st = state::lock();
@@ -785,7 +1030,7 @@ unsafe fn process_incoming_packet(
                     }
                 }
             }
-            mod_msg::PLAYER_LEFT => {
+            mod_msg::PLAYER_LEFT if !is_host => {
                 if let Some((pid, final_sealed)) = decode_player_left(&payload) {
                     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
                     let (kept, display) = {
@@ -808,6 +1053,37 @@ unsafe fn process_incoming_packet(
         return None;
     }
 
+    if !protocol::is_vanilla_packet(&payload) {
+        return None;
+    }
+
+    // Host: a guest's first Hello. Modded: onboard it. Unmodded: plain 2P or refuse (T4-3).
+    if is_host && kind == vanilla_msg::HELLO {
+        let idx = sender_id as usize;
+        if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
+            return None;
+        }
+        let name = protocol::parse_vanilla_hello_name(&payload).unwrap_or_default();
+        let (first, modded, onboarded) = {
+            let mut st = state::lock();
+            let p = &mut st.peers[idx];
+            if !name.is_empty() {
+                p.name = name.clone();
+            }
+            let first = !p.hello_seen;
+            p.hello_seen = true;
+            (first, p.is_modded, p.sent_initial_sync)
+        };
+        if first && !modded {
+            return unsafe { host_on_unmodded_hello(sender_id, &name) }.then_some((sender_id, payload));
+        }
+        if !onboarded {
+            unsafe { host_onboard_new_guest(sender_id) };
+        } else {
+            unsafe { host_broadcast_roster() };
+        }
+    }
+
     // Host relays broadcast-worthy vanilla packets from one guest to all OTHER guests
     // (lockstep traffic only to battle members while a battle runs).
     if is_host && protocol::should_host_relay_to_other_guests(kind) {
@@ -815,26 +1091,38 @@ unsafe fn process_incoming_packet(
         unsafe { host_send_vanilla(kind, &relay, Some(sender_id)) };
     }
 
-    // Host updates guest name from Hello and sends AssignSlot/Roster if not sent yet.
-    if is_host && kind == vanilla_msg::HELLO {
-        let need_onboard = {
-            let mut st = state::lock();
-            if let Some(nm) = protocol::parse_vanilla_hello_name(&payload) {
-                if (sender_id as usize) < MAX_SUPPORTED_PLAYERS {
-                    st.peers[sender_id as usize].name = nm;
-                }
-            }
-            let idx = sender_id as usize;
-            idx < MAX_SUPPORTED_PLAYERS && !st.peers[idx].sent_initial_sync
-        };
-        if need_onboard {
-            unsafe { host_onboard_new_guest(sender_id) };
-        } else {
-            unsafe { host_broadcast_roster() };
-        }
-    }
-
     Some((sender_id, payload))
+}
+
+/// During a battle: players this machine is waiting on (their last seal is at or below the current
+/// battle tick) from whom nothing arrived for `battle_stall_timeout_ms` (review item 5). The host
+/// checks its guests; a guest checks only the host (the host times out the other guests).
+fn stalled_players(is_host: bool) -> Vec<u8> {
+    if state::vanilla_session() || unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } == 0 {
+        return Vec::new();
+    }
+    let tick = unsafe { *game::ptr_at::<i64>(rva::COOP_TICK) };
+    let now = now_ms();
+    let st = state::lock();
+    let timeout = u64::from(st.local_config.battle_stall_timeout_ms);
+    if timeout == 0 || !st.battle_active {
+        return Vec::new();
+    }
+    let me = lockstep::local_player_id(&st);
+    st.peers
+        .iter()
+        .filter(|p| {
+            p.active
+                && p.battle_member
+                && p.player_id != me
+                && p.left_final.is_none()
+                && (if is_host { p.player_id != 0 } else { p.player_id == 0 })
+                && p.sealed_tick <= tick
+                && p.last_rx_ms != 0
+                && now.saturating_sub(p.last_rx_ms) > timeout
+        })
+        .map(|p| p.player_id)
+        .collect()
 }
 
 /// Poll `zar_moreplayers.ini` (~1s interval) for live hot-reload without restarting the game.
@@ -892,6 +1180,35 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
     }
 }
 
+/// Host, Steam, at the start of `link_recv`: vanilla's queue handler (frame start, before this hook)
+/// set the link to state 3 because its one peer (0x733ea8) left the lobby or its session failed
+/// (kind 5 at 0x14000e8bd, kind 7 at 0x14000e869). The state-3 check after this hook (0x14000ef6a)
+/// would then end the session for everyone (T4-2). If another guest is still here, point vanilla at
+/// it and keep the link up. Returns the old peer's slot, to be handled as a departure once its last
+/// queued messages were dispatched.
+unsafe fn host_steam_keep_link_up() -> Option<u8> {
+    let old = unsafe { *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) };
+    let (old_pid, next) = {
+        let st = state::lock();
+        let next = st.peers[1..]
+            .iter()
+            .find(|p| p.active && p.gets_vanilla && p.steam_id != 0 && p.steam_id != old)
+            .map(|p| (p.player_id, p.steam_id));
+        (st.find_steam_guest(old), next)
+    };
+    let (npid, nsid) = next?;
+    unsafe {
+        *game::ptr_at::<u64>(rva::LINK_PEER_STEAM_ID) = nsid;
+        *game::ptr_at::<u8>(rva::LINK_STATE) = 2;
+        *game::ptr_at::<usize>(rva::LINK_ERR_PTR) = 0;
+        *game::ptr_at::<usize>(rva::LINK_ERR_LEN) = 0;
+    }
+    mod_log!(
+        "Host: vanilla's Steam peer {old} (slot {old_pid:?}) is gone; link kept up for the others, vanilla now talks to slot {npid} ({nsid})."
+    );
+    old_pid
+}
+
 /// Detour for `sub_1400715b0` (`link_recv`).
 unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
@@ -906,17 +1223,20 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
     }
 
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
+    let vanilla = state::vanilla_session();
     unsafe { poll_config_hot_reload(is_host) };
     let mut to_dispatch: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut host_departures: Vec<(u8, i32)> = Vec::new();
+    // Host: guests that are gone, handled only after their last frames were relayed and dispatched,
+    // so PLAYER_LEFT carries their final sealed tick (B8).
+    let mut host_departures: Vec<(u8, String)> = Vec::new();
 
     if is_host {
         if link_kind == 2 {
             // TCP Host: accept new guests + poll all active guest sockets.
-            unsafe { host_poll_tcp_accept() };
+            if !vanilla {
+                unsafe { host_poll_tcp_accept() };
+            }
 
-            // A guest whose socket closed is handled only after its last frames were relayed and
-            // dispatched below, so PLAYER_LEFT carries its final sealed tick (B8).
             let raw_packets: Vec<(u8, Vec<u8>)> = {
                 let mut st = state::lock();
                 let mut pkts = Vec::new();
@@ -929,8 +1249,13 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     for f in frames {
                         pkts.push((p.player_id, f));
                     }
-                    if !ok_send || !alive {
-                        host_departures.push((p.player_id, err));
+                    if !ok_send || !alive || p.send_failed {
+                        let why = if p.send_failed {
+                            "stopped reading (send failed or backlog over the limit)".to_string()
+                        } else {
+                            format!("disconnected (socket error {err})")
+                        };
+                        host_departures.push((p.player_id, why));
                     }
                 }
                 pkts
@@ -942,21 +1267,52 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                 }
             }
         } else if link_kind == 3 {
-            // Steam Host: discover all lobby members & drain all Steam Networking Messages.
-            unsafe { host_poll_steam_lobby_members() };
+            // Steam Host: lobby members, then drain all Steam Networking Messages, then departures.
+            let mut lost_peer = None;
+            if !vanilla && unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) } == 3 {
+                lost_peer = unsafe { host_steam_keep_link_up() };
+            }
             let link_state = unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) };
             if link_state == 2 && unsafe { steam_lobby::steam_ready() } {
+                let is_steam = unsafe { *game::ptr_at::<u8>(rva::COOP_IS_STEAM) != 0 };
+                let lobby_id = unsafe { *game::ptr_at::<u64>(rva::COOP_LOBBY_ID) };
+                let members = if is_steam && lobby_id != 0 && !vanilla {
+                    unsafe { steam_lobby::lobby_members(lobby_id) }
+                } else {
+                    Vec::new()
+                };
+                if !members.is_empty() {
+                    unsafe { host_steam_discover(&members) };
+                }
                 let msgs = unsafe { steam_lobby::receive_messages() };
                 for (sid, raw) in msgs {
-                    let pid = {
-                        let mut st = state::lock();
-                        st.find_or_alloc_steam_guest(sid).map(|(pid, _)| pid)
-                    };
-                    if let Some(pid) = pid {
-                        if let Some(item) = unsafe { process_incoming_packet(true, pid, raw) } {
-                            to_dispatch.push(item);
+                    // Only players with a slot: a departed guest's late message must not re-add it (T4-5).
+                    let pid = state::lock().find_steam_guest(sid);
+                    match pid {
+                        Some(pid) => {
+                            if let Some(item) = unsafe { process_incoming_packet(true, pid, raw) } {
+                                to_dispatch.push(item);
+                            }
+                        }
+                        None => {
+                            if crate::logger::verbose() {
+                                mod_log!("Host: dropped a {}-byte Steam message from {sid}, who has no slot.", raw.len());
+                            }
                         }
                     }
+                }
+                if !members.is_empty() {
+                    let st = state::lock();
+                    for p in &st.peers[1..] {
+                        if p.active && p.steam_id != 0 && !members.contains(&p.steam_id) {
+                            host_departures.push((p.player_id, "left the Steam lobby".to_string()));
+                        }
+                    }
+                }
+            }
+            if let Some(pid) = lost_peer {
+                if !host_departures.iter().any(|(p, _)| *p == pid) {
+                    host_departures.push((pid, "lost (left the lobby or its Steam session failed)".to_string()));
                 }
             }
         }
@@ -968,19 +1324,32 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
             if GUEST_KEEPALIVE_SOCK.swap(sock, Ordering::Relaxed) != sock {
                 set_keepalive(sock);
             }
-            let (frames, alive, recv_err) = {
+            let mut pre_hello_patched = false;
+            let (frames, alive, recv_err, send_failed) = {
                 let mut st = state::lock();
                 // Drain any bytes vanilla queued in LINK_TCP_SEND_BUF before our hooks finished installing (e.g. CLI --coop-join Hello).
                 let van_send = unsafe { &mut *game::ptr_at::<game::OdinDynArray<u8>>(rva::LINK_TCP_SEND_BUF) };
                 if !van_send.data.is_null() && van_send.len > 0 {
                     let pre = unsafe { std::slice::from_raw_parts(van_send.data, van_send.len as usize) };
+                    // That Hello went out before `detour_link_send` could put our MOD_HELLO ahead of it:
+                    // do it here, or the host takes this game for an unmodded one.
+                    if pre.len() > 4 && pre[4] == vanilla_msg::HELLO && !state::vanilla_session() {
+                        let max = st.session_config.max_players.min(255) as u8;
+                        let hello = protocol::encode_mod_hello(max);
+                        st.peers[0].tcp_send_buf.extend_from_slice(&(hello.len() as u32).to_le_bytes());
+                        st.peers[0].tcp_send_buf.extend_from_slice(&hello);
+                        pre_hello_patched = true;
+                    }
                     st.peers[0].tcp_send_buf.extend_from_slice(pre);
                     van_send.len = 0;
                 }
                 let ok_send = tcp_flush_only(sock, &mut st.peers[0].tcp_send_buf);
                 let (frames, ok_recv, recv_err) = tcp_poll_frames(sock, &mut st.peers[0].tcp_recv_buf);
-                (frames, ok_send && ok_recv, recv_err)
+                (frames, ok_send && ok_recv, recv_err, st.peers[0].send_failed)
             };
+            if pre_hello_patched {
+                mod_log!("Guest: Hello queued before the hooks were up; MOD_HELLO sent ahead of it.");
+            }
             if !alive {
                 let err = if recv_err != 0 { recv_err } else { unsafe { WSAGetLastError() } };
                 // Clean close, reset, or a keepalive timeout on a silent drop: the host is gone.
@@ -989,6 +1358,12 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     unsafe {
                         *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
                     }
+                }
+            }
+            if send_failed {
+                mod_log!("Guest: the host stopped reading (send backlog over the limit): link lost.");
+                unsafe {
+                    *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
                 }
             }
             for raw in frames {
@@ -1018,12 +1393,30 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
         }
     }
 
-    // Host: guests whose TCP connection ended, now that their last frames went through.
-    for (pid, err) in host_departures {
-        let reason = format!("disconnected (socket error {err})");
-        if let Some(sock) = unsafe { host_handle_departure(pid, &reason) } {
-            unsafe { close_socket(sock) };
+    let tells = std::mem::take(&mut *PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()));
+    for t in tells {
+        unsafe { ui::tell_player(&t, ctx) };
+    }
+
+    // A player everyone waits on in a battle who has sent nothing for too long (review item 5).
+    let stalled = stalled_players(is_host);
+    if !stalled.is_empty() {
+        let secs = state::lock().local_config.battle_stall_timeout_ms / 1000;
+        if is_host {
+            for pid in stalled {
+                if !host_departures.iter().any(|(p, _)| *p == pid) {
+                    host_departures.push((pid, format!("timed out: nothing received for {secs} s while the battle waited on it")));
+                }
+            }
+        } else if unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) } == 2 {
+            mod_log!("Guest: nothing from the host for {secs} s while the battle waited on it: link lost.");
+            unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) = 3 };
         }
+    }
+
+    // Host: guests that are gone, now that their last frames went through.
+    for (pid, reason) in host_departures {
+        unsafe { host_handle_departure(pid, &reason) };
     }
     if is_host {
         let dirty = std::mem::replace(&mut state::lock().roster_dirty, false);
@@ -1036,23 +1429,15 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
 }
 
 /// Detour for `sub_1400bbc90` (`link_close`).
+///
+/// The extra guests' sockets and Steam sessions are closed only when the whole session ends
+/// (`coop_leave`). Vanilla also calls `link_close` on the global link while it adopts its first
+/// Steam guest (0x14000eaf4) and on the guest join paths (0x14000e92e, 0x14031bf70); cleaning up
+/// there closed the session vanilla had just accepted (T4-4). The old "multi-guest guard" here could
+/// never fire (T4-14) and is gone.
 unsafe extern "C" fn detour_link_close(link: *mut c_void, ctx: *mut c_void) {
     let is_global_link = (link as usize) == unsafe { game::ptr_at::<u8>(rva::LINK_KIND) as usize };
-    if is_global_link && !IN_COOP_LEAVE.load(Ordering::Relaxed) {
-        // Guard against Steam lobby handler closing/re-initializing global link while we have >1 active guests!
-        let has_extra_guests = {
-            let st = state::lock();
-            st.peers[1..].iter().filter(|p| p.active).count() >= 1
-        };
-        let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
-        let link_state = unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) };
-        if is_host && has_extra_guests && link_state == 2 {
-            mod_log!("Guarded link_close on active multi-guest Host session.");
-            return;
-        }
-    }
-
-    if is_global_link {
+    if is_global_link && IN_COOP_LEAVE.load(Ordering::Relaxed) {
         let (listen, socks, sids) = {
             let mut st = state::lock();
             let listen = st.host_tcp_listen_socket;
@@ -1070,6 +1455,7 @@ unsafe extern "C" fn detour_link_close(link: *mut c_void, ctx: *mut c_void) {
                 }
                 p.active = false;
             }
+            sids.extend(st.departed_sids.drain(..));
             (listen, socks, sids)
         };
         unsafe {
@@ -1128,4 +1514,30 @@ pub unsafe fn install() -> Result<usize, String> {
         slot.store(orig as usize, Ordering::SeqCst);
     }
     Ok(pairs.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_policy_never_gives_an_unmodded_peer_mod_traffic() {
+        let vanilla_pkt = [vanilla_msg::PLAN, 1, 2];
+        let relayed = wrap_envelope(2, 0, &[vanilla_msg::SEAL, 0]);
+        let roster = wrap_envelope(0, 0, &encode_roster(&[]));
+        let mut p = PeerSlot::empty(1);
+        p.active = true;
+        // Connected, nothing known yet: nothing goes out.
+        assert!(!may_send(&p, &vanilla_pkt) && !may_send(&p, &relayed));
+        // Vanilla's own peer, unmodded: the host's vanilla messages only.
+        p.gets_vanilla = true;
+        assert!(may_send(&p, &vanilla_pkt));
+        assert!(!may_send(&p, &relayed) && !may_send(&p, &roster));
+        assert!(!may_send(&p, &protocol::encode_mod_hello(4)));
+        // Modded: everything.
+        p.is_modded = true;
+        assert!(may_send(&p, &relayed) && may_send(&p, &roster));
+        p.active = false;
+        assert!(!may_send(&p, &vanilla_pkt));
+    }
 }

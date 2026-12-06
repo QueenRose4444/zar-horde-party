@@ -79,6 +79,11 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Detour for `sub_140427aa0` (`lockstep_runnable_ticks`).
 unsafe extern "C" fn detour_lockstep_runnable() -> i64 {
+    if state::vanilla_session() {
+        let orig: unsafe extern "C" fn() -> i64 =
+            unsafe { std::mem::transmute(ORIG_LOCKSTEP_RUNNABLE.load(Ordering::Relaxed)) };
+        return unsafe { orig() };
+    }
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) };
     if in_battle == 0 {
         return i64::MAX;
@@ -142,6 +147,12 @@ unsafe extern "C" fn detour_lockstep_push_rem(
     payload: *const OdinSlice<u8>,
     ctx: *mut c_void,
 ) {
+    if state::vanilla_session() {
+        let orig: FnLockstepPushRem =
+            unsafe { std::mem::transmute(ORIG_LOCKSTEP_PUSH_REM.load(Ordering::Relaxed)) };
+        unsafe { orig(tick, seq, payload, ctx) };
+        return;
+    }
     let (sender_id, expected_seq, peer_sealed, member, left_final) = {
         let st = state::lock();
         let sid = st.current_msg_sender;
@@ -225,6 +236,9 @@ unsafe extern "C" fn detour_lockstep_push_loc(
     let orig: FnLockstepPushLoc =
         unsafe { std::mem::transmute(ORIG_LOCKSTEP_PUSH_LOC.load(Ordering::Relaxed)) };
     let tick = unsafe { orig(flag, payload, delay, ctx) };
+    if state::vanilla_session() {
+        return tick;
+    }
 
     let my_id = {
         let st = state::lock();
@@ -269,6 +283,9 @@ fn report_mismatches(st: &mut ModState, list: &[Mismatch]) {
 /// The local battle hash, captured from the outgoing HASH message (`sub_140422cf0` sends it right
 /// after pushing it to vanilla's local list).
 pub fn record_local_hash(tick: i64, hash: u64) {
+    if state::vanilla_session() {
+        return;
+    }
     let mut st = state::lock();
     if !st.battle_active {
         return;
@@ -282,7 +299,7 @@ pub fn record_local_hash(tick: i64, hash: u64) {
 /// Detour for `sub_1400e31f0` (`lockstep_push_remote_hash`).
 /// Checks hashes from every remote member; one of them also feeds vanilla's single-partner checker.
 unsafe extern "C" fn detour_lockstep_rem_hash(tick: i64, hash: u64, ctx: *mut c_void) {
-    let forward = {
+    let forward = state::vanilla_session() || {
         let mut st = state::lock();
         let sid = st.current_msg_sender;
         let idx = (sid as usize).min(MAX_SUPPORTED_PLAYERS - 1);
@@ -402,6 +419,10 @@ extern "C" fn zar_on_swap_partner_stock(ret_addr: usize) {
     let rel = ret_addr.saturating_sub(game::base());
     let orig: FnSwapPartnerStk =
         unsafe { std::mem::transmute(ORIG_SWAP_PARTNER_STK.load(Ordering::Relaxed)) };
+    if state::vanilla_session() {
+        unsafe { orig() };
+        return;
+    }
 
     match rel {
         // Battle start: vanilla computes its single partner inline between the two swaps; keep that,
@@ -457,6 +478,10 @@ unsafe extern "C" fn detour_tick_cooldowns() {
     let orig: FnTickCooldowns =
         unsafe { std::mem::transmute(ORIG_TICK_COOLDOWNS.load(Ordering::Relaxed)) };
 
+    if state::vanilla_session() {
+        unsafe { orig() };
+        return;
+    }
     let (in_partner_tick, remotes, n) = {
         let st = state::lock();
         let (r, n) = st.remote_members(local_player_id(&st));
@@ -498,7 +523,10 @@ extern "C" fn zar_on_apply_battle_cmd(
         unsafe { std::mem::transmute(ORIG_APPLY_BATTLE_CMD.load(Ordering::Relaxed)) };
     let rel = ret_addr.saturating_sub(game::base());
 
-    if (rel == rva::RET_CMD_LOCAL_APPLY || rel == rva::RET_CMD_REMOTE_APPLY) && rbx_cmd_entry != 0 {
+    if (rel == rva::RET_CMD_LOCAL_APPLY || rel == rva::RET_CMD_REMOTE_APPLY)
+        && rbx_cmd_entry != 0
+        && !state::vanilla_session()
+    {
         // RBX = the batch entry being executed (0x14042146f); +9 = canonical player id.
         let cmd_pid = unsafe { *((rbx_cmd_entry + 9) as *const u8) };
         let my_id = {
@@ -549,6 +577,9 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
     let orig: FnLockstepReset =
         unsafe { std::mem::transmute(ORIG_LOCKSTEP_RESET.load(Ordering::Relaxed)) };
     unsafe { orig(ctx) };
+    if state::vanilla_session() {
+        return;
+    }
 
     let host = is_host();
     let (starting, cleared, hashes) = {
@@ -564,6 +595,15 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
             )
         });
         st.reset_battle(starting);
+        if starting {
+            // The battle-stall timeout (transport) counts from the battle start.
+            let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            for p in &mut st.peers {
+                if p.active {
+                    p.last_rx_ms = now;
+                }
+            }
+        }
         // Vanilla clears its ready bytes in the battle start (0x14036de08), not at battle end or
         // leave (the stage reset clears them too, see planning::detour_stage_reset).
         let cleared = starting && st.clear_ready_all();
@@ -592,7 +632,10 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
 #[unsafe(no_mangle)]
 extern "C" fn zar_on_battle_local_init(ctx: *mut c_void, ret_addr: usize) {
     let rel = ret_addr.saturating_sub(game::base());
-    if rel == rva::RET_BATTLE_LOCAL_INIT && unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } == 2 {
+    if rel == rva::RET_BATTLE_LOCAL_INIT
+        && unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } == 2
+        && !state::vanilla_session()
+    {
         let st = state::lock();
         let my_id = local_player_id(&st);
         if let Some(l) = st.pending_table.as_ref().and_then(|t| t.loadout_of(my_id)) {
@@ -649,7 +692,7 @@ unsafe extern "C" fn detour_hash_build(out: *mut u64) {
     // Canonical charges of every member, in player-id order.
     let mut members: [(u8, [u8; CHARGE_BYTES]); MAX_SUPPORTED_PLAYERS] = [(0, [0u8; CHARGE_BYTES]); MAX_SUPPORTED_PLAYERS];
     let mut n = 0usize;
-    if in_battle && coop {
+    if in_battle && coop && !state::vanilla_session() {
         let st = state::lock();
         if st.battle_active {
             let my_id = local_player_id(&st);
@@ -701,7 +744,12 @@ unsafe extern "C" fn detour_hash_build(out: *mut u64) {
 
 /// Detour for `sub_1404e4e80`, the battle command sort comparator: order by canonical player id
 /// (`+9`) then seq, the same on every machine (vanilla used the machine-relative side byte `+8`).
-unsafe extern "C" fn detour_cmd_less(a: *const CmdEntry, b: *const CmdEntry, _ctx: *mut c_void) -> bool {
+unsafe extern "C" fn detour_cmd_less(a: *const CmdEntry, b: *const CmdEntry, ctx: *mut c_void) -> bool {
+    if state::vanilla_session() {
+        let orig: unsafe extern "C" fn(*const CmdEntry, *const CmdEntry, *mut c_void) -> bool =
+            unsafe { std::mem::transmute(ORIG_CMD_LESS.load(Ordering::Relaxed)) };
+        return unsafe { orig(a, b, ctx) };
+    }
     let (a, b) = unsafe { (&*a, &*b) };
     if a.player != b.player {
         a.player < b.player

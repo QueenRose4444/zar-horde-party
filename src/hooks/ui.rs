@@ -42,8 +42,28 @@ pub unsafe fn restore_hud_peer_name() {
     }
 }
 
+/// Show `text` to the local player the way vanilla shows its co-op messages (menu status line, and
+/// "told the player" in the game's co-op log). `ctx` = the Odin context the calling hook received.
+pub unsafe fn tell_player(text: &str, ctx: *mut std::ffi::c_void) {
+    crate::mod_log!("Told the player: {text}");
+    if ctx.is_null() {
+        return;
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    let slice = OdinSlice { data: bytes.as_mut_ptr(), len: bytes.len() as isize };
+    type FnTell = unsafe extern "C" fn(*const OdinSlice<u8>, *mut std::ffi::c_void);
+    let f: FnTell = unsafe { std::mem::transmute(game::base() + rva::FN_TELL_PLAYER) };
+    // It copies the text with the context allocator before returning.
+    unsafe { f(&slice, ctx) };
+}
+
 /// Re-apply our formatted multi-player roster label after vanilla finishes updating `peer_name`.
+/// Not after the session ended inside the call (a Hello mismatch runs `coop_leave` from inside
+/// `coop_handle_msg`), so the old label never lands in the zeroed `g_coop` (T4-7b).
 pub unsafe fn reapply_hud_peer_name() {
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } == 0 || state::vanilla_session() {
+        return;
+    }
     let display = {
         let st = state::lock();
         if st.roster_display_buf.is_empty() {

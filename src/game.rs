@@ -164,6 +164,9 @@ pub mod rva {
     pub const FN_TICK_COOLDOWNS: usize = 0x1c6870;
     pub const FN_OWNER_ZONE_COLOR: usize = 0x218390;
     pub const FN_COOP_PING_SEND: usize = 0x077ea0;
+    /// `tell_player(text: ^string, ctx)`: logs "told the player: %s" and copies `text` into the menu
+    /// status line (0x140723028/30). Vanilla's co-op flashes go through it (e.g. 0x14000f405).
+    pub const FN_TELL_PLAYER: usize = 0x048d10;
     pub const FN_COOP_PAUSE_SYNC: usize = 0x357b00;
     pub const FN_COOP_SHARE_CHECK: usize = 0x403370;
     /// `sub_1400685e0`: vanilla lockstep reset (zeroes 0x733eb0..0x733f68). Called at battle start

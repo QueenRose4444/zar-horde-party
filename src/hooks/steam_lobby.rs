@@ -40,6 +40,7 @@ type FnCreateLobby = unsafe extern "C" fn(*mut c_void, i32, i32) -> u64;
 type FnGetNumLobbyMembers = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnGetLobbyMemberByIndex = unsafe extern "C" fn(*mut c_void, u64, i32) -> u64;
 type FnGetLobbyOwner = unsafe extern "C" fn(*mut c_void, u64) -> u64;
+type FnSetLobbyMemberLimit = unsafe extern "C" fn(*mut c_void, u64, i32) -> bool;
 type FnGetSteamID = unsafe extern "C" fn(*mut c_void) -> u64;
 type FnGetFriendPersonaName = unsafe extern "C" fn(*mut c_void, u64) -> *const i8;
 type FnGetPersonaName = unsafe extern "C" fn(*mut c_void) -> *const i8;
@@ -69,6 +70,7 @@ static ORIG_CLOSE_SESSION: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_NUM_MEMBERS: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_MEMBER_BY_INDEX: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_LOBBY_OWNER: AtomicUsize = AtomicUsize::new(0);
+static FN_SET_MEMBER_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_STEAM_ID: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_FRIEND_NAME: AtomicUsize = AtomicUsize::new(0);
 static FN_GET_PERSONA_NAME: AtomicUsize = AtomicUsize::new(0);
@@ -96,20 +98,14 @@ unsafe extern "C" fn detour_create_lobby(
     unsafe { orig(matchmaking, lobby_type, patched) }
 }
 
+/// Pass-through. The host used to allocate a guest slot here, but vanilla calls this for its first
+/// guest just before `link_close` (0x14000ea5f, then 0x14000eaf4), whose cleanup then closed the very
+/// session it had accepted, dropping that guest's Hello (T4-4 / I-08). Slots are now allocated when
+/// vanilla's link to that guest is up (`transport`) and by the lobby poll.
 unsafe extern "C" fn detour_accept_session(
     net_msgs: *mut c_void,
     identity: *const SteamNetworkingIdentity,
 ) -> bool {
-    let sid = unsafe { identity_get_steam_id64(identity) };
-    let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
-    if is_host && sid != 0 {
-        let mut st = state::lock();
-        if let Some((pid, is_new)) = st.find_or_alloc_steam_guest(sid) {
-            if is_new {
-                mod_log!("Steam AcceptSessionWithUser: registered guest slot {pid} (steam_id={sid})");
-            }
-        }
-    }
     let orig: FnAcceptSessionWithUser =
         unsafe { std::mem::transmute(ORIG_ACCEPT_SESSION.load(Ordering::Relaxed)) };
     unsafe { orig(net_msgs, identity) }
@@ -123,7 +119,7 @@ unsafe extern "C" fn detour_close_session(
 ) -> bool {
     let sid = unsafe { identity_get_steam_id64(identity) };
     let leaving = crate::hooks::transport::is_in_coop_leave();
-    if !leaving && sid != 0 {
+    if !leaving && sid != 0 && !state::vanilla_session() {
         let st = state::lock();
         let still_active = st.peers[1..].iter().any(|p| p.active && p.steam_id == sid);
         if still_active {
@@ -156,6 +152,7 @@ pub unsafe fn install() -> Result<usize, String> {
     resolve!(FN_GET_NUM_MEMBERS, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
     resolve!(FN_GET_MEMBER_BY_INDEX, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex");
     resolve!(FN_GET_LOBBY_OWNER, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
+    resolve!(FN_SET_MEMBER_LIMIT, "SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit");
     resolve!(FN_GET_STEAM_ID, "SteamAPI_ISteamUser_GetSteamID");
     resolve!(FN_GET_FRIEND_NAME, "SteamAPI_ISteamFriends_GetFriendPersonaName");
     resolve!(FN_GET_PERSONA_NAME, "SteamAPI_ISteamFriends_GetPersonaName");
@@ -210,11 +207,25 @@ pub unsafe fn install() -> Result<usize, String> {
     Ok(installed)
 }
 
+/// Same test vanilla makes at every Steam call site (e.g. 0x1400bbd2b): Steam up and the
+/// matchmaking, networking-messages and user interfaces present (T4-17).
 pub unsafe fn steam_ready() -> bool {
     let ok = unsafe { *game::ptr_at::<u8>(rva::STEAM_OK) == 1 };
     let mm = unsafe { !(*game::ptr_at::<*mut c_void>(rva::STEAM_MATCHMAKING)).is_null() };
     let nm = unsafe { !(*game::ptr_at::<*mut c_void>(rva::STEAM_NET_MESSAGES)).is_null() };
-    ok && mm && nm
+    let user = unsafe { !(*game::ptr_at::<*mut c_void>(rva::STEAM_USER)).is_null() };
+    ok && mm && nm && user
+}
+
+/// `ISteamMatchmaking::SetLobbyMemberLimit` (host only; caps who can still join).
+pub unsafe fn set_lobby_member_limit(lobby_id: u64, max_members: i32) -> bool {
+    let f = FN_SET_MEMBER_LIMIT.load(Ordering::Relaxed);
+    let mm = unsafe { *game::ptr_at::<*mut c_void>(rva::STEAM_MATCHMAKING) };
+    if f == 0 || mm.is_null() || lobby_id == 0 {
+        return false;
+    }
+    let func: FnSetLobbyMemberLimit = unsafe { std::mem::transmute(f) };
+    unsafe { func(mm, lobby_id, max_members) }
 }
 
 pub unsafe fn my_steam_id() -> u64 {

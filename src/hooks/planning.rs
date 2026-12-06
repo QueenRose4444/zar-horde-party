@@ -28,6 +28,9 @@ static ORIG_STAGE_CASH: AtomicUsize = AtomicUsize::new(0);
 /// every READY (see `transport::detour_link_send`), so the host's battle table always holds the
 /// loadout each guest readied with (B3). Battle stocks are never set from this message.
 pub unsafe fn broadcast_local_loadout() {
+    if state::vanilla_session() {
+        return;
+    }
     let local = unsafe { PlayerStockSnapshot::capture_local() };
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     let my_id = {
@@ -55,7 +58,10 @@ fn is_vanilla_half(x: f32) -> bool {
 /// Replaces vanilla's hardcoded `0.5f` 2-player split with our configurable N-player formula!
 unsafe extern "C" fn detour_calc_stage_money(a0: f32, a1: f32, ctx: *mut c_void) -> f32 {
     let phase = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) };
-    let (new_a0, new_a1) = if phase == 2 {
+    let (new_a0, new_a1) = if state::vanilla_session() {
+        // Plain 2P with an unmodded game: vanilla's own split on both machines.
+        (a0, a1)
+    } else if phase == 2 {
         let mut st = state::lock();
         let n = st.active_player_count();
         let grant = st.session_config.per_player_grant_share(n);
@@ -101,7 +107,7 @@ unsafe extern "C" fn detour_calc_stage_money(a0: f32, a1: f32, ctx: *mut c_void)
 unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
     let orig: FnStageCash = unsafe { std::mem::transmute(ORIG_STAGE_CASH.load(Ordering::Relaxed)) };
     let r = unsafe { orig(ctx) };
-    if unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 2 {
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 2 || state::vanilla_session() {
         return r;
     }
     let (grant, carry, n) = {
@@ -191,6 +197,17 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
     {
         let mut st = state::lock();
         st.current_msg_sender = sender_id;
+    }
+
+    if state::vanilla_session() {
+        // Plain 2P with an unmodded game: vanilla handles every message itself.
+        let orig_addr = ORIG_COOP_HANDLE_MSG.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let slice = OdinSlice { data: payload.as_mut_ptr(), len: payload.len() as isize };
+            let orig: FnCoopHandleMsg = unsafe { std::mem::transmute(orig_addr) };
+            unsafe { orig(&slice, ctx) };
+        }
+        return;
     }
 
     if crate::logger::verbose() && matches!(kind, vanilla_msg::PLAN | vanilla_msg::PLAN_EDIT) {
@@ -296,14 +313,11 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
             if is_host {
                 // Every frame from this guest before the BYE was relayed and dispatched already, so
                 // its sealed tick is final (B8).
-                let close_sock = unsafe { transport::host_handle_departure(sender_id, "sent Bye") };
+                unsafe { transport::host_handle_departure(sender_id, "sent Bye") };
                 let remaining = {
                     let st = state::lock();
                     st.peers[1..].iter().filter(|p| p.active).count()
                 };
-                if let Some(sock) = close_sock {
-                    unsafe { transport::close_socket(sock) };
-                }
                 mod_log!("Host received Bye from player {sender_id}; {remaining} guest(s) still connected.");
                 if remaining > 0 {
                     // Keep the session alive for the remaining players!
@@ -418,6 +432,9 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
 unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
     let orig: FnStageReset = unsafe { std::mem::transmute(ORIG_STAGE_RESET.load(Ordering::Relaxed)) };
     unsafe { orig(ctx) };
+    if state::vanilla_session() {
+        return;
+    }
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     if is_host {
         // Vanilla keeps the gift while the guest's took count goes to 0, so a retry would hand the
