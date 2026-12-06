@@ -624,7 +624,7 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
             return;
         }
         st.last_config_poll_ms = now_ms;
-        let ini_path = st.game_dir.join("zar_moreplayers.ini");
+        let ini_path = crate::paths::config_path(&st.game_dir);
         let mtime = std::fs::metadata(&ini_path).and_then(|m| m.modified()).ok();
         if mtime.is_some() && mtime != st.config_mtime {
             st.config_mtime = mtime;

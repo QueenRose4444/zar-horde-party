@@ -165,9 +165,10 @@ pub mod rva {
     // Steam interface pointers in .bss
     pub const STEAM_MATCHMAKING: usize = 0x6bc8b0;
     pub const STEAM_NET_MESSAGES: usize = 0x6bc8b8;
-    pub const STEAM_FRIENDS: usize = 0x6bc8c0;
+    // Verified 2026-12-06: sub_1401a1a30 stores SteamUser023 at 0x6bc8c0; ISteamFriends calls use 0x6bc908.
+    pub const STEAM_USER: usize = 0x6bc8c0;
     pub const STEAM_OK: usize = 0x6bc8f8;
-    pub const STEAM_USER: usize = 0x6bc908;
+    pub const STEAM_FRIENDS: usize = 0x6bc908;
 
     // Co-op globals (`g_coop`)
     pub const COOP_PHASE: usize = 0x733df8; // u8: 0=Off, 1=Waiting, 2=Active

@@ -11,8 +11,9 @@ pub fn init(game_dir: &Path, enabled: bool) {
         if !enabled {
             return Mutex::new(None);
         }
-        let log_dir = game_dir.join("logs");
+        let log_dir = crate::paths::logs_dir(game_dir);
         let _ = fs::create_dir_all(&log_dir);
+        crate::paths::prune_logs(game_dir);
         let pid = std::process::id();
         // Per-PID log file so multiple local instances (host + 2 guests) never clobber each other!
         let path = log_dir.join(format!("zar-more-players-{pid}.log"));

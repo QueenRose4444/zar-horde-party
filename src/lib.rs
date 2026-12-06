@@ -1,7 +1,9 @@
+pub mod build_check;
 pub mod config;
 pub mod game;
 pub mod hooks;
 pub mod logger;
+pub mod paths;
 pub mod protocol;
 pub mod proxy;
 pub mod state;
@@ -28,15 +30,18 @@ unsafe extern "system" {
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 
-fn get_exe_dir() -> PathBuf {
+fn exe_path() -> PathBuf {
     let mut buf = [0u16; 1024];
     let len = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) }
         as usize;
     if len == 0 {
-        return PathBuf::from(".");
+        return PathBuf::from("zombies-arent-real.exe");
     }
-    let s = String::from_utf16_lossy(&buf[..len]);
-    PathBuf::from(s)
+    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+}
+
+fn get_exe_dir() -> PathBuf {
+    exe_path()
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
@@ -45,6 +50,7 @@ fn get_exe_dir() -> PathBuf {
 unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
     let t0 = unsafe { GetTickCount64() };
     let game_dir = get_exe_dir();
+    paths::prepare(&game_dir);
     let cfg = config::ModConfig::load_or_create(&game_dir);
     logger::init(&game_dir, cfg.debug_log);
 
@@ -66,23 +72,51 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         cfg.ownership_mode
     );
 
+    let cfg_allow_unknown = cfg.allow_unknown_build;
     state::init(cfg, game_dir);
 
-    // Verify executable prologue signatures before installing hooks.
+    // 1. Only patch a game build whose addresses we verified (the game updates about weekly).
+    let exe_path = exe_path();
+    let known = match build_check::identify(&exe_path) {
+        build_check::Verdict::Known(k) => {
+            mod_log!("Game build {} recognised.", k.version);
+            true
+        }
+        build_check::Verdict::Unknown(sha) => {
+            mod_log!("Unknown game build (exe SHA-256 {sha}); this mod version was made for a different build.");
+            false
+        }
+        build_check::Verdict::Unreadable(e) => {
+            mod_log!("Could not read the game exe to identify the build: {e}");
+            false
+        }
+    };
+
+    // 2. Every patched function must still start with the bytes we expect.
     let mut all_ok = true;
     for spec in game::HOOK_SPECS {
-        let ok = unsafe { game::verify_prologue(spec) };
-        if !ok {
-            mod_log!(
-                "WARN: prologue mismatch for {} at RVA 0x{:x} (game update?)",
-                spec.name,
-                spec.rva
-            );
+        if !unsafe { game::verify_prologue(spec) } {
+            mod_log!("Prologue mismatch for {} at RVA 0x{:x}.", spec.name, spec.rva);
             all_ok = false;
         }
     }
     if all_ok {
         mod_log!("All {} binary prologue signatures verified OK.", game::HOOK_SPECS.len());
+    }
+
+    let allow_unknown = cfg_allow_unknown;
+    if !all_ok || (!known && !allow_unknown) {
+        mod_log!("Mod NOT installed: the game is running unmodified (solo and 2-player co-op work as normal).");
+        build_check::notify_player(
+            "Zombies Aren't Real has updated, and this version of the More Players mod was made for an \
+             older build, so it has switched itself off. The game runs normally (solo and 2-player co-op).\n\n\
+             Update the mod to play with 3 or more players."
+                .to_string(),
+        );
+        return 0;
+    }
+    if !known {
+        mod_log!("allow_unknown_build = true and every signature matches: installing on an unlisted build.");
     }
 
     match unsafe { hooks::install_all() } {

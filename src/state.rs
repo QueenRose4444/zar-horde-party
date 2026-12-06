@@ -112,7 +112,7 @@ pub struct ModState {
 impl ModState {
     pub fn new(config: ModConfig, game_dir: PathBuf) -> Self {
         let peers = std::array::from_fn(|i| PeerSlot::empty(i as u8));
-        let config_mtime = std::fs::metadata(game_dir.join("zar_moreplayers.ini"))
+        let config_mtime = std::fs::metadata(crate::paths::config_path(&game_dir))
             .and_then(|m| m.modified())
             .ok();
         Self {

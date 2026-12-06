@@ -54,6 +54,7 @@ pub struct ModConfig {
     pub money_multiplier: f32,
     pub ownership_mode: OwnershipMode,
     pub debug_log: bool,
+    pub allow_unknown_build: bool,
     pub player_colors: [Rgb; MAX_SUPPORTED_PLAYERS],
 }
 
@@ -67,6 +68,7 @@ impl Default for ModConfig {
             money_multiplier: 1.0,
             ownership_mode: OwnershipMode::PerPlayer,
             debug_log: true,
+            allow_unknown_build: false,
             player_colors: [
                 Rgb::new(70, 170, 255),  // P1 Host: Blue (vanilla)
                 Rgb::new(255, 140, 40),  // P2 Guest 1: Orange (vanilla)
@@ -81,8 +83,8 @@ impl Default for ModConfig {
     }
 }
 
-pub const DEFAULT_CONFIG_INI: &str = r#"# Zombies Aren't Real -- More Players Co-op Mod (zar_moreplayers.ini)
-# Drop winhttp.dll (and optionally this file) into the game folder.
+pub const DEFAULT_CONFIG_INI: &str = r#"# Zombies Aren't Real -- More Players Co-op Mod (mods/configs/zar-more-players.ini)
+# winhttp.dll goes beside zombies-arent-real.exe; this file lives in mods/configs/ (created on first launch).
 # Remove winhttp.dll at any time to return to 100% vanilla with no save impact.
 # Host settings automatically sync to all connected guests.
 
@@ -126,8 +128,13 @@ p7 = 255 110 180
 p8 = 255 95 95
 
 [debug]
-# Write diagnostic log to logs/zar-more-players.log
+# Write a diagnostic log to mods/logs/zar-more-players-<pid>.log (the newest 10 are kept)
 debug_log = true
+
+[advanced]
+# The mod only patches game builds it was made for. After a game update it stays off until it is
+# updated. true = try anyway on an unknown build if every code signature still matches (at your own risk).
+allow_unknown_build = false
 "#;
 
 impl ModConfig {
@@ -156,7 +163,7 @@ impl ModConfig {
     }
 
     pub fn load_or_create(game_dir: &Path) -> Self {
-        let path: PathBuf = game_dir.join("zar_moreplayers.ini");
+        let path: PathBuf = crate::paths::config_path(game_dir);
         if !path.exists() {
             let _ = fs::write(&path, DEFAULT_CONFIG_INI);
             return Self::default();
@@ -217,6 +224,9 @@ impl ModConfig {
                     if let Ok(f) = val.parse::<f32>() {
                         cfg.money_multiplier = f.clamp(0.05, 10.0);
                     }
+                }
+                ("advanced", "allow_unknown_build") => {
+                    cfg.allow_unknown_build = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
                 ("debug", "debug_log") => {
                     cfg.debug_log = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
