@@ -607,6 +607,11 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
         // Vanilla clears its ready bytes in the battle start (0x14036de08), not at battle end or
         // leave (the stage reset clears them too, see planning::detour_stage_reset).
         let cleared = starting && st.clear_ready_all();
+        if starting {
+            // The stage cash worked out for the battle start is not a new stage's money
+            // (planning::money_rescale_tick).
+            st.stage_cash_n = None;
+        }
         if cleared && host {
             st.roster_dirty = true;
         }

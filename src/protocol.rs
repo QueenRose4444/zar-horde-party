@@ -1,7 +1,7 @@
 //! Pure-Rust wire protocol framing, mod control messages, and multi-player lockstep math.
 //! Fully unit-tested with `cargo test`.
 
-use crate::config::{ModConfig, MoneyMode, MoneyRescale, OwnershipMode};
+use crate::config::{CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode};
 
 /// Magic 2-byte prefix for mod-framed packets: `'Z', 'M'` (0x5A, 0x4D).
 /// Vanilla Zombies Aren't Real packets always begin with Msg_Kind `0x01..=0x19`,
@@ -115,6 +115,9 @@ pub struct AssignSlotMsg {
     pub ownership_mode: OwnershipMode,
     /// Byte 18 (added in 0.1.2; older hosts omit it: recompute).
     pub money_rescale: MoneyRescale,
+    /// Byte 19 (added in 0.1.2; older hosts omit it: vanilla_half), so every machine scales the
+    /// carried money alike; re-sent with the rest on a host hot-reload.
+    pub carry_share: CarryShare,
 }
 
 impl AssignSlotMsg {
@@ -129,6 +132,7 @@ impl AssignSlotMsg {
             money_multiplier: cfg.money_multiplier,
             ownership_mode: cfg.ownership_mode,
             money_rescale: cfg.money_rescale,
+            carry_share: cfg.carry_share,
         }
     }
 
@@ -153,6 +157,11 @@ impl AssignSlotMsg {
         out.push(match self.money_rescale {
             MoneyRescale::Recompute => 0,
             MoneyRescale::Keep => 1,
+        });
+        out.push(match self.carry_share {
+            CarryShare::VanillaHalf => 0,
+            CarryShare::OneOverN => 1,
+            CarryShare::KeepAll => 2,
         });
         out
     }
@@ -181,6 +190,11 @@ impl AssignSlotMsg {
             Some(1) => MoneyRescale::Keep,
             _ => MoneyRescale::Recompute,
         };
+        let carry_share = match data.get(19) {
+            Some(1) => CarryShare::OneOverN,
+            Some(2) => CarryShare::KeepAll,
+            _ => CarryShare::VanillaHalf,
+        };
         Some(Self {
             proto_version: data[1],
             your_player_id: data[2],
@@ -191,6 +205,7 @@ impl AssignSlotMsg {
             money_multiplier,
             ownership_mode,
             money_rescale,
+            carry_share,
         })
     }
 }
@@ -423,6 +438,11 @@ mod tests {
         let keep = ModConfig { money_rescale: MoneyRescale::Keep, ..ModConfig::default() };
         let k = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &keep).encode()).unwrap();
         assert_eq!(k.money_rescale, MoneyRescale::Keep);
+        // Review finding 13: the carry share reaches the guests too (19-byte hosts: vanilla half).
+        let one = ModConfig { carry_share: CarryShare::OneOverN, ..ModConfig::default() };
+        let c = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &one).encode()).unwrap();
+        assert_eq!(c.carry_share, CarryShare::OneOverN);
+        assert_eq!(AssignSlotMsg::decode(&enc[..19]).unwrap().carry_share, CarryShare::VanillaHalf);
     }
 
     #[test]

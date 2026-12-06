@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use crate::config::{ModConfig, MAX_SUPPORTED_PLAYERS};
 use crate::game::{PlayerStockSnapshot, LOADOUT_BYTES};
 use crate::hashbook::HashBook;
-use crate::plan::{OwnerBook, PlannerSlot, Transfer};
+use crate::plan::{OwnerBook, PlannerSlot, SaleBase, Transfer};
 use crate::protocol::{BattleTable, RosterEntry};
 use std::collections::VecDeque;
 
@@ -18,6 +18,30 @@ pub struct HostTickSnap {
     pub rgift: f32,
     pub reprice: f32,
     pub owned: Vec<String>,
+}
+
+/// Host: one guest's edit batch handed to vanilla. It stays open until vanilla's edit queue is
+/// empty again: the coop tick can return before its edit branch while the host's UI is busy
+/// (0x1403992f5..0x14039931c), and then nothing of the batch was processed yet (review finding 1).
+#[derive(Debug, Clone)]
+pub struct PlanBatch {
+    pub sender: u8,
+    /// The owned list the batch's changes are measured from (moved past the host's own planning
+    /// tick when that runs first, review finding 4).
+    pub before: Vec<String>,
+    /// Lines the edits fed to vanilla add and remove. Vanilla's board holds them before its edit
+    /// branch runs, so a host planning tick in between sees them; they are not the host's change.
+    pub adds: Vec<String>,
+    pub removes: Vec<String>,
+    /// Money moves, applied for the edits vanilla accepts.
+    pub transfers: Vec<Transfer>,
+    /// Edits the host refused itself (never fed to vanilla).
+    pub mod_refused: Vec<u32>,
+    /// The sender's balance before each edit (seq order) and after the last one.
+    pub edit_bases: Vec<(u32, SaleBase)>,
+    pub last: SaleBase,
+    /// Coop ticks it has waited for vanilla (for the log).
+    pub waited: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -183,10 +207,14 @@ pub struct ModState {
     pub plan_edits: VecDeque<(u8, Vec<u8>)>,
     /// Guest whose values are in vanilla's partner slots right now.
     pub plan_resident: Option<u8>,
-    /// Guest whose batch vanilla is processing (inside the coop tick).
-    pub plan_processing: Option<u8>,
-    /// Money moves decided for the batch being processed (applied when the edit is accepted).
-    pub plan_transfers: Vec<Transfer>,
+    /// The guest batch vanilla is processing (see `PlanBatch`).
+    pub plan_batch: Option<PlanBatch>,
+    /// A battle start was put off while guest edits were pending; try again when they are done.
+    pub start_deferred: bool,
+    /// Host: each guest's (and `ORPHAN`'s / unknown builders') unit value at the last reprice
+    /// check, and the per-builder split of the last reprice vanilla charged (review finding 6).
+    pub reprice_base: Vec<(u8, f32)>,
+    pub reprice_split: Option<Vec<(u8, f32)>>,
     /// Who built each guest-side board line.
     pub owners: OwnerBook,
     /// Set while the host's own planning tick runs (see `HostTickSnap`).
@@ -195,6 +223,10 @@ pub struct ModState {
     // ---- Money scaling across player-count changes (T2-09, T2-10), every machine ----
     /// Player count the current stage money was granted for (None = take the next tick's count).
     pub money_n: Option<usize>,
+    /// Player count of the last stage cash vanilla worked out (`detour_stage_cash`), until the
+    /// next rescale check decides whether the money is that cash (review finding 12, see
+    /// `planning::money_rescale_tick`).
+    pub stage_cash_n: Option<usize>,
     /// (grant share, carry share) of the last co-op money calculation. Kept across `reset_session`:
     /// vanilla removes the old co-op share after leaving co-op (T2-10).
     pub last_coop_shares: Option<(f32, f32)>,
@@ -257,11 +289,14 @@ impl ModState {
             planners: std::array::from_fn(|_| PlannerSlot::default()),
             plan_edits: VecDeque::new(),
             plan_resident: None,
-            plan_processing: None,
-            plan_transfers: Vec::new(),
+            plan_batch: None,
+            start_deferred: false,
+            reprice_base: Vec::new(),
+            reprice_split: None,
             owners: OwnerBook::default(),
             host_tick_snap: None,
             money_n: None,
+            stage_cash_n: None,
             last_coop_shares: None,
             logged_share_skip: false,
             host_modded: None,
@@ -294,6 +329,7 @@ impl ModState {
         self.roster_dirty = false;
         self.reset_planning();
         self.money_n = None;
+        self.stage_cash_n = None;
         self.host_modded = None;
         self.departed_sids.clear();
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
@@ -310,8 +346,10 @@ impl ModState {
         }
         self.plan_edits.clear();
         self.plan_resident = None;
-        self.plan_processing = None;
-        self.plan_transfers.clear();
+        self.plan_batch = None;
+        self.start_deferred = false;
+        self.reprice_base.clear();
+        self.reprice_split = None;
         self.owners.clear();
         self.host_tick_snap = None;
         self.logged_share_skip = false;
@@ -324,8 +362,13 @@ impl ModState {
             p.stage_reset();
         }
         self.plan_edits.clear();
-        self.plan_transfers.clear();
-        self.money_n = None;
+        // Vanilla emptied its edit queue: a batch still open there is gone (its money moves too).
+        self.plan_batch = None;
+        self.start_deferred = false;
+        self.reprice_base.clear();
+        self.reprice_split = None;
+        // `money_n` stays: a retry puts back the battle's starting money, which vanilla's delta
+        // path kept in step with every rescale (planning::money_rescale_tick).
         self.logged_share_skip = false;
     }
 
@@ -343,6 +386,9 @@ impl ModState {
             // Its live values are discarded; the next guest made resident overwrites them.
             self.plan_resident = None;
         }
+        // The guests left may all be ready now (or one who was not is gone): the coop tick asks
+        // vanilla's battle start again (review finding 10).
+        self.start_deferred = true;
     }
 
     /// Active guests (not the host), in player-id order.

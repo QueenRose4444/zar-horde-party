@@ -116,6 +116,9 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
         let g = st.session_config.per_player_grant_share(n);
         let c = st.session_config.per_player_carry_share(n);
         st.last_coop_shares = Some((g, c));
+        // The money may become this cash, for `n` players (review finding 12); a retry calls this
+        // too but then puts the battle's starting money back (money_rescale_tick decides).
+        st.stage_cash_n = Some(n);
         (g, c, n)
     };
     let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
@@ -133,8 +136,27 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
 /// Every machine, every coop tick: when the player count changes during planning, rescale this
 /// player's stage money to the new count through vanilla's own delta path (`sub_1401e7600`, which
 /// also updates the stage totals), so the team total matches the formula (T2-09).
+///
+/// Not in battle: a player who leaves or joins in battle is rescaled for once the battle is over
+/// (review finding 12). Through vanilla's delta path, so the battle's starting money (`0x723940`)
+/// moves too, and a retry (`sub_14023e780`, money set from `0x723940` after its own stage-cash
+/// call) gets the money for the players there. A new stage's cash is worked out for the players
+/// then (`detour_stage_cash`), so the count is taken from it, not rescaled again.
 pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
-    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0 {
+        return;
+    }
+    {
+        let mut st = state::lock();
+        if let Some(n_cash) = st.stage_cash_n.take() {
+            let money = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+            let start = unsafe { *game::ptr_at::<f32>(rva::BATTLE_START_MONEY) };
+            // A retry's money is the battle's starting money, for `money_n` players already.
+            if money != start || st.money_n.is_none() {
+                st.money_n = Some(n_cash);
+            }
+        }
+    }
     let (n_now, prev, mode, cfg) = {
         let st = state::lock();
         (st.active_player_count(), st.money_n, st.session_config.money_rescale, st.session_config.clone())
@@ -143,7 +165,7 @@ pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
         state::lock().money_n = Some(n_now);
         return;
     };
-    if n_old == n_now || in_battle {
+    if n_old == n_now {
         return;
     }
     if mode == crate::config::MoneyRescale::Recompute {
@@ -156,9 +178,23 @@ pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
             unsafe { std::mem::transmute(ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed)) };
         let old = unsafe { calc(cfg.per_player_grant_share(n_old), a1_old, ctx) };
         let before = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        // What each guest's own rescale adds (guests pass carry 1.0 both times, so the carry
+        // term cancels and only the grant share changes).
+        let guest_delta = unsafe {
+            calc(cfg.per_player_grant_share(n_now), 1.0, ctx) - calc(cfg.per_player_grant_share(n_old), 1.0, ctx)
+        };
         let delta: FnMoneyDelta = unsafe { std::mem::transmute(game::base() + rva::FN_MONEY_DELTA) };
         unsafe { delta(old, ctx) };
         let after = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        let local_delta = unsafe { calc(cfg.per_player_grant_share(n_now), a1_old, ctx) } - old;
+        if after == before && local_delta != 0.0 {
+            // Vanilla's delta path works only while planning (sub_1401e7600 checks the game
+            // state): not yet, try again next tick.
+            return;
+        }
+        if side == 0 {
+            unsafe { crate::hooks::plan_host::guests_cash_moved(guest_delta) };
+        }
         mod_log!(
             "Player count {n_old} -> {n_now} during planning: stage money rescaled ({:.3} -> {:.3} of the grant), cash {before} -> {after}.",
             cfg.per_player_grant_share(n_old),
@@ -436,14 +472,13 @@ unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
         return;
     }
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
-    if is_host {
-        // Vanilla keeps the gift while the guest's took count goes to 0, so a retry would hand the
-        // same gift out again (see PlannerSlot::stage_reset); the resident guest's live copy too.
-        unsafe {
-            *game::ptr_at::<f32>(rva::COOP_GIFT) = 0.0;
-            *game::ptr_at::<f32>(rva::COOP_RGIFT) = 0.0;
-            *game::ptr_at::<f32>(rva::COOP_PARTNER_GTOOK) = 0.0;
-        }
+    // Vanilla keeps the gift while the receiver's took count goes to 0, so a retry would hand the
+    // same gift out again (see PlannerSlot::stage_reset): the host's resident copy, and a guest's
+    // own gift from REFUND ALL (review finding 11).
+    unsafe {
+        *game::ptr_at::<f32>(rva::COOP_GIFT) = 0.0;
+        *game::ptr_at::<f32>(rva::COOP_RGIFT) = 0.0;
+        *game::ptr_at::<f32>(rva::COOP_PARTNER_GTOOK) = 0.0;
     }
     let mut st = state::lock();
     st.stage_reset_planning();

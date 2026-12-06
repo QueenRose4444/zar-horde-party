@@ -197,6 +197,18 @@ pub mod rva {
     /// `calc_stage_money` that reads the share table (0.5 in co-op) itself, so the calc detour never
     /// sees it; every stage start in co-op set the cash with vanilla's 0.5 split.
     pub const FN_STAGE_CASH: usize = 0x212680;
+    /// `sub_1403ed700(bool charge, ctx) -> f32` (host): value of every non-host unit minus its value
+    /// at the last call (kept in 0x734310); returned only when `charge`. The local tick adds it to
+    /// the reprice (0x73431c).
+    pub const FN_REPRICE_CALC: usize = 0x3ed700;
+    /// `sub_140358880(ctx) -> f64`: value of this machine's own units (in co-op: units not matched
+    /// by the partner unit index, `sub_1403c7fb0`).
+    pub const FN_OWN_UNITS_VALUE: usize = 0x358880;
+    /// `sub_1403bcc80(ctx)`: rebuilds the partner unit index (0x7341d0, 12-byte entries) and the
+    /// partner zone/wall lists (0x7341f8, 0x734220) from the owned list 0x7341a8/0x7341b0.
+    pub const FN_PARTNER_INDEX: usize = 0x3bcc80;
+    /// Partner unit index length (i64).
+    pub const PARTNER_INDEX_LEN: usize = 0x7341d8;
 
     // Return addresses inside callers of swap_partner_stock & apply_battle_cmd
     pub const RET_BATTLE_START_SWAP_IN: usize = 0x36e7ef;
@@ -251,6 +263,11 @@ pub mod rva {
     pub const COOP_PEER_CONNECTED: usize = 0x733f68; // u8
     pub const COOP_PEER_NAME: usize = 0x733f70; // OdinSlice<u8>
     pub const COOP_IN_BATTLE: usize = 0x733f80; // u8
+    /// The money the battle started with. Vanilla's retry (`sub_14023e780`) sets the money from it
+    /// after its own stage-cash call; its delta path (`sub_1401e7600`) keeps it in step.
+    pub const BATTLE_START_MONEY: usize = 0x723940; // f32
+    /// This machine's own READY / start pressed; vanilla's host start needs it (`0x140363e80`).
+    pub const COOP_LOCAL_READY: usize = 0x733f81; // u8
     pub const COOP_PEER_READY: usize = 0x733f82; // u8
     pub const COOP_TICK: usize = 0x733f88; // i64
     pub const COOP_MENU_PAUSED: usize = 0x734050; // [u8; 2]
@@ -276,6 +293,8 @@ pub mod rva {
     /// Host: guest cash mirror (f32) + "known" flag; `gmoney` source at battle start.
     pub const GUEST_CASH_MIRROR: usize = 0x7342e0; // f32
     pub const GUEST_CASH_KNOWN: usize = 0x7342e4; // u8
+    /// Guest: the host's cash (0x7342f0) is known (REFUND ALL's evening-out reads it on a guest).
+    pub const HOST_CASH_KNOWN_ON_GUEST: usize = 0x734578; // u8
     /// Cumulative refunds owed to the partner (`gift`), and how much of the partner's gift was taken.
     pub const COOP_GIFT: usize = 0x7342f4; // f32
     pub const COOP_GTOOK: usize = 0x7342f8; // f32
@@ -508,6 +527,24 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "settings_hash",
         rva: rva::FN_SETTINGS_HASH,
         prologue: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0x68, 0x07, 0x00, 0x00, 0x48, 0xBF, 0xCD, 0x8C, 0x55, 0xED],
+    },
+    HookSpec {
+        name: "reprice_calc",
+        rva: rva::FN_REPRICE_CALC,
+        prologue: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x66, 0x0F, 0x29, 0x74, 0x24, 0x60, 0x0F, 0x57, 0xC0],
+    },
+    HookSpec {
+        name: "own_units_value",
+        rva: rva::FN_OWN_UNITS_VALUE,
+        prologue: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x66, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x89, 0xCE],
+    },
+    HookSpec {
+        name: "partner_index",
+        rva: rva::FN_PARTNER_INDEX,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68,
+            0x0F, 0x29, 0x74, 0x24, 0x50, 0x48, 0x89, 0xCE, 0x80, 0x3D,
+        ],
     },
     HookSpec {
         name: "money_delta",

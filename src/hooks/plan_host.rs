@@ -17,24 +17,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use minhook::MinHook;
 
 use crate::config::OwnershipMode;
-use crate::game::{self, rva, OdinDynArray, LOADOUT_BYTES};
+use crate::game::{self, rva, OdinDynArray, OdinSlice, LOADOUT_BYTES};
 use crate::hooks::{planning, transport};
 use crate::mod_log;
-use crate::plan::{self, PlanMsg, PlannerSlot, RecipientVals, StartMsg};
+use crate::plan::{self, EditDecision, PlanMsg, PlannerSlot, RecipientVals, SaleBase, StartMsg, Transfer, HOST, ORPHAN};
 use crate::protocol::BattleTable;
-use crate::state::{self, HostTickSnap, ModState};
+use crate::state::{self, HostTickSnap, ModState, PlanBatch};
 
 type FnCoopTick = unsafe extern "C" fn(f32, *mut c_void);
 type FnLocalTick = unsafe extern "C" fn(u8, *mut c_void);
 type FnCtxOnly = unsafe extern "C" fn(*mut c_void);
 type FnShareCheck = unsafe extern "C" fn(u8, *mut c_void);
 type FnSettingsHash = unsafe extern "C" fn() -> u64;
+type FnRepriceCalc = unsafe extern "C" fn(u8, *mut c_void) -> f32;
+type FnOwnUnitsValue = unsafe extern "C" fn(*mut c_void) -> f64;
 
 static ORIG_COOP_TICK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCAL_TICK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HOST_START: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHARE_CHECK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REFUND_ALL: AtomicUsize = AtomicUsize::new(0);
+static ORIG_REPRICE_CALC: AtomicUsize = AtomicUsize::new(0);
+
+/// Owner key for owned-list lines whose builder is not known (a restored save, a cut of two
+/// builders' lines), used only when splitting a reprice.
+const UNKNOWN_OWNER: u8 = 0xFE;
 
 fn is_host() -> bool {
     unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 }
@@ -175,6 +182,25 @@ unsafe fn add_to(st: &mut ModState, pid: u8, field: Field, delta: f32) {
     }
 }
 
+/// Host: every guest's cash just moved by `delta` without an edit (a planning rescale on a join or
+/// leave, which each guest applies itself): keep the cash mirror (battle-start `gmoney`, the
+/// minimum-cash check) and the sale base in step until the guest's next edit reports it.
+pub unsafe fn guests_cash_moved(delta: f32) {
+    let mut st = state::lock();
+    for g in st.active_guests() {
+        if st.plan_resident == Some(g) {
+            if unsafe { rd::<u8>(rva::GUEST_CASH_KNOWN) } != 0 {
+                unsafe { wr(rva::GUEST_CASH_MIRROR, rd::<f32>(rva::GUEST_CASH_MIRROR) + delta) };
+            }
+        } else if st.planners[g as usize].cash_known {
+            st.planners[g as usize].cash += delta;
+        }
+        if let Some(b) = st.planners[g as usize].sale_base.as_mut() {
+            *b += delta;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- edits
 
 /// Host: hold a guest's PLAN_EDIT back; vanilla gets one sender's batch per coop tick.
@@ -192,11 +218,16 @@ pub fn on_plan_want(sender: u8) {
     }
 }
 
-/// Take the oldest sender's queued edits (in order), unless vanilla still has a batch pending.
-unsafe fn take_batch(st: &mut ModState) -> Option<(u8, Vec<Vec<u8>>)> {
+/// Vanilla's edit queue (0x734128) is empty and no edits are flagged pending (0x7345a8).
+unsafe fn vanilla_queue_drained() -> bool {
     let queued = unsafe { (*game::ptr_at::<OdinDynArray<u8>>(rva::EDIT_QUEUE)).len };
     let pending = unsafe { rd::<u8>(rva::COOP_EDITS_PENDING) } != 0;
-    if queued > 0 || pending {
+    queued <= 0 && !pending
+}
+
+/// Take the oldest sender's queued edits (in order), unless a batch is still open.
+unsafe fn take_batch(st: &mut ModState) -> Option<(u8, Vec<Vec<u8>>)> {
+    if st.plan_batch.is_some() || !unsafe { vanilla_queue_drained() } {
         return None;
     }
     let sender = st.plan_edits.front()?.0;
@@ -213,64 +244,133 @@ unsafe fn take_batch(st: &mut ModState) -> Option<(u8, Vec<Vec<u8>>)> {
     Some((sender, out))
 }
 
-/// Work out each edit's money moves (and strip `owed` that belongs to another guest).
-fn preprocess_batch(st: &mut ModState, sender: u8, edits: &mut [Vec<u8>], cash: Option<f32>) {
-    let shared = shared(st);
-    let mut running = cash;
-    st.plan_transfers.clear();
-    for e in edits.iter_mut() {
-        let Some(mut m) = PlanMsg::decode(e) else { continue };
-        let text = m.text_str();
-        let info = plan::parse_edit_text(&text);
-        let (t, strip) = plan::plan_transfer(m.a, sender, &info, &st.owners, running, shared);
-        if strip {
-            m.text = plan::strip_owed(&text).into_bytes();
-            *e = m.encode();
-        }
-        if let Some(t) = t {
-            mod_log!("Plan: edit #{} from player {sender} moves money: {:?}", m.a, t);
-            st.plan_transfers.push(t);
-        }
-        if info.money.is_some() {
-            running = info.money;
-        }
-    }
+/// A batch after the host looked at it: what vanilla gets, and what the host decided itself.
+struct PreBatch {
+    fed: Vec<Vec<u8>>,
+    /// Lines the fed edits add and remove.
+    adds: Vec<String>,
+    removes: Vec<String>,
+    transfers: Vec<Transfer>,
+    mod_refused: Vec<u32>,
+    edit_bases: Vec<(u32, SaleBase)>,
+    last: SaleBase,
 }
 
-/// After vanilla processed `sender`'s batch: record ownership, refused seqs and money moves.
-unsafe fn finish_batch(st: &mut ModState, sender: u8, before: &[String]) {
-    let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    let removed = st.owners.apply_change(before, &after, sender);
-    let refused = unsafe { live_refused() };
-    unsafe { clear_live_refused() };
-    st.planners[sender as usize].add_refused(&refused);
-    let transfers = std::mem::take(&mut st.plan_transfers);
-    let mut moved = false;
-    for t in transfers {
-        if refused.contains(&t.seq) {
-            mod_log!("Plan: edit #{} from player {sender} was refused; its money move is dropped.", t.seq);
+/// Work out each edit's money moves (owed redirect, shared-mode sale) and refuse the edits whose
+/// money cannot be told apart (T2-11, T2-16, review finding 7).
+fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>) -> PreBatch {
+    let shared = shared(st);
+    let slot = &st.planners[sender as usize];
+    let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
+    let mut out = PreBatch {
+        fed: Vec::new(),
+        adds: Vec::new(),
+        removes: Vec::new(),
+        transfers: Vec::new(),
+        mod_refused: Vec::new(),
+        edit_bases: Vec::new(),
+        last: base,
+    };
+    for e in edits {
+        let Some(mut m) = PlanMsg::decode(&e) else {
+            out.fed.push(e);
             continue;
+        };
+        let text = m.text_str();
+        let info = plan::parse_edit_text(&text);
+        out.edit_bases.push((m.a, base));
+        let decision = plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared);
+        if !matches!(decision, EditDecision::Refuse(_)) {
+            out.adds.extend(info.added.iter().cloned());
+            out.removes.extend(info.removed.iter().cloned());
         }
-        if let Some((p, amt)) = t.charge {
+        match decision {
+            EditDecision::Plain => out.fed.push(e),
+            EditDecision::Move { transfer, text } => {
+                mod_log!("Plan: edit #{} from player {sender} moves money: {:?}", m.a, transfer);
+                out.transfers.push(transfer);
+                match text {
+                    Some(t) => {
+                        m.text = t.into_bytes();
+                        out.fed.push(m.encode());
+                    }
+                    None => out.fed.push(e),
+                }
+            }
+            EditDecision::Refuse(why) => {
+                mod_log!("Plan: edit #{} from player {sender} refused by the host: {why}.", m.a);
+                out.mod_refused.push(m.a);
+            }
+        }
+        // The guest applied this edit before it heard back, so its next edit's money includes it.
+        base = SaleBase::after(&info);
+    }
+    out.last = base;
+    out
+}
+
+/// After vanilla processed `b`'s edits: record ownership, refused seqs and money moves.
+unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
+    let sender = b.sender;
+    let active = st.peers.get(sender as usize).is_some_and(|p| p.active);
+    let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let removed = st.owners.apply_change(&b.before, &after, if active { sender } else { ORPHAN });
+    // The batch's Plan showed its new lines as the sender's (owners_for_plans); if one went to
+    // another builder (a moved or cut line keeps its builder), send the Plan again.
+    let reowned = after.iter().any(|l| !b.before.contains(l) && st.owners.get(l) != Some(sender));
+    let mut refused = unsafe { live_refused() };
+    unsafe { clear_live_refused() };
+    for s in &b.mod_refused {
+        if !refused.contains(s) {
+            refused.push(*s);
+        }
+    }
+    // Vanilla advanced its ack only over the edits it saw; the host-refused ones count as answered.
+    if let Some(&m) = b.mod_refused.iter().max() {
+        if st.plan_resident == Some(sender) {
+            unsafe { wr::<u32>(rva::COOP_ACK_EDIT, rd::<u32>(rva::COOP_ACK_EDIT).max(m)) };
+        } else {
+            st.planners[sender as usize].ack = st.planners[sender as usize].ack.max(m);
+        }
+    }
+    if active {
+        let slot = &mut st.planners[sender as usize];
+        slot.add_refused(&refused);
+        // The guest undoes a refused edit after it may have sent later ones (review finding 7c).
+        let bal = plan::balance_after_batch(&b.edit_bases, b.last, &refused);
+        slot.sale_base = bal.money;
+        slot.seen_gtook = bal.gtook;
+        slot.seen_rtook = bal.rtook;
+    }
+    let (ok, dropped) = plan::accepted_transfers(b.transfers, &refused);
+    for t in &dropped {
+        mod_log!("Plan: edit #{} from player {sender} was refused; its money move is dropped.", t.seq);
+    }
+    let moved = !ok.is_empty();
+    let guests = st.active_guests();
+    for t in ok {
+        if let Some((p, amt)) = t.charge
+            && guests.contains(&p)
+        {
             unsafe { add_to(st, p, Field::Reprice, amt) };
         }
         for (o, amt) in t.credit {
-            if st.peers.get(o as usize).is_some_and(|p| p.active) {
+            if o != HOST && guests.contains(&o) {
                 unsafe { add_to(st, o, Field::Gift, amt) };
             }
         }
-        moved = true;
     }
-    if moved {
+    if moved || reowned || !b.mod_refused.is_empty() {
         // The Plan for this batch is already out: send a fresh one with the new gift/reprice.
         unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
     }
-    if !refused.is_empty() || !removed.is_empty() || before.len() != after.len() {
+    if !refused.is_empty() || !removed.is_empty() || b.before.len() != after.len() || b.waited > 0 {
         mod_log!(
-            "Plan: batch from player {sender} done: ack {}, refused {:?}, owned lines {} -> {}, removed {:?}; player {sender} owns {}.",
+            "Plan: batch from player {sender} done{}: ack {}, refused {:?}, owned lines {} -> {}, removed {:?}; player {sender} owns {}.",
+            if b.waited > 0 { format!(" after waiting {} coop ticks", b.waited) } else { String::new() },
             unsafe { rd::<u32>(rva::COOP_ACK_EDIT) },
             refused,
-            before.len(),
+            b.before.len(),
             after.len(),
             removed.iter().map(|(l, o)| (plan::line_kind(l).to_string(), *o)).collect::<Vec<_>>(),
             st.owners.lines_of(sender).len()
@@ -287,13 +387,30 @@ unsafe fn feed_edit(sender: u8, mut payload: Vec<u8>, ctx: *mut c_void) {
 // ---------------------------------------------------------------- the host's own planning tick
 
 /// Attribute what the host's own planning tick added to the resident's gift/rgift/reprice: refunds
-/// of guest builds the host's edit removed go to those builds' owners (T2-11).
+/// of guest builds the host's edit removed go to those builds' owners (T2-11), the reprice of guest
+/// units goes to each unit's owner (review finding 6).
 unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
     let (gift, rgift, reprice) = unsafe {
         (rd::<f32>(rva::COOP_GIFT), rd::<f32>(rva::COOP_RGIFT), rd::<f32>(rva::COOP_REPRICE))
     };
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    let removed = st.owners.apply_change(&snap.owned, &after, 0);
+    // With a guest batch open, the re-derived owned list can already show the batch's queued
+    // edits (vanilla's board holds them before its edit branch runs; seen live: a batch kept
+    // waiting by the host's zone drawing ended with its zone owned by nobody). Keep those out of
+    // the host's change, and measure the batch from the list after the host's change (review
+    // finding 4). Host ticks can run several times while a batch waits.
+    let (host_before, host_after) = match st.plan_batch.as_ref() {
+        Some(b) => plan::host_change_lists(&snap.owned, &after, &b.adds, &b.removes),
+        None => (snap.owned.clone(), after),
+    };
+    let removed = st.owners.apply_change(&host_before, &host_after, HOST);
+    if let Some(old) = st.plan_batch.as_ref().map(|b| b.before.clone()) {
+        let base = plan::batch_base_after_host_tick(&old, &host_before, &host_after, &st.owners);
+        if let Some(b) = st.plan_batch.as_mut() {
+            b.before = base;
+        }
+    }
+    let split = st.reprice_split.take();
     let (dg, dr, dp) = (gift - snap.gift, rgift - snap.rgift, reprice - snap.reprice);
     if dg == 0.0 && dr == 0.0 && dp == 0.0 {
         return;
@@ -304,22 +421,24 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
         wr(rva::COOP_REPRICE, snap.reprice);
     }
     let guests = st.active_guests();
-    let mut owners: Vec<u8> = removed
-        .iter()
-        .filter_map(|(_, o)| *o)
-        .filter(|o| guests.contains(o))
-        .collect();
-    if owners.is_empty() && guests.len() == 1 {
-        owners.push(guests[0]);
-    }
+    // One entry per removed line of an active guest (a guest with two removed lines gets two
+    // shares; vanilla gives one total, not the value of each line).
+    let owners: Vec<u8> = removed.iter().filter_map(|(_, o)| *o).filter(|o| guests.contains(o)).collect();
+    let any_known = removed.iter().any(|(_, o)| o.is_some());
+    let owners = if owners.is_empty() && !any_known && guests.len() == 1 {
+        // Builder unknown (a restored save) and only one guest: vanilla 2P.
+        vec![guests[0]]
+    } else {
+        owners
+    };
     if dg != 0.0 || dr != 0.0 {
         if owners.is_empty() {
-            mod_log!("WARN: host refund of guest builds (gift {dg}) has no known owner; not given.");
+            // A departed player's build (ORPHAN) or one nobody knows: nobody is refunded.
+            mod_log!("Plan: host's edit removed guest builds worth {dg} with no builder here; not given.");
         } else {
             let n = owners.len() as f32;
             for o in &owners {
-                let resident = st.plan_resident == Some(*o);
-                if resident {
+                if st.plan_resident == Some(*o) {
                     unsafe {
                         wr(rva::COOP_GIFT, rd::<f32>(rva::COOP_GIFT) + dg / n);
                         wr(rva::COOP_RGIFT, rd::<f32>(rva::COOP_RGIFT) + dr / n);
@@ -333,13 +452,121 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap) {
         }
     }
     if dp != 0.0 {
-        if guests.len() == 1 {
-            unsafe { add_to(st, guests[0], Field::Reprice, dp) };
-        } else {
-            // The reprice total covers every guest's units together; vanilla cannot say whose.
-            mod_log!("Plan: reprice {dp} of guest units after a host edit not charged ({} guests).", guests.len());
+        match split {
+            Some(split) => {
+                let mut given = Vec::new();
+                for (o, v) in split {
+                    if v != 0.0 && guests.contains(&o) {
+                        unsafe { add_to(st, o, Field::Reprice, v) };
+                        given.push((o, v));
+                    }
+                }
+                mod_log!("Plan: reprice {dp} of guest units after a host edit charged per builder: {given:?}.");
+            }
+            None if guests.len() == 1 => unsafe { add_to(st, guests[0], Field::Reprice, dp) },
+            None => mod_log!(
+                "WARN: reprice {dp} of guest units after a host edit could not be split by builder; not charged."
+            ),
         }
     }
+}
+
+/// Value of each builder's units on the board, from vanilla's own unit-value sum: with one
+/// builder's lines left out of the partner unit index, vanilla counts that builder's units as the
+/// host's, so `own(without X) - own(all)` is X's unit value. The owned list is reordered and cut
+/// short only for the calls and restored before returning (main thread, no other code runs).
+unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void) -> Vec<(u8, f32)> {
+    let arr = unsafe { &mut *game::ptr_at::<OdinDynArray<OdinSlice<u8>>>(rva::OWNED_LINES) };
+    if arr.data.is_null() || arr.len <= 0 || arr.len as usize != keys.len() {
+        return Vec::new();
+    }
+    let n = keys.len();
+    let rebuild: FnCtxOnly = unsafe { std::mem::transmute(game::base() + rva::FN_PARTNER_INDEX) };
+    let own: FnOwnUnitsValue = unsafe { std::mem::transmute(game::base() + rva::FN_OWN_UNITS_VALUE) };
+    let orig: Vec<OdinSlice<u8>> = (0..n).map(|i| unsafe { std::ptr::read(arr.data.add(i)) }).collect();
+    unsafe { rebuild(ctx) };
+    let all = unsafe { own(ctx) };
+    let mut distinct: Vec<u8> = keys.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut out = Vec::with_capacity(distinct.len());
+    for k in distinct {
+        let order: Vec<usize> = (0..n).filter(|&i| keys[i] != k).chain((0..n).filter(|&i| keys[i] == k)).collect();
+        let kept = order.iter().filter(|&&i| keys[i] != k).count();
+        for (slot, &i) in order.iter().enumerate() {
+            unsafe { std::ptr::write(arr.data.add(slot), std::ptr::read(&orig[i])) };
+        }
+        arr.len = kept as isize;
+        unsafe { rebuild(ctx) };
+        let without = unsafe { own(ctx) };
+        out.push((k, (without - all) as f32));
+    }
+    for (i, item) in orig.into_iter().enumerate() {
+        unsafe { std::ptr::write(arr.data.add(i), item) };
+    }
+    arr.len = n as isize;
+    unsafe { rebuild(ctx) };
+    out
+}
+
+/// Owner key of every owned-list line, in list order.
+fn owner_keys(st: &ModState) -> Vec<u8> {
+    unsafe { game::read_string_list(rva::OWNED_LINES) }
+        .iter()
+        .map(|l| st.owners.get(l).unwrap_or(UNKNOWN_OWNER))
+        .collect()
+}
+
+/// Per-builder change of unit value since the last check; `None` when there was no last check.
+fn value_deltas(base: &[(u8, f32)], now: &[(u8, f32)]) -> Option<Vec<(u8, f32)>> {
+    if base.is_empty() {
+        return None;
+    }
+    let mut out: Vec<(u8, f32)> = now.iter().map(|&(k, v)| (k, v - base.iter().find(|b| b.0 == k).map_or(0.0, |b| b.1))).collect();
+    for &(k, v) in base {
+        if !now.iter().any(|n| n.0 == k) {
+            out.push((k, -v));
+        }
+    }
+    Some(out)
+}
+
+/// Host with 2+ guests: re-take every builder's unit value (vanilla re-takes its total in the same
+/// places: each `sub_1403ed700` call and after a guest batch, 0x14039c203).
+unsafe fn rebase_unit_values(ctx: *mut c_void) -> Option<Vec<(u8, f32)>> {
+    let keys = {
+        let st = state::lock();
+        if st.active_guests().len() < 2 {
+            return None;
+        }
+        owner_keys(&st)
+    };
+    let now = unsafe { unit_values_by_builder(&keys, ctx) };
+    let mut st = state::lock();
+    let deltas = value_deltas(&st.reprice_base, &now);
+    st.reprice_base = now;
+    deltas
+}
+
+/// `sub_1403ed700(charge, ctx)`: vanilla's reprice of all guest units after a host edit. With
+/// several guests, split it by builder so each pays for its own units (review finding 6).
+unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
+    let orig: FnRepriceCalc = unsafe { std::mem::transmute(ORIG_REPRICE_CALC.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(charge, ctx) };
+    if !is_host() || !in_coop() || state::vanilla_session() || charge == 0 {
+        return r;
+    }
+    let deltas = unsafe { rebase_unit_values(ctx) };
+    if r != 0.0 {
+        let total: f32 = deltas.as_ref().map_or(0.0, |d| d.iter().map(|x| x.1).sum());
+        if crate::logger::verbose() {
+            mod_log!("Reprice {r} after a host edit; by builder {deltas:?} (sum {total}).");
+        }
+        // Use the split only when it accounts for vanilla's amount (same board, same sums).
+        let ok = deltas.as_ref().is_some_and(|_| (total - r).abs() <= 0.01 * r.abs().max(1.0));
+        state::lock().reprice_split = if ok { deltas } else { None };
+    }
+    r
 }
 
 unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
@@ -376,22 +603,44 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
 unsafe fn recipient_vals(st: &ModState, pid: u8, vanilla_flag: u8) -> RecipientVals {
     let s = unsafe { current_slot(st, pid) };
     let mut v = RecipientVals::from_slot(&s);
-    if st.plan_processing == Some(pid) {
+    if let Some(b) = st.plan_batch.as_ref().filter(|b| b.sender == pid) {
         let live = unsafe { live_refused() };
         for r in live {
             if !v.refused.contains(&r) {
                 v.refused.push(r);
             }
         }
-        v.batch_refused = vanilla_flag != 0;
+        if let Some(&m) = b.mod_refused.iter().max() {
+            v.ack = v.ack.max(m);
+        }
+        v.batch_refused = vanilla_flag != 0 || !b.mod_refused.is_empty();
     }
     v
+}
+
+/// The owner book as the Plans of an open batch must show it: vanilla sends the batch's Plan inside
+/// the coop tick (0x14039c4b2), before `finish_batch` records who built the new lines, so lines the
+/// batch added are shown as its sender's already (a guest whose own new zone came back as another
+/// player's could not refund it until some later Plan).
+fn owners_for_plans(st: &ModState) -> std::borrow::Cow<'_, plan::OwnerBook> {
+    let Some(b) = st.plan_batch.as_ref() else { return std::borrow::Cow::Borrowed(&st.owners) };
+    let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let new: Vec<&String> = owned.iter().filter(|l| st.owners.get(l).is_none() && !b.before.contains(l)).collect();
+    if new.is_empty() {
+        return std::borrow::Cow::Borrowed(&st.owners);
+    }
+    let mut book = st.owners.clone();
+    for l in new {
+        book.set(l, b.sender);
+    }
+    std::borrow::Cow::Owned(book)
 }
 
 /// One guest's copy of a host Plan payload.
 unsafe fn plan_for(st: &ModState, msg: &PlanMsg, pid: u8) -> Vec<u8> {
     let v = unsafe { recipient_vals(st, pid, msg.flag) };
-    let text = plan::rewrite_plan_text(&msg.text_str(), pid, &st.owners, shared(st), &v);
+    let owners = owners_for_plans(st);
+    let text = plan::rewrite_plan_text(&msg.text_str(), pid, &owners, shared(st), &v);
     let m = PlanMsg { b: v.ack, flag: u8::from(v.batch_refused), text: text.into_bytes(), ..msg.clone() };
     m.encode()
 }
@@ -473,7 +722,9 @@ pub fn start_for(start_payload: &[u8], pid: u8, table: &BattleTable) -> Vec<u8> 
 // ---------------------------------------------------------------- hooks
 
 /// Coop tick (`sub_1403991b0`): money rescale on every machine; on the host, one guest's edit batch
-/// per tick with that guest's planning values swapped in.
+/// at a time with that guest's planning values swapped in. A batch stays open until vanilla's edit
+/// queue is empty: the tick returns before its edit branch while the host's UI is busy (drawing a
+/// zone, a menu; 0x1403992f5..0x14039931c), and then nothing of the batch was processed yet.
 unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
     let orig: FnCoopTick = unsafe { std::mem::transmute(ORIG_COOP_TICK.load(Ordering::Relaxed)) };
     if !in_coop() || state::vanilla_session() {
@@ -485,43 +736,84 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
         unsafe { orig(dt, ctx) };
         return;
     }
-    let batch = {
+    let fed = {
         let mut st = state::lock();
         match unsafe { take_batch(&mut st) } {
-            Some((sender, mut edits)) => {
+            Some((sender, edits)) => {
                 unsafe { make_resident(&mut st, sender) };
-                let cash = {
-                    let s = unsafe { current_slot(&st, sender) };
-                    s.cash_known.then_some(s.cash)
-                };
-                preprocess_batch(&mut st, sender, &mut edits, cash);
+                let pre = preprocess_batch(&st, sender, edits);
                 unsafe { clear_live_refused() };
-                st.plan_processing = Some(sender);
-                let before = unsafe { game::read_string_list(rva::OWNED_LINES) };
-                Some((sender, edits, before))
+                // In the Plan vanilla sends for this batch (inside the tick) already.
+                st.planners[sender as usize].add_refused(&pre.mod_refused);
+                if pre.fed.is_empty() {
+                    // Vanilla sees nothing to answer: have it send the Plan anyway.
+                    unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+                }
+                st.plan_batch = Some(PlanBatch {
+                    sender,
+                    before: unsafe { game::read_string_list(rva::OWNED_LINES) },
+                    adds: pre.adds,
+                    removes: pre.removes,
+                    transfers: pre.transfers,
+                    mod_refused: pre.mod_refused,
+                    edit_bases: pre.edit_bases,
+                    last: pre.last,
+                    waited: 0,
+                });
+                Some((sender, pre.fed))
             }
             None => {
                 // One guest: keep it resident, so vanilla's 2-player paths (refund all, share
                 // check) see that guest, exactly like vanilla 2P.
                 let guests = st.active_guests();
-                if guests.len() == 1 {
+                if st.plan_batch.is_none() && guests.len() == 1 {
                     unsafe { make_resident(&mut st, guests[0]) };
                 }
                 None
             }
         }
     };
-    let Some((sender, edits, before)) = batch else {
-        unsafe { orig(dt, ctx) };
-        return;
-    };
-    for e in edits {
-        unsafe { feed_edit(sender, e, ctx) };
+    if let Some((sender, edits)) = fed {
+        for e in edits {
+            unsafe { feed_edit(sender, e, ctx) };
+        }
     }
     unsafe { orig(dt, ctx) };
-    let mut st = state::lock();
-    unsafe { finish_batch(&mut st, sender, &before) };
-    st.plan_processing = None;
+    let finished = {
+        let mut st = state::lock();
+        match st.plan_batch.as_mut() {
+            Some(b) if !unsafe { vanilla_queue_drained() } => {
+                b.waited += 1;
+                if b.waited == 1 {
+                    mod_log!("Plan: player {}'s edits wait: vanilla skipped its edit branch this tick (host UI busy).", b.sender);
+                }
+                false
+            }
+            Some(_) => {
+                let b = st.plan_batch.take().unwrap();
+                unsafe { finish_batch(&mut st, b) };
+                true
+            }
+            None => false,
+        }
+    };
+    if finished {
+        // Vanilla re-takes its guest unit total after a batch (0x14039c203); so does the split.
+        unsafe { rebase_unit_values(ctx) };
+    }
+    let try_start = {
+        let mut st = state::lock();
+        let go = st.start_deferred && st.plan_batch.is_none() && st.plan_edits.is_empty();
+        if go {
+            st.start_deferred = false;
+        }
+        go
+    };
+    if try_start {
+        // Vanilla asks for the battle start after every batch (0x14039c4ba) and on READY; a start
+        // put off for pending edits (or a guest leaving) is asked again here.
+        unsafe { detour_host_start(ctx) };
+    }
 }
 
 /// Host battle start (`sub_140363e80`): vanilla checks one partner record; check every guest's
@@ -541,6 +833,25 @@ unsafe extern "C" fn detour_host_start(ctx: *mut c_void) {
             if unsafe { rd::<u8>(rva::COOP_PEER_READY) } != 0 {
                 mod_log!("Battle start blocked: vanilla peer_ready is set but not every guest is ready.");
             }
+            return;
+        }
+        // The host has not pressed start: vanilla's first gate returns, so do nothing here either
+        // (no eviction, no gate write). Its own start press asks again.
+        if unsafe { rd::<u8>(rva::COOP_LOCAL_READY) } == 0 {
+            return;
+        }
+        // Guest edits not yet processed (or processed but not yet settled: their gift/reprice
+        // are applied after vanilla's own start call in the tick, 0x14039c4ba): start after them
+        // (review findings 2 and 3).
+        if st.plan_batch.is_some() || !st.plan_edits.is_empty() {
+            if !st.start_deferred {
+                mod_log!(
+                    "Battle start waits for guest edits ({} queued, batch of player {:?} open).",
+                    st.plan_edits.len(),
+                    st.plan_batch.as_ref().map(|b| b.sender)
+                );
+            }
+            st.start_deferred = true;
             return;
         }
         let min_cash = unsafe { rd::<f32>(rva::CONST_MIN_START_CASH) };
@@ -572,6 +883,13 @@ unsafe extern "C" fn detour_host_start(ctx: *mut c_void) {
             let l = st.planners[*g as usize].loadout;
             unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), game::ptr_at::<u8>(rva::GUEST_LOADOUT_MIRROR), LOADOUT_BYTES) };
         }
+        // Every guest is ready with matching settings: put vanilla's single partner gate in that
+        // state. A mismatching READY handed to vanilla earlier cleared it, and the matching READYs
+        // were not handed on (review finding 10).
+        unsafe {
+            wr::<u8>(rva::COOP_PEER_READY, 1);
+            wr::<u64>(rva::COOP_PEER_SETTINGS, settings_hash());
+        }
     }
     unsafe { orig(ctx) };
 }
@@ -594,19 +912,27 @@ unsafe extern "C" fn detour_share_check(force: u8, ctx: *mut c_void) {
 }
 
 /// REFUND ALL (`sub_14038ebe0`): in co-op vanilla then gives half the cash difference to the
-/// partner. On a host with several guests "the partner" is whichever guest is resident, so the host
-/// skips that step there (the refund itself is unchanged).
+/// partner. On a host with several guests "the partner" is whichever guest is resident, and on a
+/// guest with 3+ players it is only the host, so that step is skipped there (the refund itself is
+/// unchanged).
 unsafe extern "C" fn detour_refund_all(ctx: *mut c_void) {
     let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_REFUND_ALL.load(Ordering::Relaxed)) };
-    let many = is_host() && in_coop() && !state::vanilla_session() && state::lock().active_guests().len() > 1;
+    // A guest with 3+ players would even out with the host only (review finding 11).
+    let many = in_coop() && !state::vanilla_session() && {
+        let st = state::lock();
+        if is_host() { st.active_guests().len() > 1 } else { st.active_player_count() > 2 }
+    };
     if !many {
         unsafe { orig(ctx) };
         return;
     }
-    let known = unsafe { rd::<u8>(rva::GUEST_CASH_KNOWN) };
-    unsafe { wr::<u8>(rva::GUEST_CASH_KNOWN, 0) };
+    // The "partner cash known" flag the evening-out step needs (0x14038ec9x: host 0x7342e4,
+    // guest 0x734578), cleared for the call only.
+    let flag = if is_host() { rva::GUEST_CASH_KNOWN } else { rva::HOST_CASH_KNOWN_ON_GUEST };
+    let known = unsafe { rd::<u8>(flag) };
+    unsafe { wr::<u8>(flag, 0) };
     unsafe { orig(ctx) };
-    unsafe { wr::<u8>(rva::GUEST_CASH_KNOWN, known) };
+    unsafe { wr::<u8>(flag, known) };
 }
 
 pub unsafe fn install() -> Result<usize, String> {
@@ -616,6 +942,7 @@ pub unsafe fn install() -> Result<usize, String> {
         ("host_start", rva::FN_HOST_START, detour_host_start as *mut c_void, &ORIG_HOST_START),
         ("coop_share_check", rva::FN_COOP_SHARE_CHECK, detour_share_check as *mut c_void, &ORIG_SHARE_CHECK),
         ("refund_all", rva::FN_REFUND_ALL, detour_refund_all as *mut c_void, &ORIG_REFUND_ALL),
+        ("reprice_calc", rva::FN_REPRICE_CALC, detour_reprice_calc as *mut c_void, &ORIG_REPRICE_CALC),
     ];
     for &(name, fn_rva, detour, slot) in pairs {
         let target = unsafe { game::ptr_at::<c_void>(fn_rva) };

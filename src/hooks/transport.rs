@@ -959,13 +959,15 @@ unsafe fn process_incoming_packet(
             mod_msg::ASSIGN_SLOT => {
                 if let Some(msg) = AssignSlotMsg::decode(&payload) {
                     mod_log!(
-                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}",
+                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, extra_bonus={:.2}, mult={:.2}, ownership={:?}, rescale={:?}, carry={:?}",
                         msg.your_player_id,
                         msg.max_players,
                         msg.money_mode,
                         msg.extra_player_bonus,
                         msg.money_multiplier,
-                        msg.ownership_mode
+                        msg.ownership_mode,
+                        msg.money_rescale,
+                        msg.carry_share
                     );
                     let mut st = state::lock();
                     st.my_player_id = msg.your_player_id;
@@ -976,6 +978,7 @@ unsafe fn process_incoming_packet(
                     st.session_config.money_multiplier = msg.money_multiplier;
                     st.session_config.ownership_mode = msg.ownership_mode;
                     st.session_config.money_rescale = msg.money_rescale;
+                    st.session_config.carry_share = msg.carry_share;
                     st.peers[0].active = true;
                     if (msg.your_player_id as usize) < MAX_SUPPORTED_PLAYERS {
                         st.peers[msg.your_player_id as usize].active = true;
