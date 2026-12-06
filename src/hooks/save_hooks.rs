@@ -795,6 +795,9 @@ unsafe fn apply_after_resume() {
         let mut st = state::lock();
         let Some(session) = st.saves.clone() else { return };
         st.owners.clear();
+        // Owners are rebuilt from the save: an older reprice baseline keyed by the previous owners
+        // would misattribute the next reprice (Opus review of the v0.1.4 job).
+        st.reprice_base.clear();
         let mut count: BTreeMap<u8, usize> = BTreeMap::new();
         for (line, key) in owned.iter().zip(&keys) {
             let owner = match *key {
@@ -887,7 +890,8 @@ unsafe fn apply_after_resume() {
             }
         }
         for (pid, slot) in &a.takeovers {
-            tell_all.push(coop_save::takeover_notice(&st.name_of(*pid), &session.slot_label(*slot)));
+            let builds = count.get(pid).copied().unwrap_or(0);
+            tell_all.push(coop_save::takeover_notice(&st.name_of(*pid), &session.slot_label(*slot), builds));
         }
         if !a.failed.is_empty() {
             if let Some(s) = st.saves.as_mut()
@@ -1122,6 +1126,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
             coop_book::check_invariant(&s.book, &cand, added)
         };
         if let Err(e) = inv_check {
+            log.clear();
             log.push(format!("{e} (late join session {pid}: made fresh)"));
             s.add_slot(pid, &Joiner { provisional: false, ..joiner }, pid);
             s.where_carry[pid as usize] = if deferred {
@@ -1159,6 +1164,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                     // The real owner is back: the provisional holder's slot (its builds and the
                     // money it has now) goes to them, and the holder moves on.
                     let Some(c_d) = (unsafe { guest_cash(&st, dpid) }) else {
+                        log.clear();
                         log.push(format!(
                             "RECLAIM deferred: player {dpid}'s cash is not known yet; player {pid} starts fresh instead."
                         ));
@@ -1214,6 +1220,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                         return;
                     };
                     let moved = st.owners.reassign(dpid, pid);
+                    st.reassign_reprice_base(dpid, pid);
                     owners_changed = true;
                     // F10 / D-23: only add join rescale delta when rescaling is active.
                     let d_join = if rescale_ok {
@@ -1232,6 +1239,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                     match dnew {
                         Outcome::TakeOver { original: s2, .. } | Outcome::Known { original: s2 } => {
                             st.owners.reassign(plan::parked_owner(s2), dpid);
+                            st.reassign_reprice_base(plan::parked_owner(s2), dpid);
                             s.holder.insert(s2, dpid);
                             s.parked.remove(&s2);
                         }
@@ -1266,6 +1274,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                 } else {
                     let p = s.parked.remove(&original);
                     let moved = st.owners.reassign(plan::parked_owner(original), pid);
+                    st.reassign_reprice_base(plan::parked_owner(original), pid);
                     if moved > 0 {
                         owners_changed = true;
                     }
@@ -1306,7 +1315,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                         }
                     ));
                     if matches!(outcome, Outcome::TakeOver { .. }) {
-                        notices.push(coop_save::takeover_notice(&st.name_of(pid), &s.slot_label(original)));
+                        notices.push(coop_save::takeover_notice(&st.name_of(pid), &s.slot_label(original), moved));
                     }
                 }
                 s.parked.remove(&original);
@@ -1400,6 +1409,7 @@ pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
     // F5: mark `granted` explicitly (false if cash was unknown so reload doesn't pin at $0).
     let Some(slot) = st.saves.as_mut().and_then(|s| s.park(pid, f64::from(cash.unwrap_or(0.0)), carry, n, cash.is_some())) else { return };
     let moved = st.owners.reassign(pid, plan::parked_owner(slot));
+    st.reassign_reprice_base(pid, plan::parked_owner(slot));
     if moved > 0 {
         plan_host::mark_partner_index_dirty();
     }

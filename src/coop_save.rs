@@ -467,6 +467,19 @@ impl SaveSession {
         Some(slot)
     }
 
+    /// Adjust a parked (away) slot's waiting money by `delta` (positive = credit, negative =
+    /// charge), host-side only (T-76 / D-24). Updates `cash` when `granted` is true (this stage's
+    /// grant is already in `cash`), else `carry` (ungranted leftover waiting for the next grant).
+    pub fn adjust_parked_money(&mut self, slot: u8, delta: f64) -> Option<(f64, f64, bool)> {
+        let p = self.parked.get_mut(&slot)?;
+        if p.granted {
+            p.cash += delta;
+        } else {
+            p.carry += delta;
+        }
+        Some((p.cash, p.carry, p.granted))
+    }
+
     /// A stage-start save: the money of every parked slot is leftover now (they did not play the
     /// stage), carried into the next stage's cash when they come back.
     pub fn parked_to_carry(&mut self) {
@@ -1064,8 +1077,16 @@ pub fn vanilla_fields(
 
 // ---------------------------------------------------------------- notices
 
-pub fn takeover_notice(name: &str, slot_label: &str) -> String {
-    format!("{name} took over {slot_label}'s builds")
+pub fn takeover_notice(name: &str, slot_label: &str, builds: usize) -> String {
+    let n = name.trim();
+    let s = slot_label.trim();
+    if !n.is_empty() && n == s {
+        format!("{n} rejoined as a new player")
+    } else if builds > 0 {
+        format!("{n} took over {s}'s builds")
+    } else {
+        format!("{n} took over {s}'s place")
+    }
 }
 
 pub fn reclaim_notice(name: &str, displaced: &str) -> String {
@@ -1690,5 +1711,45 @@ mod tests {
         assert!(snap_synced.extra_owned.is_empty());
         assert_eq!(snap_synced.active.get(&3), Some(&vec![p4_untouched, p4_lv3]));
         assert_eq!(snap_synced.total_guest_builds(), owned_synced.len());
+    }
+
+    #[test]
+    fn takeover_notice_handles_builds_empty_slot_and_same_name() {
+        assert_eq!(takeover_notice("ZAR-LATE", "ZAR-P4", 2), "ZAR-LATE took over ZAR-P4's builds");
+        assert_eq!(takeover_notice("ZAR-LATE", "ZAR-P4", 0), "ZAR-LATE took over ZAR-P4's place");
+        // Over TCP, default names are "Player N", so the same label can appear on both sides.
+        assert_eq!(takeover_notice("Player 4", "Player 4", 3), "Player 4 rejoined as a new player");
+        assert_eq!(takeover_notice("Player 4", "Player 4", 0), "Player 4 rejoined as a new player");
+        assert_eq!(takeover_notice("  Player 4 ", "Player 4", 1), "Player 4 rejoined as a new player");
+    }
+
+    #[test]
+    fn adjust_parked_money_routes_to_cash_when_granted_and_carry_when_ungranted() {
+        let host = j(0, STEAM_HOST, "Rose");
+        let mut s = SaveSession::new("Miami__FL", &host, cfg());
+        assert_eq!(s.add_slot(3, &j(3, STEAM_P4, "ZAR-P4"), 3), Some(3));
+        // Ungranted (stage-start continue, live4 run 2): carry waits for P4.
+        assert_eq!(s.park(3, 0.0, 4852.13, 0, false), Some(3));
+        assert_eq!(s.adjust_parked_money(3, 34.20), Some((0.0, 4886.33, false)));
+        let r_un = parked_restore(&s.parked[&3], 4, 4, false, &|_| 0.0);
+        assert_eq!(r_un.gmoney, None);
+        assert!((r_un.where_carry - 4886.33).abs() < 1e-6);
+        // Reversing (deleting the zone) brings carry right back.
+        let (c, k, g) = s.adjust_parked_money(3, -34.20).unwrap();
+        assert_eq!((c, g), (0.0, false));
+        assert!((k - 4852.13).abs() < 1e-6);
+
+        // Granted (mid-planning board save / mid-stage leave): cash waits for P4.
+        assert_eq!(s.add_slot(2, &j(2, STEAM_P3, "ZAR-P3"), 2), Some(2));
+        assert_eq!(s.park(2, 4340.93, 0.0, 4, true), Some(2));
+        let (c2, k2, g2) = s.adjust_parked_money(2, 34.20).unwrap();
+        assert!((c2 - 4375.13).abs() < 1e-6);
+        assert_eq!((k2, g2), (0.0, true));
+        let r_gr = parked_restore(&s.parked[&2], 4, 4, false, &|_| 0.0);
+        assert!((r_gr.gmoney.unwrap() - 4375.13).abs() < 1e-6);
+        assert_eq!(r_gr.where_carry, 0.0);
+
+        // Non-parked slot returns None.
+        assert_eq!(s.adjust_parked_money(1, 10.0), None);
     }
 }

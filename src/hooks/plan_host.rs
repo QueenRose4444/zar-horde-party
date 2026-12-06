@@ -875,7 +875,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     let (gift, rgift, reprice) = unsafe {
         (rd::<f32>(rva::COOP_GIFT), rd::<f32>(rva::COOP_RGIFT), rd::<f32>(rva::COOP_REPRICE))
     };
-    let money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
+    let mut money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
     let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     let zones_len_now = unsafe { rd::<i64>(rva::ZONES_LEN) };
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
@@ -941,6 +941,65 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     let (dg, dr, dp) = (gift - snap.gift, rgift - snap.rgift, reprice - snap.reprice);
     let guests = st.active_guests();
     let has_parked_now = st.owners.has_parked();
+
+    // T-76 / D-24: attribute any away (parked) builder's reprice share to their waiting parked
+    // money (host-side only) and undo vanilla's host-cash absorption when `hide_parked` was true,
+    // keeping the team total unchanged. Run before `resolve_zone_confirm` so a deleted away zone's
+    // refund isn't skewed by a simultaneous parked garrison reprice.
+    let reprice_plan = split.as_ref().map(|sp| {
+        let parked_slots: Vec<u8> = st
+            .saves
+            .as_ref()
+            .map(|s| s.parked.keys().copied().collect())
+            .unwrap_or_default();
+        let excluded = plan::excluded_parked_reprice_owners(&hc.parked_removed, &hc.parked_updated);
+        plan::plan_host_reprice(sp, &guests, &parked_slots, &excluded)
+    });
+    let host_tick_delta = money_now - snap.money;
+    if let Some(rp) = reprice_plan.as_ref()
+        && !rp.parked_money_deltas.is_empty()
+        && !plan::parked_share_seen(host_tick_delta, rp.host_money_delta)
+    {
+        mod_log!(
+            "WARN: D-24: away reprice share {:+.2} not in the host's money change this tick ({:+.2}); parked money left unchanged.",
+            -rp.host_money_delta,
+            host_tick_delta
+        );
+    } else if let Some(rp) = reprice_plan.as_ref()
+        && !rp.parked_money_deltas.is_empty()
+    {
+        let mut applied = Vec::with_capacity(rp.parked_money_deltas.len());
+        if let Some(s) = st.saves.as_mut() {
+            for &(slot, cash_delta) in &rp.parked_money_deltas {
+                if let Some((cash, carry, granted)) = s.adjust_parked_money(slot, cash_delta) {
+                    applied.push((slot, cash_delta, cash, carry, granted));
+                }
+            }
+        }
+        if !applied.is_empty() {
+            if rp.host_money_delta != 0.0 {
+                money_now += rp.host_money_delta;
+                unsafe {
+                    wr::<f32>(rva::LOCAL_MONEY, money_now);
+                    wr::<u8>(rva::COOP_RESEND_PLAN, 1);
+                }
+            }
+            mod_log!(
+                "D-24: away reprice applied to parked money: {:?} (host cash {:+.2}; team total unchanged).",
+                applied
+                    .iter()
+                    .map(|&(slot, d, cash, carry, granted)| {
+                        format!(
+                            "slot {slot}: {d:+.2} -> {}={:.2}",
+                            if granted { "cash" } else { "carry" },
+                            if granted { cash } else { carry }
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                rp.host_money_delta
+            );
+        }
+    }
 
     // D-24: when the host sells an away player's build while `absent_builds = host_controls`,
     // `FN_PARTNER_INDEX` hid that build from vanilla so vanilla treated it as the host's own and
@@ -1068,16 +1127,15 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
         }
     }
     if dp != 0.0 {
-        match split {
-            Some(split) => {
-                let mut given = Vec::new();
-                for (o, v) in split {
-                    if v != 0.0 && guests.contains(&o) {
-                        unsafe { add_to(st, o, Field::Reprice, v) };
-                        given.push((o, v));
-                    }
+        match reprice_plan {
+            Some(rp) => {
+                for &(o, v) in &rp.guest_charges {
+                    unsafe { add_to(st, o, Field::Reprice, v) };
                 }
-                mod_log!("Plan: reprice {dp} of guest units after a host edit charged per builder: {given:?}.");
+                mod_log!(
+                    "Plan: reprice {dp} of guest units after a host edit charged per builder: {:?}.",
+                    rp.guest_charges
+                );
             }
             None if guests.len() == 1 => unsafe { add_to(st, guests[0], Field::Reprice, dp) },
             None => mod_log!(
@@ -1153,7 +1211,7 @@ fn value_deltas(base: &[(u8, f32)], now: &[(u8, f32)]) -> Option<Vec<(u8, f32)>>
 unsafe fn rebase_unit_values(ctx: *mut c_void) -> Option<Vec<(u8, f32)>> {
     let keys = {
         let st = state::lock();
-        if st.active_guests().is_empty() {
+        if st.active_guests().is_empty() && !st.owners.has_parked() {
             return None;
         }
         owner_keys(&st)
@@ -1176,17 +1234,16 @@ unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
     // Vanilla moved its base on this call whether it charged or not: so does the split
     // (review finding 8), else the next split is measured from an old base and fails its check.
     let deltas = unsafe { rebase_unit_values(ctx) };
-    if charge != 0 && r != 0.0 {
+    if charge != 0 {
         let hide_parked = host_controls_parked_in_planning();
-        let total: f32 = deltas
-            .as_ref()
-            .map_or(0.0, |d| plan::reprice_counted_total(d, hide_parked));
-        if crate::logger::verbose() {
-            mod_log!("Reprice {r} after a host edit; by builder {deltas:?} (sum {total}).");
+        let accepted = plan::accept_reprice_split(charge, r, deltas.clone(), hide_parked);
+        if (r != 0.0 || accepted.is_some()) && crate::logger::verbose() {
+            let total: f32 = deltas
+                .as_ref()
+                .map_or(0.0, |d| plan::reprice_counted_total(d, hide_parked));
+            mod_log!("Reprice {r} after a host edit; by builder {deltas:?} (sum {total}, hide_parked={hide_parked}).");
         }
-        // Use the split only when it accounts for vanilla's amount (same board, same sums).
-        let ok = deltas.as_ref().is_some_and(|_| (total - r).abs() <= 0.01 * r.abs().max(1.0));
-        state::lock().reprice_split = if ok { deltas } else { None };
+        state::lock().reprice_split = accepted;
     }
     r
 }

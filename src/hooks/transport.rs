@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 use windows_sys::Win32::Networking::WinSock::{
-    accept, closesocket, ioctlsocket, recv, send, setsockopt, tcp_keepalive, WSAGetLastError, FIONBIO,
-    INVALID_SOCKET, IPPROTO_TCP, SIO_KEEPALIVE_VALS, SOCKADDR, SOCKET, TCP_NODELAY, WSAECONNABORTED,
+    accept, closesocket, ioctlsocket, recv, send, setsockopt, shutdown, tcp_keepalive, WSAGetLastError, FIONBIO,
+    INVALID_SOCKET, IPPROTO_TCP, SD_SEND, SIO_KEEPALIVE_VALS, SOCKADDR, SOCKET, TCP_NODELAY, WSAECONNABORTED,
     WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT, WSAEWOULDBLOCK,
 };
 
@@ -110,6 +110,55 @@ static IN_COOP_LEAVE: AtomicBool = AtomicBool::new(false);
 /// Messages for the local player, shown after this poll's messages were dispatched, so vanilla's
 /// own "X joined" for the same Hello does not overwrite them.
 static PENDING_TELLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Guest (T-73): notice received while still in `"JOINING..."` (before Hello connected). Re-shown
+/// right after `coop_leave` so a refusal like `"Lobby is full (4/4)"` survives vanilla's generic
+/// `"the other player left"` / `"connection lost"` flash even if `NOTICE` and `BYE` arrive on
+/// different frames.
+static JOIN_REFUSAL_NOTICE: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+/// Host (TCP, T-73): rejected extra sockets after sending `NOTICE` + `BYE` + `shutdown(SD_SEND)`,
+/// kept briefly so the client reads the refusal before `closesocket` can emit RST.
+static CLOSING_TCP_SOCKETS: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+const JOIN_REFUSAL_WINDOW_MS: u64 = 5_000;
+const REJECTED_TCP_LINGER_MS: u64 = 1_000;
+
+fn take_fresh_join_notice(slot: &mut Option<(String, u64)>, now: u64) -> Option<String> {
+    let (msg, at) = slot.take()?;
+    (now.saturating_sub(at) <= JOIN_REFUSAL_WINDOW_MS).then_some(msg)
+}
+
+unsafe fn poll_closing_tcp_sockets() {
+    let now = now_ms();
+    let mut list = CLOSING_TCP_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tmp = [0u8; 64];
+    list.retain(|&(sock, at)| {
+        let expired = now.saturating_sub(at) >= REJECTED_TCP_LINGER_MS;
+        let done = if expired {
+            true
+        } else {
+            let n = unsafe { recv(sock as SOCKET, tmp.as_mut_ptr(), tmp.len() as i32, 0) };
+            n == 0 || (n < 0 && unsafe { WSAGetLastError() } != WSAEWOULDBLOCK)
+        };
+        if done {
+            unsafe { close_socket(sock) };
+            false
+        } else {
+            true
+        }
+    });
+}
+
+unsafe fn close_all_closing_tcp_sockets() {
+    let drained: Vec<usize> = CLOSING_TCP_SOCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .map(|(s, _)| s)
+        .collect();
+    for s in drained {
+        unsafe { close_socket(s) };
+    }
+}
 
 pub(crate) fn queue_tell(text: String) {
     PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
@@ -129,10 +178,11 @@ pub fn now_ms() -> u64 {
 }
 
 /// Queue a raw framed packet (`[u32 LE len][payload]`) onto a TCP peer's send buffer and try flushing.
-/// `false` = the socket failed or the peer stopped reading (send buffer over the limit).
-fn tcp_queue_and_flush(sock: usize, send_buf: &mut Vec<u8>, frame: &[u8]) -> bool {
+/// Returns `(ok, wsa_error)`: `ok == false` with `wsa_error == 0` means the send backlog passed
+/// `TCP_SEND_BUF_LIMIT` (or invalid socket); non-zero is the WinSock error code (e.g. 10054/10053).
+fn tcp_queue_and_flush(sock: usize, send_buf: &mut Vec<u8>, frame: &[u8]) -> (bool, i32) {
     if send_buf.len() + 4 + frame.len() > TCP_SEND_BUF_LIMIT {
-        return false;
+        return (false, 0);
     }
     let len = frame.len() as u32;
     send_buf.extend_from_slice(&len.to_le_bytes());
@@ -140,9 +190,9 @@ fn tcp_queue_and_flush(sock: usize, send_buf: &mut Vec<u8>, frame: &[u8]) -> boo
     tcp_flush_only(sock, send_buf)
 }
 
-fn tcp_flush_only(sock: usize, send_buf: &mut Vec<u8>) -> bool {
+fn tcp_flush_only(sock: usize, send_buf: &mut Vec<u8>) -> (bool, i32) {
     if sock == 0 || sock == INVALID_SOCKET {
-        return false;
+        return (false, 0);
     }
     while !send_buf.is_empty() {
         let chunk = send_buf.len().min(0x4000) as i32;
@@ -152,12 +202,99 @@ fn tcp_flush_only(sock: usize, send_buf: &mut Vec<u8>) -> bool {
         } else {
             let err = unsafe { WSAGetLastError() };
             if err == WSAEWOULDBLOCK {
-                return true;
+                return (true, 0);
             }
-            return false;
+            return (false, err);
         }
     }
-    true
+    (true, 0)
+}
+
+/// Hard TCP socket error or clean EOF that means the peer is gone immediately (T-54).
+fn is_hard_tcp_error(err: i32) -> bool {
+    matches!(err, 0 | WSAECONNRESET | WSAECONNABORTED | WSAETIMEDOUT | WSAENETRESET)
+}
+
+/// Host (TCP, T-54): decide whether a peer socket died on this poll and format the reason.
+fn tcp_peer_disconnect_reason(
+    ok_send: bool,
+    send_err: i32,
+    ok_recv: bool,
+    recv_err: i32,
+    send_failed: bool,
+    prev_send_err: i32,
+) -> Option<String> {
+    if !ok_recv {
+        return Some(if recv_err == 0 {
+            "disconnected (EOF / connection closed)".to_string()
+        } else {
+            format!("disconnected (socket error {recv_err})")
+        });
+    }
+    if !ok_send {
+        return Some(if send_err == 0 {
+            "disconnected (send failed)".to_string()
+        } else {
+            format!("disconnected (send socket error {send_err})")
+        });
+    }
+    if send_failed {
+        return Some(if prev_send_err != 0 {
+            format!("disconnected (send socket error {prev_send_err})")
+        } else {
+            "stopped reading (send failed or backlog over the limit)".to_string()
+        });
+    }
+    None
+}
+
+/// Guest (TCP, T-54): choose the hard socket error (if any) from send + recv results without
+/// letting a subsequent `recv()`'s `WSAEWOULDBLOCK` overwrite a send-side `10054`/`10053`.
+fn guest_tcp_fatal_error(ok_send: bool, send_err: i32, ok_recv: bool, recv_err: i32) -> Option<i32> {
+    if !ok_recv && is_hard_tcp_error(recv_err) {
+        Some(recv_err)
+    } else if !ok_send && is_hard_tcp_error(send_err) {
+        Some(send_err)
+    } else {
+        None
+    }
+}
+
+/// Host (T-54): what to tell vanilla after processing one or more non-BYE peer departures in
+/// `detour_link_recv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPostDeparture {
+    /// Other guests remain (or vanilla session / already leaving): keep session as is.
+    KeepSession,
+    /// Last connected guest just died without sending BYE: dispatch a synthetic vanilla BYE so
+    /// the host leaves co-op at once through the same path as a normal leave instead of keeping
+    /// the dead guest shown connected for 10+ s.
+    NotifyVanillaBye,
+    /// Only TCP connection dropped before ever completing Hello: return LINK_STATE 2 -> 1 so the
+    /// host stays listening for another guest.
+    ResetTcpListening,
+}
+
+fn host_post_departure_action(
+    departed_any: bool,
+    vanilla: bool,
+    in_coop_leave: bool,
+    remaining: usize,
+    coop_phase: u8,
+    peer_connected: bool,
+    link_kind: u8,
+    link_state: u8,
+) -> HostPostDeparture {
+    if !departed_any || vanilla || in_coop_leave || remaining > 0 {
+        return HostPostDeparture::KeepSession;
+    }
+    if coop_phase == 2 && peer_connected {
+        HostPostDeparture::NotifyVanillaBye
+    } else if link_kind == 2 && link_state == 2 {
+        HostPostDeparture::ResetTcpListening
+    } else {
+        HostPostDeparture::KeepSession
+    }
 }
 
 /// Read all available 4-byte-LE-framed messages from a non-blocking TCP socket.
@@ -229,9 +366,11 @@ unsafe fn host_send_unchecked(pid: u8, bytes: &[u8]) {
         }
     } else if link_kind == 2 {
         let p = &mut st.peers[idx];
-        if !tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes) && !p.send_failed {
+        let (ok, err) = tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes);
+        if !ok && !p.send_failed {
             p.send_failed = true;
-            mod_log!("Host TCP send failed to player {pid} (or it stopped reading); dropping it on the next poll.");
+            p.send_error = err;
+            mod_log!("Host TCP send failed to player {pid} (socket error {err}); dropping it on the next poll.");
         }
     }
 }
@@ -292,9 +431,13 @@ pub unsafe fn host_send_where(bytes: &[u8], pred: impl Fn(&PeerSlot) -> bool) {
         let mut st = state::lock();
         for (pid, _) in targets {
             let p = &mut st.peers[pid as usize];
-            if p.active && !tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes) && !p.send_failed {
-                p.send_failed = true;
-                mod_log!("Host TCP send failed to player {pid} (or it stopped reading); dropping it on the next poll.");
+            if p.active {
+                let (ok, err) = tcp_queue_and_flush(p.tcp_socket, &mut p.tcp_send_buf, bytes);
+                if !ok && !p.send_failed {
+                    p.send_failed = true;
+                    p.send_error = err;
+                    mod_log!("Host TCP send failed to player {pid} (socket error {err}); dropping it on the next poll.");
+                }
             }
         }
     }
@@ -322,9 +465,11 @@ unsafe fn guest_send_unchecked(bytes: &[u8]) {
         let sock = unsafe { *game::ptr_at::<usize>(rva::LINK_TCP_PEER) };
         let mut st = state::lock();
         let p = &mut st.peers[0];
-        if !tcp_queue_and_flush(sock, &mut p.tcp_send_buf, bytes) && !p.send_failed {
+        let (ok, err) = tcp_queue_and_flush(sock, &mut p.tcp_send_buf, bytes);
+        if !ok && !p.send_failed {
             p.send_failed = true;
-            mod_log!("Guest TCP send to the host failed (or the host stopped reading).");
+            p.send_error = err;
+            mod_log!("Guest TCP send to the host failed (socket error {err}).");
         }
     }
 }
@@ -654,22 +799,23 @@ unsafe fn host_start_battle(start_payload: &[u8]) {
 /// everyone, with that tick, so all machines keep their slot in the lockstep until exactly that
 /// point (B8). Also closes their socket or Steam session (T4-6), keeps a Steam guest from being
 /// re-added while it is still listed in the lobby (T4-5), and moves vanilla's own link off them.
-pub unsafe fn host_handle_departure(pid: u8, reason: &str) {
-    unsafe { host_departure(pid, reason, true) };
+pub unsafe fn host_handle_departure(pid: u8, reason: &str) -> bool {
+    unsafe { host_departure(pid, reason, true) }
 }
 
 /// `close_steam` = false keeps a Steam session open so a last message (a refusing BYE) still gets
-/// there; it is closed once that guest has left the lobby (`host_steam_discover`).
-unsafe fn host_departure(pid: u8, reason: &str, close_steam: bool) {
+/// there; it is closed once that guest has left the lobby (`host_steam_discover`). Returns `true`
+/// when `pid` was active and has now been departed.
+unsafe fn host_departure(pid: u8, reason: &str, close_steam: bool) -> bool {
     let idx = pid as usize;
     if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
-        return;
+        return false;
     }
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
     let (sock, sid, kept) = {
         let mut st = state::lock();
         if !st.peers[idx].active {
-            return;
+            return false;
         }
         let sock = st.peers[idx].tcp_socket;
         let sid = st.peers[idx].steam_id;
@@ -722,6 +868,7 @@ unsafe fn host_departure(pid: u8, reason: &str, close_steam: bool) {
         host_broadcast_raw(&wrap_envelope(0, 0, &encode_player_left(pid, kept)), None);
         host_broadcast_roster();
     }
+    true
 }
 
 /// Host: drop guest `pid` that may not stay (an unmodded game in a modded session): a vanilla BYE
@@ -733,11 +880,29 @@ unsafe fn host_refuse_guest(pid: u8, reason: &str) {
     }
 }
 
+/// Host (Steam, T-73): send the lobby-full notice + vanilla BYE to a slotless peer.
+unsafe fn host_send_full_steam_refusal(sid: u64, occupied: usize, max_players: usize, log: bool) {
+    let notice = crate::players::lobby_full_notice(occupied, max_players);
+    if log {
+        let pname = unsafe { steam_lobby::friend_persona_name(sid) };
+        mod_log!("Host: lobby is full ({occupied}/{max_players}); refusing Steam peer {sid} ({pname:?}).");
+    }
+    unsafe {
+        let _ = steam_lobby::accept_session(sid);
+        if !state::vanilla_session() {
+            let pkt = wrap_envelope(0, 0, &protocol::encode_notice(&notice));
+            let _ = steam_lobby::send_message(sid, &pkt);
+        }
+        let _ = steam_lobby::send_message(sid, &[vanilla_msg::BYE]);
+    }
+}
+
 /// Host, Steam: allocate slots for lobby members not seen yet and accept their sessions. Their
 /// MOD_HELLO and Hello then onboard them (`process_incoming_packet`).
 unsafe fn host_steam_discover(members: &[u64]) {
     let my_sid = unsafe { steam_lobby::my_steam_id() };
     let mut newly_added = Vec::new();
+    let mut full_refusals = Vec::new();
     {
         let mut st = state::lock();
         st.peers[0].active = true;
@@ -746,6 +911,7 @@ unsafe fn host_steam_discover(members: &[u64]) {
         // at the latest (a refused guest's was kept open for the BYE).
         let gone: Vec<u64> = st.departed_sids.iter().copied().filter(|s| !members.contains(s)).collect();
         st.departed_sids.retain(|s| members.contains(s));
+        st.refused_full_sids.retain(|&(s, _)| members.contains(&s));
         for sid in gone {
             unsafe { steam_lobby::close_session_force(sid) };
         }
@@ -757,6 +923,10 @@ unsafe fn host_steam_discover(members: &[u64]) {
                 st.peers[pid as usize].last_rx_ms = now_ms();
                 st.peers[pid as usize].since_ms = now_ms();
                 newly_added.push((pid, sid));
+            } else if let state::SlotlessSteamAction::RefuseFull { occupied, max_players } =
+                st.classify_slotless_steam_peer(sid)
+            {
+                full_refusals.push((sid, occupied, max_players));
             }
         }
     }
@@ -772,6 +942,9 @@ unsafe fn host_steam_discover(members: &[u64]) {
         unsafe {
             let _ = steam_lobby::accept_session(sid);
         }
+    }
+    for (sid, occupied, max_players) in full_refusals {
+        unsafe { host_send_full_steam_refusal(sid, occupied, max_players, true) };
     }
 }
 
@@ -851,10 +1024,22 @@ unsafe fn host_poll_tcp_accept() {
                 // Guests 2..N: onboarded when their MOD_HELLO + Hello arrive.
             }
             None => {
-                mod_log!("Host TCP lobby full; rejecting extra connection.");
+                let (occupied, max_players) = state::lock().guest_capacity_status();
+                let notice = crate::players::lobby_full_notice(occupied, max_players);
+                mod_log!("Host TCP lobby full ({occupied}/{max_players}); refusing extra connection.");
+                let mut buf = Vec::with_capacity(64);
+                let pkt = wrap_envelope(0, 0, &protocol::encode_notice(&notice));
+                let _ = tcp_queue_and_flush(client as usize, &mut buf, &pkt);
+                let _ = tcp_queue_and_flush(client as usize, &mut buf, &[vanilla_msg::BYE]);
                 unsafe {
-                    let _ = closesocket(client);
+                    let _ = shutdown(client, SD_SEND);
                 }
+                let mut list = CLOSING_TCP_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+                if list.len() >= 8 {
+                    let (old, _) = list.remove(0);
+                    unsafe { close_socket(old) };
+                }
+                list.push((client as usize, now_ms()));
             }
         }
     }
@@ -996,6 +1181,7 @@ unsafe fn process_incoming_packet(
 
     // Guest: the host's Hello decides the session kind (its MOD_HELLO came just before it).
     if !is_host && kind == vanilla_msg::HELLO && sender_id == 0 {
+        *JOIN_REFUSAL_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let modded = state::lock().host_modded == Some(true);
         if !modded {
             state::set_vanilla_session(true);
@@ -1123,6 +1309,9 @@ unsafe fn process_incoming_packet(
             }
             mod_msg::NOTICE if !is_host && sender_id == 0 => {
                 if let Some(text) = protocol::decode_notice(&payload) {
+                    if unsafe { *game::ptr_at::<u8>(rva::COOP_PEER_CONNECTED) } == 0 {
+                        *JOIN_REFUSAL_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.clone(), now_ms()));
+                    }
                     queue_tell(text);
                 }
             }
@@ -1243,6 +1432,7 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
             st.config_mtime = mtime;
             std::fs::read_to_string(&ini_path).ok().map(|txt| {
                 let new_cfg = crate::config::ModConfig::parse(&txt);
+                let max_changed = is_host && st.session_config.max_players != new_cfg.max_players;
                 st.local_config = new_cfg.clone();
                 if is_host {
                     if st.session_config.ownership_mode != new_cfg.ownership_mode
@@ -1262,13 +1452,13 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
                     }
                     st.session_config = new_cfg.clone();
                 }
-                new_cfg
+                (new_cfg, max_changed)
             })
         } else {
             None
         }
     };
-    if let Some(cfg) = reloaded_cfg {
+    if let Some((cfg, max_changed)) = reloaded_cfg {
         mod_log!(
             "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
             cfg.max_players,
@@ -1281,6 +1471,14 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
             cfg.absent_money
         );
         if is_host {
+            if max_changed && !state::vanilla_session() && unsafe { steam_lobby::steam_ready() } {
+                let is_steam = unsafe { *game::ptr_at::<u8>(rva::COOP_IS_STEAM) != 0 };
+                let lobby = unsafe { *game::ptr_at::<u64>(rva::COOP_LOBBY_ID) };
+                if is_steam && lobby != 0 {
+                    let ok = unsafe { steam_lobby::set_lobby_member_limit(lobby, cfg.max_players as i32) };
+                    mod_log!("Host: Steam lobby {lobby} member limit updated to {} (ok={ok}).", cfg.max_players);
+                }
+            }
             let pids: Vec<u8> = {
                 let st = state::lock();
                 st.peers[1..]
@@ -1390,6 +1588,7 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
             // TCP Host: accept new guests + poll all active guest sockets.
             if !vanilla {
                 unsafe { host_poll_tcp_accept() };
+                unsafe { poll_closing_tcp_sockets() };
             }
 
             let raw_packets: Vec<(u8, Vec<u8>)> = {
@@ -1399,17 +1598,19 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     if !p.active || p.tcp_socket == 0 {
                         continue;
                     }
-                    let ok_send = tcp_flush_only(p.tcp_socket, &mut p.tcp_send_buf);
-                    let (frames, alive, err) = tcp_poll_frames(p.tcp_socket, &mut p.tcp_recv_buf);
+                    let (ok_send, send_err) = tcp_flush_only(p.tcp_socket, &mut p.tcp_send_buf);
+                    let (frames, ok_recv, recv_err) = tcp_poll_frames(p.tcp_socket, &mut p.tcp_recv_buf);
                     for f in frames {
                         pkts.push((p.player_id, f));
                     }
-                    if !ok_send || !alive || p.send_failed {
-                        let why = if p.send_failed {
-                            "stopped reading (send failed or backlog over the limit)".to_string()
-                        } else {
-                            format!("disconnected (socket error {err})")
-                        };
+                    if let Some(why) = tcp_peer_disconnect_reason(
+                        ok_send,
+                        send_err,
+                        ok_recv,
+                        recv_err,
+                        p.send_failed,
+                        p.send_error,
+                    ) {
                         host_departures.push((p.player_id, why));
                     }
                 }
@@ -1450,8 +1651,31 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                             }
                         }
                         None => {
-                            if crate::logger::verbose() {
-                                mod_log!("Host: dropped a {}-byte Steam message from {sid}, who has no slot.", raw.len());
+                            let (action, rx_resend) = {
+                                let mut st = state::lock();
+                                let action = st.classify_slotless_steam_peer(sid);
+                                let rx_resend = if action == state::SlotlessSteamAction::Ignore {
+                                    st.take_full_refusal_rx_resend(sid)
+                                } else {
+                                    None
+                                };
+                                (action, rx_resend)
+                            };
+                            match action {
+                                state::SlotlessSteamAction::RefuseFull { occupied, max_players } => {
+                                    unsafe { host_send_full_steam_refusal(sid, occupied, max_players, true) };
+                                }
+                                state::SlotlessSteamAction::DropUnknownOnce => {
+                                    mod_log!(
+                                        "Host: dropped a {}-byte Steam message from {sid}, who has no slot (further drops from this peer are silent).",
+                                        raw.len()
+                                    );
+                                }
+                                state::SlotlessSteamAction::Ignore => {
+                                    if let Some((occupied, max_players)) = rx_resend {
+                                        unsafe { host_send_full_steam_refusal(sid, occupied, max_players, false) };
+                                    }
+                                }
                             }
                         }
                     }
@@ -1491,7 +1715,7 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                 }
             };
             let mut pre_hello_patched = false;
-            let (frames, alive, recv_err, send_failed) = {
+            let (frames, ok_send, send_err, ok_recv, recv_err, send_failed, prev_send_err) = {
                 let mut st = state::lock();
                 // Drain any bytes vanilla queued in LINK_TCP_SEND_BUF before our hooks finished installing (e.g. CLI --coop-join Hello).
                 let van_send = unsafe { &mut *game::ptr_at::<game::OdinDynArray<u8>>(rva::LINK_TCP_SEND_BUF) };
@@ -1507,25 +1731,20 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     st.peers[0].tcp_send_buf.extend_from_slice(pre);
                     van_send.len = 0;
                 }
-                let ok_send = tcp_flush_only(sock, &mut st.peers[0].tcp_send_buf);
+                let (ok_send, send_err) = tcp_flush_only(sock, &mut st.peers[0].tcp_send_buf);
                 let (frames, ok_recv, recv_err) = tcp_poll_frames(sock, &mut st.peers[0].tcp_recv_buf);
-                (frames, ok_send && ok_recv, recv_err, st.peers[0].send_failed)
+                (frames, ok_send, send_err, ok_recv, recv_err, st.peers[0].send_failed, st.peers[0].send_error)
             };
             if pre_hello_patched {
                 mod_log!("Guest: Hello queued before the hooks were up; MOD_HELLO sent ahead of it.");
             }
-            if !alive {
-                let err = if recv_err != 0 { recv_err } else { unsafe { WSAGetLastError() } };
-                // Clean close, reset, or a keepalive timeout on a silent drop: the host is gone.
-                if matches!(err, 0 | WSAECONNRESET | WSAECONNABORTED | WSAETIMEDOUT | WSAENETRESET) {
-                    mod_log!("Guest: connection to host lost (socket error {err}).");
-                    unsafe {
-                        *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
-                    }
+            if let Some(err) = guest_tcp_fatal_error(ok_send, send_err, ok_recv, recv_err) {
+                mod_log!("Guest: connection to host lost (socket error {err}).");
+                unsafe {
+                    *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
                 }
-            }
-            if send_failed {
-                mod_log!("Guest: the host stopped reading (send backlog over the limit): link lost.");
+            } else if send_failed {
+                mod_log!("Guest: send to the host failed (socket error {prev_send_err}): link lost.");
                 unsafe {
                     *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
                 }
@@ -1598,17 +1817,46 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
     }
 
     // Host: guests that are gone, now that their last frames went through.
+    let mut departed_any = false;
     for (pid, reason) in host_departures {
-        unsafe { host_handle_departure(pid, &reason) };
+        if unsafe { host_handle_departure(pid, &reason) } {
+            departed_any = true;
+        }
     }
     if is_host {
+        let remaining = {
+            let st = state::lock();
+            st.peers[1..].iter().filter(|p| p.active).count()
+        };
+        let action = host_post_departure_action(
+            departed_any,
+            state::vanilla_session(),
+            IN_COOP_LEAVE.load(Ordering::Relaxed),
+            remaining,
+            unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) },
+            unsafe { *game::ptr_at::<u8>(rva::COOP_PEER_CONNECTED) } != 0,
+            link_kind,
+            unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) },
+        );
+        match action {
+            HostPostDeparture::NotifyVanillaBye => {
+                mod_log!("Host: last guest disconnected; notifying vanilla (BYE) immediately.");
+                let mut bye = [vanilla_msg::BYE];
+                unsafe { planning::call_orig_handle_msg(&mut bye, ctx) };
+            }
+            HostPostDeparture::ResetTcpListening => {
+                mod_log!("Host: unconnected TCP peer dropped; returning link to listening.");
+                unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) = 1 };
+            }
+            HostPostDeparture::KeepSession => {}
+        }
         let dirty = std::mem::replace(&mut state::lock().roster_dirty, false);
-        if dirty {
+        if dirty && unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 0 {
             unsafe { host_broadcast_roster() };
         }
     }
     // Colours, the other guests' cursors and build owners, when they changed.
-    if !IN_COOP_LEAVE.load(Ordering::Relaxed) {
+    if !IN_COOP_LEAVE.load(Ordering::Relaxed) && unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 0 {
         unsafe { players_net::tick(is_host) };
     }
 
@@ -1661,6 +1909,7 @@ unsafe extern "C" fn detour_link_close(link: *mut c_void, ctx: *mut c_void) {
                     steam_lobby::close_session_force(sid);
                 }
             }
+            close_all_closing_tcp_sockets();
         }
     }
 
@@ -1687,6 +1936,18 @@ unsafe extern "C" fn detour_coop_leave(ctx: *mut c_void) {
     plan_host::reset_session();
     IN_COOP_LEAVE.store(false, Ordering::SeqCst);
     mod_log!("Co-op session left and mod state reset.");
+    // T-73: if a joining guest was just refused (e.g. "Lobby is full (4/4)"), re-apply that
+    // notice after vanilla's BYE / connection-lost flash so the player sees the real reason.
+    if let Some(msg) = take_fresh_join_notice(
+        &mut *JOIN_REFUSAL_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
+        now_ms(),
+    ) {
+        PENDING_TELLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|t| t != &msg);
+        unsafe { ui::tell_player(&msg, ctx) };
+    }
 }
 
 pub unsafe fn install() -> Result<usize, String> {
@@ -1730,5 +1991,66 @@ mod tests {
         assert!(may_send(&p, &relayed) && may_send(&p, &roster));
         p.active = false;
         assert!(!may_send(&p, &vanilla_pkt));
+    }
+
+    #[test]
+    fn join_refusal_notice_survives_within_window_and_expires_after() {
+        let mut slot = Some(("Lobby is full (4/4)".to_string(), 10_000));
+        assert_eq!(take_fresh_join_notice(&mut slot, 10_500).as_deref(), Some("Lobby is full (4/4)"));
+        // Consumed once.
+        assert_eq!(take_fresh_join_notice(&mut slot, 10_600), None);
+        // Expired notice is dropped.
+        let mut old = Some(("Lobby is full (4/4)".to_string(), 10_000));
+        assert_eq!(take_fresh_join_notice(&mut old, 10_000 + JOIN_REFUSAL_WINDOW_MS + 1), None);
+        assert!(old.is_none());
+    }
+
+    #[test]
+    fn hard_tcp_errors_trigger_immediate_disconnect_and_last_guest_notifies_vanilla() {
+        // Hard errors (10054, 10053, EOF 0, timeout, netreset) are fatal on host and guest.
+        for err in [0, WSAECONNRESET, WSAECONNABORTED, WSAETIMEDOUT, WSAENETRESET] {
+            assert!(is_hard_tcp_error(err), "expected hard error for {err}");
+        }
+        assert!(!is_hard_tcp_error(WSAEWOULDBLOCK));
+
+        // Host disconnect reason preserves exact error from recv, send, or prior send_failed.
+        assert_eq!(tcp_peer_disconnect_reason(true, 0, true, 0, false, 0), None);
+        assert!(tcp_peer_disconnect_reason(true, 0, false, WSAECONNRESET, false, 0).unwrap().contains("10054"));
+        assert!(tcp_peer_disconnect_reason(true, 0, false, WSAECONNABORTED, false, 0).unwrap().contains("10053"));
+        assert!(tcp_peer_disconnect_reason(true, 0, false, 0, false, 0).unwrap().contains("EOF"));
+        assert!(tcp_peer_disconnect_reason(false, WSAECONNRESET, true, 0, false, 0).unwrap().contains("10054"));
+        assert!(tcp_peer_disconnect_reason(true, 0, true, 0, true, WSAECONNRESET).unwrap().contains("10054"));
+
+        // Guest preserves a send-side 10054 even when recv returned WSAEWOULDBLOCK (ok_recv = true).
+        assert_eq!(guest_tcp_fatal_error(false, WSAECONNRESET, true, 0), Some(WSAECONNRESET));
+        assert_eq!(guest_tcp_fatal_error(true, 0, false, 0), Some(0));
+        assert_eq!(guest_tcp_fatal_error(true, 0, true, 0), None);
+
+        // Host post-departure:
+        // - remaining guests > 0 -> keep session alive (roster updated by host_departure).
+        assert_eq!(
+            host_post_departure_action(true, false, false, 1, 2, true, 2, 2),
+            HostPostDeparture::KeepSession
+        );
+        // - last connected guest died without BYE -> notify vanilla BYE immediately (fixes 10+ s hang).
+        assert_eq!(
+            host_post_departure_action(true, false, false, 0, 2, true, 2, 2),
+            HostPostDeparture::NotifyVanillaBye
+        );
+        // - duplicate departure after BYE already left -> KeepSession (no double BYE).
+        assert_eq!(
+            host_post_departure_action(false, false, false, 0, 0, false, 2, 0),
+            HostPostDeparture::KeepSession
+        );
+        // - unconnected TCP peer died before Hello -> back to listening (LINK_STATE = 1).
+        assert_eq!(
+            host_post_departure_action(true, false, false, 0, 1, false, 2, 2),
+            HostPostDeparture::ResetTcpListening
+        );
+        // - vanilla 2P session -> host_departure already set LINK_STATE = 3.
+        assert_eq!(
+            host_post_departure_action(true, true, false, 0, 2, true, 2, 3),
+            HostPostDeparture::KeepSession
+        );
     }
 }

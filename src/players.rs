@@ -437,6 +437,11 @@ pub fn refused_no_mod_notice(who: &str) -> String {
     format!("CO-OP: {} can't join: no More Players mod.", short_name(who.trim(), 12))
 }
 
+/// Notice sent to a joiner refused because the lobby is already at `max_players` (T-73).
+pub fn lobby_full_notice(occupied: usize, max_players: usize) -> String {
+    format!("Lobby is full ({occupied}/{max_players})")
+}
+
 // ---------------------------------------------------------------- pings
 
 /// Vanilla's pings (`rva::PING_RING`): 8 entries of 16 bytes, `+0` position `[2]f32`, `+8` age
@@ -724,6 +729,9 @@ mod tests {
         assert!(no_mod_notice("A very long Steam persona name").chars().count() <= 54);
         assert!(refused_no_mod_notice("A very long Steam persona name").chars().count() <= 54);
         assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no More Players mod.");
+        assert_eq!(lobby_full_notice(4, 4), "Lobby is full (4/4)");
+        assert_eq!(lobby_full_notice(8, 8), "Lobby is full (8/8)");
+        assert!(lobby_full_notice(8, 8).chars().count() <= 54);
     }
 
     #[test]

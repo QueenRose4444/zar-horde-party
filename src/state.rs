@@ -106,6 +106,8 @@ pub struct PeerSlot {
     pub last_rx_ms: u64,
     /// Host: a send to this guest failed or its send buffer overflowed: drop it on the next poll.
     pub send_failed: bool,
+    /// Last WinSock error observed on a failed send (`0` = backlog limit or clean close).
+    pub send_error: i32,
     pub name: String,
     pub steam_id: u64,
     pub tcp_socket: usize,
@@ -162,6 +164,7 @@ impl PeerSlot {
             since_ms: 0,
             last_rx_ms: 0,
             send_failed: false,
+            send_error: 0,
             name: String::new(),
             steam_id: 0,
             tcp_socket: 0,
@@ -213,6 +216,17 @@ pub struct PendingSaveJoin {
     /// True when held because the guest joined during battle/results (deferred delivery semantics);
     /// false when joined in planning and held only because stage money terms were not ready yet.
     pub from_battle_or_results: bool,
+}
+
+/// Host (Steam, T-73): once-only decision for a Steam peer with no active slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotlessSteamAction {
+    /// Already active, already refused/departed, or invalid sid (`0`): drop silently.
+    Ignore,
+    /// Lobby is at `max_players`; newly recorded in `departed_sids` so refusal + log happen once.
+    RefuseFull { occupied: usize, max_players: usize },
+    /// Lobby is not full (stray peer outside lobby): log once, then drop silently.
+    DropUnknownOnce,
 }
 
 pub struct ModState {
@@ -317,10 +331,10 @@ pub struct ModState {
     pub plan_batch: Option<PlanBatch>,
     /// A battle start was put off while guest edits were pending; try again when they are done.
     pub start_deferred: bool,
-    /// Host: each guest's (and `ORPHAN`'s / unknown builders') unit value at the last reprice
-    /// check, and the per-builder split of the last reprice vanilla charged (review finding 6).
+    /// Host: each guest's (and `ORPHAN`'s / parked / unknown builders') unit value at the last
+    /// reprice check, and the per-builder split of the last reprice vanilla charged (review finding 6, T-76).
     pub reprice_base: Vec<(u8, f32)>,
-    pub reprice_split: Option<Vec<(u8, f32)>>,
+    pub reprice_split: Option<crate::plan::RepriceSplit>,
     /// Who built each guest-side board line.
     pub owners: OwnerBook,
     /// Set while the host's own planning tick runs (see `HostTickSnap`).
@@ -347,8 +361,16 @@ pub struct ModState {
     /// Guest: what the host's MOD_HELLO said (None = none seen yet; Some(false) = other version).
     pub host_modded: Option<bool>,
     /// Host (Steam): guests that left or were dropped but may still be listed in the lobby for a
-    /// while. They are not re-added until they have left the lobby (T4-5/T4-6).
+    /// while. They are not re-added until they have left the lobby (T4-5/T4-6). Also holds peers
+    /// refused for a full lobby (T-73) so they are refused and logged once until they leave.
     pub departed_sids: Vec<u64>,
+    /// Host (Steam, T-73): `(sid, replied_on_rx)` for peers refused for a full lobby while still
+    /// in the lobby, so if an early refusal sent at discovery arrived before the peer opened its
+    /// session, its first incoming message gets one quiet resend (no second log line).
+    pub refused_full_sids: Vec<(u64, bool)>,
+    /// Host (Steam, T-73): unknown slotless peers already logged once while not full, so stray
+    /// messages never spam the log.
+    pub dropped_unknown_sids: Vec<u64>,
 
     /// Host: who holds which slot of the co-op save, and the slots of players who are away
     /// (`coop_save`). None until a continue loads one or the first save or join needs one.
@@ -451,6 +473,8 @@ impl ModState {
             logged_share_skip: false,
             host_modded: None,
             departed_sids: Vec::new(),
+            refused_full_sids: Vec::new(),
+            dropped_unknown_sids: Vec::new(),
             saves: None,
             cash_report_sent: None,
             stage_cash_stage: None,
@@ -492,6 +516,8 @@ impl ModState {
         self.money_live = false;
         self.host_modded = None;
         self.departed_sids.clear();
+        self.refused_full_sids.clear();
+        self.dropped_unknown_sids.clear();
         self.saves = None;
         self.cash_report_sent = None;
         self.stage_cash_stage = None;
@@ -598,6 +624,30 @@ impl ModState {
         true
     }
 
+    /// Keep `reprice_base` aligned whenever build ownership keys are reassigned (guest leave ->
+    /// parked, rejoin/reclaim, or orphan), so a key rename never looks like a +/- unit-value
+    /// delta on the next `detour_reprice_calc` (T-76).
+    pub fn reassign_reprice_base(&mut self, from: u8, to: u8) {
+        if from == to {
+            return;
+        }
+        let mut moved = 0.0f32;
+        self.reprice_base.retain(|&(k, v)| {
+            if k == from {
+                moved += v;
+                false
+            } else {
+                true
+            }
+        });
+        if moved != 0.0 {
+            match self.reprice_base.iter_mut().find(|(k, _)| *k == to) {
+                Some((_, v)) => *v += moved,
+                None => self.reprice_base.push((to, moved)),
+            }
+        }
+    }
+
     /// A guest's planning state goes away with them: their queued edits are dropped and their builds
     /// stay on the board as nobody's (`ORPHAN`).
     pub fn forget_planner(&mut self, pid: u8) {
@@ -608,6 +658,7 @@ impl ModState {
         self.planners[idx] = PlannerSlot::default();
         self.plan_edits.retain(|(s, _)| *s != pid);
         self.owners.orphan_player(pid);
+        self.reassign_reprice_base(pid, crate::plan::ORPHAN);
         // Its batch may still be open in vanilla: it finishes as nobody's (review finding 4).
         if let Some(b) = self.plan_batch.as_mut().filter(|b| b.sender == pid) {
             b.orphaned = true;
@@ -808,6 +859,51 @@ impl ModState {
             .iter()
             .find(|p| p.active && p.steam_id == steam_id)
             .map(|p| p.player_id)
+    }
+
+    /// `(occupied_slots, max_players)` including the host slot `0` and any active guest or
+    /// mid-battle ghost holding a slot in `1..max_players` (T-73).
+    pub fn guest_capacity_status(&self) -> (usize, usize) {
+        let limit = self.session_config.max_players.clamp(2, MAX_SUPPORTED_PLAYERS);
+        let guests = self.peers[1..limit]
+            .iter()
+            .filter(|p| p.active || p.is_battle_ghost())
+            .count();
+        (1 + guests, limit)
+    }
+
+    /// Host (Steam, T-73): decide once-only handling for a peer `sid` that has no active slot.
+    pub fn classify_slotless_steam_peer(&mut self, sid: u64) -> SlotlessSteamAction {
+        if sid == 0 || self.find_steam_guest(sid).is_some() || self.departed_sids.contains(&sid) {
+            return SlotlessSteamAction::Ignore;
+        }
+        let (occupied, max_players) = self.guest_capacity_status();
+        if occupied >= max_players {
+            self.departed_sids.push(sid);
+            if !self.refused_full_sids.iter().any(|&(s, _)| s == sid) {
+                self.refused_full_sids.push((sid, false));
+            }
+            SlotlessSteamAction::RefuseFull { occupied, max_players }
+        } else if self.dropped_unknown_sids.contains(&sid) {
+            SlotlessSteamAction::Ignore
+        } else {
+            if self.dropped_unknown_sids.len() < 64 {
+                self.dropped_unknown_sids.push(sid);
+            }
+            SlotlessSteamAction::DropUnknownOnce
+        }
+    }
+
+    /// Host (Steam, T-73): if `sid` was already refused at lobby discovery and just sent its first
+    /// message (confirming its session is open), return `Some((occupied, max_players))` once so the
+    /// host can quietly resend `NOTICE` + `BYE` without logging a second time.
+    pub fn take_full_refusal_rx_resend(&mut self, sid: u64) -> Option<(usize, usize)> {
+        let entry = self.refused_full_sids.iter_mut().find(|(s, _)| *s == sid)?;
+        if entry.1 {
+            return None;
+        }
+        entry.1 = true;
+        Some(self.guest_capacity_status())
     }
 
     /// Find existing slot by SteamID, or allocate the lowest free guest slot `1..max_players`.
@@ -1393,5 +1489,84 @@ mod tests {
         assert!(host.resolve_shown_colors());
         assert_eq!(host.color_of(3), cyan);
         assert_eq!(host.color_of(4), purple);
+    }
+
+    #[test]
+    fn slotless_steam_peer_refused_once_when_full_and_dropped_once_when_stray() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.session_config.max_players = 4;
+        assert_eq!(st.guest_capacity_status(), (1, 4));
+        // Stray peer while lobby still has room: logged once, then silent.
+        assert_eq!(st.classify_slotless_steam_peer(9001), SlotlessSteamAction::DropUnknownOnce);
+        assert_eq!(st.classify_slotless_steam_peer(9001), SlotlessSteamAction::Ignore);
+
+        // Fill slots 1..=3 (4 players total with host).
+        assert_eq!(st.find_or_alloc_steam_guest(101), Some((1, true)));
+        assert_eq!(st.find_or_alloc_steam_guest(102), Some((2, true)));
+        assert_eq!(st.find_or_alloc_steam_guest(103), Some((3, true)));
+        assert_eq!(st.guest_capacity_status(), (4, 4));
+
+        // 5th player enters full lobby: refused + logged once; repeated PINGs are silent.
+        assert_eq!(st.find_or_alloc_steam_guest(104), None);
+        assert_eq!(
+            st.classify_slotless_steam_peer(104),
+            SlotlessSteamAction::RefuseFull { occupied: 4, max_players: 4 }
+        );
+        // First incoming message from an already-refused peer gets one quiet resend, then none.
+        assert_eq!(st.take_full_refusal_rx_resend(104), Some((4, 4)));
+        assert_eq!(st.take_full_refusal_rx_resend(104), None);
+        assert_eq!(st.classify_slotless_steam_peer(104), SlotlessSteamAction::Ignore);
+        assert_eq!(st.classify_slotless_steam_peer(104), SlotlessSteamAction::Ignore);
+        assert!(st.departed_sids.contains(&104));
+
+        // Active guest is never treated as slotless.
+        assert_eq!(st.classify_slotless_steam_peer(102), SlotlessSteamAction::Ignore);
+        assert_eq!(st.classify_slotless_steam_peer(0), SlotlessSteamAction::Ignore);
+
+        // Once 104 leaves the lobby, departed_sids & refused_full_sids drop it; retrying refuses once again.
+        st.departed_sids.retain(|&s| s != 104);
+        st.refused_full_sids.retain(|&(s, _)| s != 104);
+        assert_eq!(
+            st.classify_slotless_steam_peer(104),
+            SlotlessSteamAction::RefuseFull { occupied: 4, max_players: 4 }
+        );
+
+        // If a slot opens (slot 3 leaves outside battle) and 104 left the lobby, 104 can join now.
+        st.mark_departed(3, None, false);
+        st.departed_sids.retain(|&s| s != 104);
+        st.refused_full_sids.retain(|&(s, _)| s != 104);
+        assert_eq!(st.guest_capacity_status(), (3, 4));
+        assert_eq!(st.find_or_alloc_steam_guest(104), Some((3, true)));
+
+        // A mid-battle ghost still occupies its slot until battle end.
+        st.battle_active = true;
+        st.peers[3].battle_member = true;
+        st.mark_departed(3, Some(10), true);
+        assert_eq!(st.guest_capacity_status(), (4, 4));
+        assert_eq!(
+            st.classify_slotless_steam_peer(105),
+            SlotlessSteamAction::RefuseFull { occupied: 4, max_players: 4 }
+        );
+
+        st.reset_session();
+        assert!(st.dropped_unknown_sids.is_empty());
+        assert!(st.refused_full_sids.is_empty());
+        assert!(st.departed_sids.is_empty());
+    }
+
+    #[test]
+    fn reassign_reprice_base_tracks_park_and_rejoin_without_spurious_delta() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        let p4 = crate::plan::parked_owner(3);
+        st.reprice_base = vec![(1, 205.2), (3, 300.0)];
+        // Guest 3 leaves -> parked as 243: baseline moves cleanly from 3 to 243.
+        st.reassign_reprice_base(3, p4);
+        assert_eq!(st.reprice_base, vec![(1, 205.2), (p4, 300.0)]);
+        // Guest rejoins into slot 2 -> baseline moves cleanly from 243 to 2.
+        st.reassign_reprice_base(p4, 2);
+        assert_eq!(st.reprice_base, vec![(1, 205.2), (2, 300.0)]);
+        // Merging into an existing key sums their baselines.
+        st.reassign_reprice_base(2, 1);
+        assert_eq!(st.reprice_base, vec![(1, 505.2)]);
     }
 }

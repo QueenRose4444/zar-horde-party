@@ -1727,6 +1727,126 @@ pub fn reprice_counted_total(deltas: &[(u8, f32)], hide_parked: bool) -> f32 {
         .sum()
 }
 
+/// Minimum unit-value delta vanilla's `sub_1403ed700` treats as a real reprice (`0x14066c284`).
+pub const REPRICE_EPS: f32 = 0.01;
+
+/// Per-builder reprice split captured in `detour_reprice_calc`, together with whether parked
+/// builds were hidden from vanilla's partner index during that call (T-76 / D-24).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepriceSplit {
+    pub deltas: Vec<(u8, f32)>,
+    pub hide_parked: bool,
+}
+
+/// Outcome of attributing a host-edit reprice across active guests and parked (away) save slots
+/// (T-76 / D-24).
+///
+/// Vanilla sign convention: a negative unit-value delta (`-34.20`, unit got cheaper inside a new
+/// safe zone) is a credit (`+34.20` cash) to its builder; a positive delta (`+34.20`, zone
+/// deleted) is a charge (`-34.20` cash).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RepricePlan {
+    /// `(guest_pid, reprice_delta)` to add to each active guest's `COOP_REPRICE`.
+    pub guest_charges: Vec<(u8, f32)>,
+    /// `(save_slot, cash_delta)` to add to each parked slot's waiting money (`-v`).
+    pub parked_money_deltas: Vec<(u8, f64)>,
+    /// Offset to add to the host's `LOCAL_MONEY` so the team total stays unchanged (`+sum(v)` when
+    /// `hide_parked` is true because vanilla's safe-zone rebuild already applied `-v` to host's
+    /// `LOCAL_MONEY`; `0.0` when `hide_parked` is false).
+    pub host_money_delta: f32,
+}
+
+/// Decide whether a `detour_reprice_calc` measurement reconciles with vanilla's return value `r`
+/// and should be kept for `finish_host_tick`.
+///
+/// Accepts both normal reprices (`vanilla_r != 0.0`) and parked-only reprices under `host_controls`
+/// (`hide_parked == true`, `vanilla_r == 0.0`, at least one parked builder with `|v| >= REPRICE_EPS`).
+pub fn accept_reprice_split(
+    charge: u8,
+    vanilla_r: f32,
+    deltas: Option<Vec<(u8, f32)>>,
+    hide_parked: bool,
+) -> Option<RepriceSplit> {
+    if charge == 0 {
+        return None;
+    }
+    let d = deltas?;
+    let has_parked_delta =
+        hide_parked && d.iter().any(|&(k, v)| parked_slot(k).is_some() && v.abs() >= REPRICE_EPS);
+    if vanilla_r == 0.0 && !has_parked_delta {
+        return None;
+    }
+    let total = reprice_counted_total(&d, hide_parked);
+    let ok = (total - vanilla_r).abs() <= REPRICE_EPS * vanilla_r.abs().max(1.0);
+    ok.then_some(RepriceSplit { deltas: d, hide_parked })
+}
+
+/// T-76 check against vanilla (Opus review of the v0.1.4 job): crediting an away builder's
+/// reprice share moves `host_money_delta` off the host, on the assumption that vanilla already
+/// moved that share onto the host's cash this tick. Only true when the host's actual money change
+/// this tick (`host_tick_delta`) contains it; otherwise the parked credit is skipped.
+pub fn parked_share_seen(host_tick_delta: f32, host_money_delta: f32) -> bool {
+    let want = -host_money_delta;
+    if want.abs() < REPRICE_EPS {
+        return true;
+    }
+    let tol = REPRICE_EPS * want.abs().max(1.0);
+    if want > 0.0 { host_tick_delta >= want - tol } else { host_tick_delta <= want + tol }
+}
+
+/// Parked owner keys (`0xF0 | slot`) whose non-zone unit build was removed, upgraded, or moved in
+/// this host tick. Vanilla's `sub_1403b9fa0` drops those unit lines from `OWNED_LINES` before
+/// `sub_1403ed700` runs, producing a unit-value drop that is a sale/upgrade, not a reprice.
+/// Safe zones/walls (`zone`) are not unit types `4..10` and never contribute to `FN_OWN_UNITS_VALUE`.
+pub fn excluded_parked_reprice_owners(
+    parked_removed: &[(String, u8)],
+    parked_updated: &[(String, String, u8)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (line, po) in parked_removed {
+        if base_kind(line) != "zone" && !out.contains(po) {
+            out.push(*po);
+        }
+    }
+    for (old, _, po) in parked_updated {
+        if base_kind(old) != "zone" && !out.contains(po) {
+            out.push(*po);
+        }
+    }
+    out
+}
+
+/// Split a host-edit reprice across active guests and parked (away) save slots (T-76 / D-24),
+/// preserving the team money invariant (`host + sum(active guests) + sum(parked)` unchanged).
+pub fn plan_host_reprice(
+    split: &RepriceSplit,
+    guests: &[u8],
+    parked_slots: &[u8],
+    excluded_parked_owners: &[u8],
+) -> RepricePlan {
+    let mut out = RepricePlan::default();
+    let mut host_offset = 0.0f64;
+    for &(o, v) in &split.deltas {
+        if v == 0.0 || !v.is_finite() {
+            continue;
+        }
+        if guests.contains(&o) {
+            out.guest_charges.push((o, v));
+        } else if let Some(slot) = parked_slot(o)
+            && v.abs() >= REPRICE_EPS
+            && parked_slots.contains(&slot)
+            && !excluded_parked_owners.contains(&o)
+        {
+            out.parked_money_deltas.push((slot, -f64::from(v)));
+            if split.hide_parked {
+                host_offset += f64::from(v);
+            }
+        }
+    }
+    out.host_money_delta = host_offset as f32;
+    out
+}
+
 /// Which of a guest's planning values a money move changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoneyField {
@@ -1758,6 +1878,22 @@ pub fn batch_money_moves(transfers: &[Transfer], sender: u8, sender_present: boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parked_share_needs_the_host_money_change() {
+        use super::parked_share_seen;
+        // Vanilla credited the host +34.20 for the away garrison: move it off the host.
+        assert!(parked_share_seen(34.2, -34.2));
+        assert!(parked_share_seen(50.0, -34.2));
+        // The host's money did not rise by the share (or fell): skip the parked credit.
+        assert!(!parked_share_seen(0.0, -34.2));
+        assert!(!parked_share_seen(-1206.14, -34.2));
+        // A charge (away build gained value): the host must have paid it.
+        assert!(parked_share_seen(-20.0, 20.0));
+        assert!(!parked_share_seen(0.0, 20.0));
+        // Nothing to move.
+        assert!(parked_share_seen(0.0, 0.0));
+    }
+
     use super::*;
 
     const ZA: &str = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11135.242 11452.659 1 1 1";
@@ -2942,5 +3078,79 @@ mod tests {
         assert_eq!(owners.get(&survived), Some(parked_owner(3)));
         assert_eq!(owners.get(&destroyed), None);
         assert_eq!(owners.get(&host_g), None);
+    }
+
+    #[test]
+    fn host_reprice_credits_parked_slot_and_conserves_team_money() {
+        // Live4 run 2 exact numbers: host drew a safe zone over garrisons of P2 (1), P3 (2), and
+        // away P4 (slot 3 -> parked_owner(3) = 243) under absent_builds = host_controls.
+        let p4 = parked_owner(3);
+        let deltas = vec![(1u8, -33.200012f32), (2u8, -35.200012f32), (p4, -34.200012f32)];
+        let split = accept_reprice_split(1, -68.400024, Some(deltas.clone()), true).expect("live4 split");
+        let plan = plan_host_reprice(&split, &[1, 2], &[3], &[]);
+        assert_eq!(plan.guest_charges, vec![(1, -33.200012), (2, -35.200012)]);
+        assert_eq!(plan.parked_money_deltas.len(), 1);
+        assert_eq!(plan.parked_money_deltas[0].0, 3);
+        assert!((plan.parked_money_deltas[0].1 - 34.200012).abs() < 1e-4);
+        assert!((plan.host_money_delta - (-34.200012)).abs() < 1e-4);
+        // Team total before our parked-share transfer (vanilla already added +34.20 to host):
+        let host_after_vanilla = 8709.062f64;
+        let p2_after = 10220.00f64;
+        let p3_after = 10210.00f64;
+        let p4_parked_before = 4852.13f64;
+        let team_before = host_after_vanilla + p2_after + p3_after + p4_parked_before;
+        let host_after = host_after_vanilla + f64::from(plan.host_money_delta);
+        let p4_parked_after = p4_parked_before + plan.parked_money_deltas[0].1;
+        let team_after = host_after + p2_after + p3_after + p4_parked_after;
+        assert!((team_after - team_before).abs() < 1e-5, "team total drifted: {team_before} -> {team_after}");
+
+        // Parked-only reprice under host_controls: vanilla returns r = 0.0 because no active guest
+        // unit moved; must still credit P4 and debit host by the exact same amount.
+        let parked_only = accept_reprice_split(1, 0.0, Some(vec![(1, 0.0), (p4, -34.20)]), true)
+            .expect("parked-only split");
+        let po_plan = plan_host_reprice(&parked_only, &[1, 2], &[3], &[]);
+        assert!(po_plan.guest_charges.is_empty());
+        assert_eq!(po_plan.parked_money_deltas.len(), 1);
+        assert!((po_plan.parked_money_deltas[0].1 - 34.20).abs() < 1e-4);
+        assert!((po_plan.host_money_delta + 34.20).abs() < 1e-4);
+
+        // Deleting a safe zone over away P4's garrison (positive unit delta +34.20): parked money
+        // is charged -34.20 and host gets +34.20 back (undoing vanilla's charge to host).
+        let del_split = accept_reprice_split(1, 0.0, Some(vec![(p4, 34.20)]), true).expect("delete split");
+        let del_plan = plan_host_reprice(&del_split, &[1], &[3], &[]);
+        assert!((del_plan.parked_money_deltas[0].1 - (-34.20)).abs() < 1e-4);
+        assert!((del_plan.host_money_delta - 34.20).abs() < 1e-4);
+
+        // Under absent_builds = locked (hide_parked = false), vanilla did NOT adjust host's
+        // LOCAL_MONEY for P4 and included -34.20 in r = -102.60; host_money_delta MUST be 0.0.
+        let locked_split = accept_reprice_split(1, -102.60004, Some(deltas), false).expect("locked split");
+        let locked_plan = plan_host_reprice(&locked_split, &[1, 2], &[3], &[]);
+        assert_eq!(locked_plan.guest_charges, vec![(1, -33.200012), (2, -35.200012)]);
+        assert!((locked_plan.parked_money_deltas[0].1 - 34.200012).abs() < 1e-4);
+        assert_eq!(locked_plan.host_money_delta, 0.0);
+
+        // Host upgrading/selling P4's garrison drops that line from OWNED_LINES -> excluded!
+        let excl_upg = excluded_parked_reprice_owners(
+            &[],
+            &[("p garrison = 1 2 1".into(), "p garrison = 1 2 2".into(), p4)],
+        );
+        assert_eq!(excl_upg, vec![p4]);
+        let fake_upg = accept_reprice_split(1, 0.0, Some(vec![(p4, -205.20)]), true).unwrap();
+        let upg_plan = plan_host_reprice(&fake_upg, &[1], &[3], &excl_upg);
+        assert!(upg_plan.parked_money_deltas.is_empty());
+        assert_eq!(upg_plan.host_money_delta, 0.0);
+
+        // Deleting an away player's ZONE (not a unit) does NOT exclude that player's garrison reprice.
+        let excl_zone = excluded_parked_reprice_owners(&[("p zone = 4 0 0 1 0 1 1 0 1 1 1 1 1".into(), p4)], &[]);
+        assert!(excl_zone.is_empty());
+
+        // If slot 3 is not parked in SaveSession, do not debit host (prevents losing money).
+        let no_slot = plan_host_reprice(&parked_only, &[1], &[], &[]);
+        assert!(no_slot.parked_money_deltas.is_empty());
+        assert_eq!(no_slot.host_money_delta, 0.0);
+
+        // charge == 0 (first board baseline) or mismatched sum is never accepted.
+        assert!(accept_reprice_split(0, -68.4, Some(vec![(1, -68.4)]), true).is_none());
+        assert!(accept_reprice_split(1, -68.4, Some(vec![(1, -10.0)]), true).is_none());
     }
 }

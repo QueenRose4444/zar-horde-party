@@ -2168,4 +2168,33 @@ mod tests {
         let all = confirm(&a);
         assert!(all.per_joiner.iter().all(|(_, o)| matches!(o, Outcome::TakeOver { provisional: false, .. })));
     }
+
+    #[test]
+    fn reclaim_logs_real_fresh_cash_when_displaced_player_becomes_fresh() {
+        let book = sample_4p_book();
+        let mut cfg = cfg_takeover();
+        cfg.fresh_cash = 4549.50;
+        // Host + P2 + P3 present, Sam takes over absent slot 3 provisionally.
+        let initial = assign(
+            &book,
+            &[
+                joiner(0, Some(STEAM_HOST), "Rose", false),
+                joiner(1, Some(STEAM_P2), "Alice", false),
+                joiner(2, Some(STEAM_P3), "Bob", false),
+                joiner(3, Some(STEAM_SAM), "Sam", true),
+            ],
+            &cfg,
+        );
+        // Carol (slot 3) returns and reclaims slot 3; Sam is displaced to Fresh with no absent slot left.
+        let after = reclaim(&book, &initial, &joiner(4, Some(LOCAL_P4), "Carol", true), &cfg);
+        assert_eq!(after.per_joiner[3], (3, Outcome::Fresh { cash: 4549.50 }));
+        assert!(
+            after
+                .log
+                .iter()
+                .any(|l| l.starts_with("REASSIGN session=3 ") && l.contains("-> fresh (cash=4549.50, no absent slot)")),
+            "expected real fresh cash in REASSIGN log, got: {:?}",
+            after.log
+        );
+    }
 }

@@ -81,16 +81,23 @@ static FN_SEND_MSG: AtomicUsize = AtomicUsize::new(0);
 static FN_RECV_MSG: AtomicUsize = AtomicUsize::new(0);
 static FN_MSG_RELEASE: AtomicUsize = AtomicUsize::new(0);
 
+/// Member limit to pass to `ISteamMatchmaking::CreateLobby`: only raises vanilla's 2-player cap
+/// to `configured_max` (`2..=MAX_SUPPORTED_PLAYERS`); any other limit passes through unchanged.
+pub fn lobby_member_limit(vanilla_max: i32, configured_max: usize) -> i32 {
+    let desired = configured_max.clamp(2, crate::config::MAX_SUPPORTED_PLAYERS) as i32;
+    if vanilla_max == 2 { desired } else { vanilla_max }
+}
+
 unsafe extern "C" fn detour_create_lobby(
     matchmaking: *mut c_void,
     lobby_type: i32,
     max_members: i32,
 ) -> u64 {
-    let desired = {
+    let configured = {
         let st = state::lock();
-        st.local_config.max_players as i32
+        st.local_config.max_players
     };
-    let patched = if max_members == 2 { desired } else { max_members };
+    let patched = lobby_member_limit(max_members, configured);
     mod_log!(
         "Steam CreateLobby intercepted: lobby_type={lobby_type}, max_members {max_members} -> {patched}"
     );
@@ -408,4 +415,19 @@ pub unsafe fn receive_messages() -> Vec<(u64, Vec<u8>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_lobby_only_raises_vanillas_two_player_limit() {
+        assert_eq!(lobby_member_limit(2, 4), 4);
+        assert_eq!(lobby_member_limit(2, 8), 8);
+        assert_eq!(lobby_member_limit(2, 2), 2);
+        assert_eq!(lobby_member_limit(2, 99), crate::config::MAX_SUPPORTED_PLAYERS as i32);
+        assert_eq!(lobby_member_limit(2, 1), 2);
+        assert_eq!(lobby_member_limit(6, 4), 6);
+    }
 }
