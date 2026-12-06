@@ -47,6 +47,7 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
                     // The host's table: the colour each player shows as (clashes settled there,
                     // `players::resolve_colors`), this player's own included; its own pick stays.
                     let me = lockstep::local_player_id(&st);
+                    st.colour_pick_unconfirmed = false;
                     for (pid, c) in entries {
                         if pid != me {
                             st.peers[pid as usize].color = Some(c);
@@ -178,7 +179,8 @@ unsafe fn host_tick(now: u64) {
                     game::read_string_list(rva::OWNED_LINES),
                 )
             };
-            entries.extend(players::host_line_entries(&board, &guest_lines));
+            let host_lines = players::host_line_entries(&board, &guest_lines, &entries);
+            entries.extend(host_lines);
             let digest = players::owner_map_digest(&entries);
             if st.owner_map_digest_sent != Some(digest) {
                 st.owner_map_digest_sent = Some(digest);
@@ -216,6 +218,9 @@ unsafe fn guest_tick() {
         if st.my_color_sent == Some(mine) {
             return;
         }
+        // A pick changed after the first one was sent: until the host's next table, the shown
+        // colour is for the old pick (the very first pick has no note to get wrong).
+        st.colour_pick_unconfirmed = st.my_color_sent.is_some();
         st.my_color_sent = Some(mine);
         mod_log!("Sending my colour {},{},{} (slot {me}).", mine.r, mine.g, mine.b);
         wrap_envelope(me, 0, &protocol::encode_player_colors(&[(me, mine)]))

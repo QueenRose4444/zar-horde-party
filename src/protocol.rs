@@ -545,8 +545,26 @@ pub fn format_roster_display(my_player_id: u8, entries: &[RosterEntry]) -> Strin
     if others.len() == 1 {
         others[0].to_string()
     } else {
-        format!("{} ({total}P)", others.join(", "))
+        format!("{} ({total}P)", roster_names(&others).join(", "))
     }
+}
+
+/// Longest roster label (3+ players) in characters. The game writes it after "CO-OP  with " in
+/// the planning HUD's top-left row and sizes the Ownership View legend to it; 60 keeps both on a
+/// 1080p screen on a 150% monitor (1463 UI pixels wide, about 94 characters of the HUD font).
+pub const ROSTER_MAX_CHARS: usize = 60;
+
+/// The other players' names as the roster label shows them: as they are when the label fits in
+/// `ROSTER_MAX_CHARS`, else each cut to the same length (`players::short_name`, at least 6).
+pub fn roster_names(names: &[&str]) -> Vec<String> {
+    let n = names.len().max(1);
+    let fixed = 2 * (n - 1) + format!(" ({}P)", n + 1).len();
+    let full: usize = names.iter().map(|s| s.chars().count()).sum::<usize>() + fixed;
+    if full <= ROSTER_MAX_CHARS {
+        return names.iter().map(|s| (*s).to_string()).collect();
+    }
+    let each = (ROSTER_MAX_CHARS.saturating_sub(fixed) / n).max(6);
+    names.iter().map(|s| crate::players::short_name(s, each)).collect()
 }
 
 #[cfg(test)]
@@ -600,6 +618,14 @@ mod tests {
         assert_eq!(dec, roster);
         assert_eq!(format_roster_display(0, &dec), "Ryla, Alex (3P)");
         assert_eq!(format_roster_display(2, &dec), "Rose, Ryla (3P)");
+        // Long names are cut alike so the label stays within ROSTER_MAX_CHARS.
+        let long: Vec<RosterEntry> = (0..4u8)
+            .map(|i| RosterEntry { player_id: i, ready: false, name: format!("A rather long Steam name {i}xx") })
+            .collect();
+        let label = format_roster_display(0, &long);
+        assert!(label.chars().count() <= ROSTER_MAX_CHARS, "{label}");
+        assert_eq!(label, "A rather long S.., A rather long S.., A rather long S.. (4P)");
+
     }
 
     #[test]

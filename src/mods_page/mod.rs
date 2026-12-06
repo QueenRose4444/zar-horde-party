@@ -35,7 +35,12 @@ const TEXT_PAD: f32 = 8.0;
 const NOTE_PITCH: f32 = 26.0;
 /// Lines of one wrapped text (vanilla's two-line descriptions are 24 apart).
 const WRAP_PITCH: f32 = 24.0;
-const FOOTER_Y: f32 = 652.0;
+/// Vanilla writes its key hints ("[Esc] back  [Tab] next tab") this far above the bottom of the
+/// screen (the settings draw, 0x1402dfa03: `(height - 44) / 16`); the page's footer line goes one
+/// wrapped line above them, and the notes must end there.
+const KEY_HINTS_FROM_BOTTOM: f32 = 44.0;
+/// The footer row on a 720-pixel-high UI (1280x720 at 100%), when the game's size can't be read.
+const FOOTER_Y_720: f32 = 720.0 - KEY_HINTS_FROM_BOTTOM - WRAP_PITCH;
 /// Rows that fit above the notes (10 rows use 20 of the 30 page action ids).
 const MAX_ROWS: usize = 10;
 
@@ -213,6 +218,17 @@ fn refresh_values(pg: &mut Page) {
 }
 
 /// Keep a read error for the page (logged once per new message).
+/// Where the footer line goes: one wrapped line above vanilla's key hints, which follow the
+/// bottom of the screen in UI pixels (1036 at 1080p 100%, 779 at 1080p on a 150% monitor). A
+/// fixed row (it was 652, right for 1280x720 only) dropped notes and the footer that fitted.
+fn footer_y() -> f32 {
+    unsafe { ui::ui_size() }.map_or(FOOTER_Y_720, |(_, h)| footer_y_for(h))
+}
+
+fn footer_y_for(ui_height: f32) -> f32 {
+    (ui_height - KEY_HINTS_FROM_BOTTOM - WRAP_PITCH).max(0.0)
+}
+
 fn note_load_error(pg: &mut Page, e: String) {
     let msg = format!("{e}. Nothing is saved until the file can be read again.");
     if pg.load_error.as_deref() != Some(msg.as_str()) {
@@ -248,7 +264,13 @@ fn fit_notes(notes: &[(usize, bool)], start_y: f32, last_y: f32) -> Vec<bool> {
 
 /// `text` split at spaces into lines no wider than `max_w` pixels (a single longer word is cut).
 unsafe fn wrap(ctx: *mut c_void, text: &str, max_w: f32) -> Vec<String> {
-    let fits = |s: &str| unsafe { ui::text_width(ctx, s) } <= max_w;
+    wrap_with(text, |s| unsafe { ui::text_width(ctx, s) } <= max_w)
+}
+
+/// `text` split at spaces into lines that `fits`. A single word that does not fit on a line is
+/// cut, after its last `\` or `/` that fits when it has one (a file path then breaks between
+/// folders, not inside a folder name), else after the last character that fits.
+fn wrap_with(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in text.split(' ') {
@@ -264,6 +286,9 @@ unsafe fn wrap(ctx: *mut c_void, text: &str, max_w: f32) -> Vec<String> {
             let mut head: String = cur.clone();
             while !fits(&head) && head.chars().count() > 1 {
                 head.pop();
+            }
+            if let Some(i) = head.rfind(['\\', '/']).filter(|&i| i > 0 && i + 1 < head.len()) {
+                head.truncate(i + 1);
             }
             let rest = cur[head.len()..].to_string();
             lines.push(head);
@@ -411,7 +436,7 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     }
 
     // Notes: `(text, colour, droppable)`. The vanilla key hints ("[Esc] back  [Tab] next tab") sit
-    // on the row below `FOOTER_Y`, so notes that would reach it drop the droppable ones first.
+    // on the row below `footer_y()`, so notes that would reach it drop the droppable ones first.
     y += 6.0;
     let mut notes: Vec<(String, (u8, u8, u8), bool)> = pg.info.iter().map(|(t, c)| (t.clone(), *c, false)).collect();
     if let Some(r) = &pg.read_only {
@@ -438,7 +463,8 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     let wrapped: Vec<(Vec<String>, (u8, u8, u8), bool)> =
         notes.into_iter().map(|(n, rgb, d)| (unsafe { wrap(ctx, &n, max_w) }, rgb, d)).collect();
     let shape: Vec<(usize, bool)> = wrapped.iter().map(|(parts, _, d)| (parts.len(), *d)).collect();
-    let keep = fit_notes(&shape, y, FOOTER_Y);
+    let footer = footer_y();
+    let keep = fit_notes(&shape, y, footer);
     for ((parts, rgb, _), kept) in wrapped.into_iter().zip(keep) {
         if !kept {
             continue;
@@ -452,7 +478,7 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     drop(mods);
 
     let (loaded, failed) = registry::load_counts();
-    let footer = if loaded + failed == 0 {
+    let footer_text = if loaded + failed == 0 {
         "Add mods: DLLs in mods/, .asi plugins in scripts/".to_string()
     } else if failed == 0 {
         format!("{loaded} mod file(s) loaded from mods/ and scripts/")
@@ -461,8 +487,8 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     };
     // Only where it clears the key hints (seen at 1280x720 on a guest's read-only page, where it
     // was written over them); a failed file is listed in red in the row of mods anyway.
-    if y <= FOOTER_Y {
-        b.text(left + TEXT_PAD, FOOTER_Y, footer, if failed > 0 { ui::RED } else { ui::GREY }, Align::Left);
+    if y <= footer {
+        b.text(left + TEXT_PAD, footer, footer_text, if failed > 0 { ui::RED } else { ui::GREY }, Align::Left);
     }
 
     if b.out_of_actions && !pg.warned {
@@ -691,21 +717,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_paths_break_between_folders() {
+        let fits = |s: &str| s.chars().count() <= 20;
+        assert_eq!(wrap_with("short words fit here", fits), vec!["short words fit here"]);
+        assert_eq!(
+            wrap_with(r"could not read D:\games\zar\mods\configs\x.ini: bad", fits),
+            vec!["could not read", r"D:\games\zar\mods\", r"configs\x.ini: bad"]
+        );
+        // No separator: cut where it stops fitting.
+        assert_eq!(wrap_with("abcdefghijklmnopqrstuvwxyz", fits), vec!["abcdefghijklmnopqrst", "uvwxyz"]);
+    }
+
+    #[test]
+    fn footer_sits_one_line_above_the_key_hints() {
+        assert_eq!(footer_y_for(720.0), 652.0);
+        assert_eq!(footer_y_for(1080.0), 1012.0);
+        // 1080p on a 150% monitor: 822.9 UI pixels high.
+        assert!((footer_y_for(1080.0 / 1.3125) - 754.86).abs() < 0.01);
+    }
+
+    #[test]
     fn notes_end_above_the_key_hints() {
         // The guest's read-only page at 1280x720: money, read only, Saved in from y 574.
         let page = [(1, false), (1, false), (1, true)];
-        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true]);
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true, true, true]);
         // One more line (a colour note): Saved in starts at 652, the last line that fits.
         let page = [(1, false), (1, false), (1, false), (1, true)];
-        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true; 4]);
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true; 4]);
         // Two more: it would start at 678, on the key hints' row, so it goes.
         let page = [(1, false), (1, false), (1, false), (1, false), (1, true)];
-        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true, true, false]);
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true, true, true, true, false]);
         let page = [(1, false), (2, false), (2, false), (1, true)];
-        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true, false]);
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true, true, true, false]);
         // Notes that are not droppable always stay, even past the line.
         let page = [(5, false), (1, false)];
-        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true]);
-        assert!(fit_notes(&[], 574.0, FOOTER_Y).is_empty());
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y_720), vec![true, true]);
+        assert!(fit_notes(&[], 574.0, FOOTER_Y_720).is_empty());
     }
 }

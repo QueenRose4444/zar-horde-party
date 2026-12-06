@@ -522,6 +522,14 @@ pub mod rva {
     pub const TEXT_FORMAT_S: usize = 0x668ae8;
     /// `[2]f32` text position mirror and `u32` ABGR text colour mirror (set beside the calls).
     pub const TEXT_POS: usize = 0x6bcc28;
+    /// The UI's size, from what every screen draw reads first (the settings draw at
+    /// 0x1402db62e..0x1402db783, the text pass at 0x1403d99d3..0x1403d9a8a): `i32` framebuffer
+    /// width and height (`sub_140514130`, `sub_140513740`), the `f32` monitor DPI scale
+    /// (`sub_140513620`, 1.5 at 150%) and the `f32` UI scale setting. See `mods_page::ui::ui_scale`.
+    pub const SCREEN_W: usize = 0x7682a4;
+    pub const SCREEN_H: usize = 0x7682a8;
+    pub const DPI_SCALE: usize = 0x7682ac;
+    pub const UI_SCALE_SETTING: usize = 0x7239dc;
     pub const TEXT_COLOR: usize = 0x6bcc30;
 }
 

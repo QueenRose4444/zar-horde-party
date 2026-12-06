@@ -268,6 +268,9 @@ pub struct ModState {
     pub my_color_sent: Option<crate::config::Rgb>,
     /// Guest: the colour-clash note last told to the player (`my_colour_note`).
     pub colour_note_told: Option<String>,
+    /// Guest: its own pick changed after the host's last colour table, so that table's `shown`
+    /// may be for the old pick; no clash note until the next table (review T-49 finding 4).
+    pub colour_pick_unconfirmed: bool,
     /// Host: a guest's cursor moved since the last CURSORS batch, and when that went out.
     pub cursors_changed: bool,
     pub cursor_batch_ms: u64,
@@ -371,6 +374,7 @@ impl ModState {
             colors_dirty: false,
             my_color_sent: None,
             colour_note_told: None,
+            colour_pick_unconfirmed: false,
             cursors_changed: false,
             cursor_batch_ms: 0,
             planners: std::array::from_fn(|_| PlannerSlot::default()),
@@ -435,6 +439,10 @@ impl ModState {
         self.colors_dirty = false;
         self.my_color_sent = None;
         self.colour_note_told = None;
+        self.colour_pick_unconfirmed = false;
+        // The Ownership View's builder colours belong to the session that ended (review T-49
+        // finding 1): vanilla 2P or solo next must show vanilla's two colours.
+        crate::hooks::players_view::clear_building_colours();
         self.cursors_changed = false;
         self.cursor_batch_ms = 0;
         set_vanilla_session(false);
@@ -798,6 +806,9 @@ impl ModState {
     /// Guest: the note for this player when its own pick shows as another colour (the host gave it
     /// to a player who joined earlier). None when everyone sees the pick.
     pub fn my_colour_note(&self, me: u8) -> Option<String> {
+        if self.colour_pick_unconfirmed {
+            return None;
+        }
         let mine = self.peers.get(me as usize)?;
         let (pick, shown) = (mine.color?, mine.shown?);
         let holder = self

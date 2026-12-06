@@ -125,6 +125,36 @@ pub unsafe fn reserve(needed: usize, ctx: *mut c_void) -> bool {
     list.cap >= needed as isize && !list.data.is_null()
 }
 
+/// Vanilla's UI scale for a `w` x `h` framebuffer, monitor DPI scale `dpi` and UI scale setting
+/// `setting` (the settings draw 0x1402db636..0x1402db780, the same in every screen): the fit
+/// `min(w / 1280, h / 800)` kept between `min(1, a)` and `a` (`a = max(1, dpi) * max(0.25,
+/// setting)`), floored to 1/16 and at least 0.5. 1080p at 96 DPI: 1.0; 1080p on a 150% monitor:
+/// 1.3125 (21/16).
+pub fn ui_scale(w: f32, h: f32, dpi: f32, setting: f32) -> f32 {
+    let a = dpi.max(1.0) * setting.max(0.25);
+    let fit = (w / 1280.0).min(h / 800.0);
+    let s = fit.max(a.min(1.0)).min(a);
+    ((s * 16.0).trunc() / 16.0).max(0.5)
+}
+
+/// The screen in UI pixels (what widget rectangles, text positions and `text_width` use):
+/// `(width, height)`. None when the game's values do not look right yet.
+pub unsafe fn ui_size() -> Option<(f32, f32)> {
+    let (w, h, dpi, setting) = unsafe {
+        (
+            *game::ptr_at::<i32>(rva::SCREEN_W),
+            *game::ptr_at::<i32>(rva::SCREEN_H),
+            *game::ptr_at::<f32>(rva::DPI_SCALE),
+            *game::ptr_at::<f32>(rva::UI_SCALE_SETTING),
+        )
+    };
+    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) || !dpi.is_finite() || !setting.is_finite() {
+        return None;
+    }
+    let s = ui_scale(w as f32, h as f32, dpi, setting);
+    Some((w as f32 / s, h as f32 / s))
+}
+
 /// Odin `any`: `{data: rawptr, id: typeid}`.
 #[repr(C)]
 struct OdinAny {
@@ -211,5 +241,26 @@ pub unsafe fn draw_texts(ctx: *mut c_void, texts: &[Text]) {
         *color = old_color;
         set_pos(old_pos[0], old_pos[1]);
         *pos = old_pos;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ui_scale;
+
+    #[test]
+    fn ui_scale_matches_the_game() {
+        // Measured 2026-12-06 (the game's own globals and the shots in
+        // docs/screenshots/display-compare): 1080p at 96 DPI draws 1:1, 1080p on the 150% 4K
+        // 21/16 (1462.9 x 822.9 UI pixels).
+        assert_eq!(ui_scale(1920.0, 1080.0, 1.0, 1.0), 1.0);
+        assert_eq!(ui_scale(1920.0, 1080.0, 1.5, 1.0), 1.3125);
+        // A full 4K screen at 150%: the DPI cap.
+        assert_eq!(ui_scale(3840.0, 2160.0, 1.5, 1.0), 1.5);
+        // 1280x720 at 96 DPI: never below 1 unless the setting asks for it.
+        assert_eq!(ui_scale(1280.0, 720.0, 1.0, 1.0), 1.0);
+        assert_eq!(ui_scale(1280.0, 720.0, 1.0, 0.5), 0.5);
+        // Floored to 1/16, at least 0.5.
+        assert_eq!(ui_scale(1000.0, 600.0, 1.0, 0.25), 0.5);
     }
 }

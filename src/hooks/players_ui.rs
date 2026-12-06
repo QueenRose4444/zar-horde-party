@@ -217,8 +217,12 @@ fn visible_cursors() -> Vec<(String, Rgb, f32, f32)> {
 unsafe fn draw_cursor_shapes(ctx: *mut c_void) {
     let Some(fill_addr) = game::fill_rect_addr() else { return };
     let fill: FnFillRect = unsafe { std::mem::transmute(fill_addr) };
-    for (name, color, sx, sy) in visible_cursors() {
-        let abgr = players::pack_abgr(color, 0xff);
+    let cursors = visible_cursors();
+    let layouts = unsafe { cursor_label_layouts(ctx, &cursors) };
+    // Every disc first, then every box: a box moved down to clear another stays on top of discs.
+    for (_, color, sx, sy) in &cursors {
+        let (sx, sy) = (*sx, *sy);
+        let abgr = players::pack_abgr(*color, 0xff);
         unsafe {
             for (dy, hw) in players::disc_rows(7.0, 7) {
                 fill(sx - hw, sy + dy, sx + hw, sy + dy + 1.0, players::CURSOR_RING_ABGR, ctx);
@@ -226,11 +230,19 @@ unsafe fn draw_cursor_shapes(ctx: *mut c_void) {
             for (dy, hw) in players::disc_rows(5.0, 5) {
                 fill(sx - hw, sy + dy, sx + hw, sy + dy + 1.0, abgr, ctx);
             }
-            let w = text_width(ctx, &name);
-            let ((x0, y0, x1, y1), _) = players::label_layout(sx, sy, w);
-            fill(x0, y0, x1, y1, abgr, ctx);
         }
     }
+    for ((_, color, _, _), ((x0, y0, x1, y1), _)) in cursors.iter().zip(&layouts) {
+        unsafe { fill(*x0, *y0, *x1, *y1, players::pack_abgr(*color, 0xff), ctx) };
+    }
+}
+
+/// Each cursor's name box and text position (`players::label_layouts`: boxes that would overlap
+/// are stacked), from the names' widths in the UI font. The same in the world draw (boxes) and
+/// the text pass (names), which see the same cursors in the same order.
+unsafe fn cursor_label_layouts(ctx: *mut c_void, cursors: &[(String, Rgb, f32, f32)]) -> Vec<((f32, f32, f32, f32), (f32, f32))> {
+    let input: Vec<(f32, f32, f32)> = cursors.iter().map(|(name, _, sx, sy)| (*sx, *sy, unsafe { text_width(ctx, name) })).collect();
+    players::label_layouts(&input)
 }
 
 /// After the game screen's text pass: each other player's name on its box. Also keeps vanilla's
@@ -254,12 +266,12 @@ unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
     if !any || !unsafe { cursors_visible() } {
         return;
     }
-    let texts: Vec<Text> = visible_cursors()
+    let cursors = visible_cursors();
+    let layouts = unsafe { cursor_label_layouts(ctx, &cursors) };
+    let texts: Vec<Text> = cursors
         .into_iter()
-        .map(|(name, _, sx, sy)| {
-            let (_, (tx, ty)) = players::label_layout(sx, sy, 0.0);
-            Text { x: tx, y: ty, text: name, rgb: players::LABEL_TEXT_RGB, align: Align::Left }
-        })
+        .zip(layouts)
+        .map(|((name, _, _, _), (_, (tx, ty)))| Text { x: tx, y: ty, text: name, rgb: players::LABEL_TEXT_RGB, align: Align::Left })
         .collect();
     unsafe { draw_texts(ctx, &texts) };
 }

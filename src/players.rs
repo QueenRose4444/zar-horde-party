@@ -153,15 +153,19 @@ pub fn line_owner(line: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8>
     if line.starts_with("p ") { lookup(line) } else { Some(HOST) }
 }
 
-/// Host: its own board lines for the `OWNER_MAP` (`(line_hash, HOST)`, sorted): every board line of
-/// `board` that is not a guest's (`guest_lines`, the host's owned list). Guests learn from them
-/// that a `p ` line they do not own is the host's and not another guest's still on its way.
-pub fn host_line_entries(board: &str, guest_lines: &[String]) -> Vec<(u64, u8)> {
+/// Host: its own board lines for the `OWNER_MAP` (`(line_hash, HOST)`, sorted): every `p ` board
+/// line of `board` that is not a guest's (`guest_lines`, the host's owned list) and not in the
+/// owner book already (`book`, sent before these). Guests learn from them that a `p ` line they do
+/// not own is the host's and not another guest's still on its way. Plain lines are left out: every
+/// machine names them the host's without a lookup (`line_owner`), and a host entry sent after the
+/// book must never override a guest's entry for the same line (review T-49 finding 3).
+pub fn host_line_entries(board: &str, guest_lines: &[String], book: &[(u64, u8)]) -> Vec<(u64, u8)> {
     let guests: std::collections::HashSet<&str> = guest_lines.iter().map(String::as_str).collect();
+    let booked: std::collections::HashSet<u64> = book.iter().map(|&(h, _)| h).collect();
     let mut v: Vec<(u64, u8)> = board
         .lines()
         .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| is_board_line(l) && !guests.contains(l))
+        .filter(|l| l.starts_with("p ") && is_board_line(l) && !guests.contains(l) && !booked.contains(&line_hash(l)))
         .map(|l| (line_hash(l), HOST))
         .collect();
     v.sort_unstable();
@@ -290,6 +294,34 @@ pub fn disc_rows(r: f32, steps: i32) -> Vec<(f32, f32)> {
 /// `text_w` pixels wide. `((x0, y0, x1, y1), (text x, text y))`.
 pub fn label_layout(sx: f32, sy: f32, text_w: f32) -> ((f32, f32, f32, f32), (f32, f32)) {
     ((sx + 10.0, sy + 8.0, sx + 18.0 + text_w, sy + 28.0), (sx + 14.0, sy + 10.0))
+}
+
+/// Gap between name boxes moved apart by `label_layouts`.
+pub const LABEL_GAP: f32 = 2.0;
+
+/// `label_layout` for several cursors `(sx, sy, text_w)` at once, in that order: a box that would
+/// overlap one placed before it moves down below that one (vanilla shows a single partner, so two
+/// players' cursors close together wrote their names over each other). The disc stays on the
+/// cursor; only the name box and its text move.
+pub fn label_layouts(cursors: &[(f32, f32, f32)]) -> Vec<((f32, f32, f32, f32), (f32, f32))> {
+    let mut placed: Vec<((f32, f32, f32, f32), (f32, f32))> = Vec::with_capacity(cursors.len());
+    for &(sx, sy, w) in cursors {
+        let ((x0, mut y0, x1, mut y1), (tx, mut ty)) = label_layout(sx, sy, w);
+        // Each move goes below a box placed earlier, so at most one move per earlier box.
+        for _ in 0..=placed.len() {
+            let Some(&((_, _, _, by1), _)) =
+                placed.iter().find(|((bx0, by0, bx1, by1), _)| x0 < *bx1 && *bx0 < x1 && y0 < *by1 && *by0 < y1)
+            else {
+                break;
+            };
+            let dy = by1 + LABEL_GAP - y0;
+            y0 += dy;
+            y1 += dy;
+            ty += dy;
+        }
+        placed.push(((x0, y0, x1, y1), (tx, ty)));
+    }
+    placed
 }
 
 /// Text colour vanilla writes the name in (0x1403d9b8f: `0x0c 0x0e 0x12`), dark on the colour box.
@@ -427,11 +459,13 @@ pub fn legend_runs(label: &str, others: &[(String, Rgb)], total: usize, text: Rg
         return None;
     }
     let mut runs = Vec::with_capacity(others.len() * 2 + 1);
-    for (i, (name, colour)) in others.iter().enumerate() {
+    // The names as the label spells them (cut alike when they are long).
+    let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
+    for (i, (name, (_, colour))) in crate::protocol::roster_names(&names).into_iter().zip(others).enumerate() {
         if i > 0 {
             runs.push((", ".to_string(), text));
         }
-        runs.push((name.clone(), *colour));
+        runs.push((name, *colour));
     }
     runs.push((format!(" ({total}P)"), text));
     let spelled: String = runs.iter().map(|(s, _)| s.as_str()).collect();
@@ -712,13 +746,41 @@ mod tests {
 
     #[test]
     fn host_lines_for_the_owner_map() {
-        let board = "money = 5\nitem = 0 0\np garrison = 1.000 2.000 1\r\np garrison = 3.000 4.000 1\nzone = 3 0 0 1 0 0 1 1 1 1\n";
+        let board = "money = 5\nitem = 0 0\np garrison = 1.000 2.000 1\r\np garrison = 3.000 4.000 1\nzone = 3 0 0 1 0 0 1 1 1 1\np wall = 9 9 8 8\n";
         let guest = vec!["p garrison = 3.000 4.000 1".to_string()];
-        let v = host_line_entries(board, &guest);
-        let mut want = vec![(line_hash("p garrison = 1.000 2.000 1"), HOST), (line_hash("zone = 3 0 0 1 0 0 1 1 1 1"), HOST)];
+        // Only `p ` lines: the plain zone line is the host's on every machine without an entry.
+        let v = host_line_entries(board, &guest, &[]);
+        let mut want = vec![(line_hash("p garrison = 1.000 2.000 1"), HOST), (line_hash("p wall = 9 9 8 8"), HOST)];
         want.sort_unstable();
         assert_eq!(v, want);
-        assert!(host_line_entries("", &guest).is_empty());
+        // A line the owner book has already (a guest's, missing from the owned list for a moment)
+        // is not sent again as the host's.
+        let book = [(line_hash("p wall = 9 9 8 8"), 2u8)];
+        assert_eq!(host_line_entries(board, &guest, &book), vec![(line_hash("p garrison = 1.000 2.000 1"), HOST)]);
+        assert!(host_line_entries("", &guest, &[]).is_empty());
+    }
+
+    #[test]
+    fn cursor_labels_do_not_overlap() {
+        // Apart: vanilla's layout each.
+        let far = label_layouts(&[(100.0, 100.0, 80.0), (400.0, 300.0, 80.0)]);
+        assert_eq!(far[0], label_layout(100.0, 100.0, 80.0));
+        assert_eq!(far[1], label_layout(400.0, 300.0, 80.0));
+        // Three cursors on almost the same spot: the boxes stack down, 2 apart, texts with them.
+        let v = label_layouts(&[(500.0, 300.0, 80.0), (505.0, 304.0, 80.0), (498.0, 298.0, 60.0)]);
+        assert_eq!(v[0], label_layout(500.0, 300.0, 80.0));
+        let ((_, y0, _, y1), (_, ty)) = v[1];
+        assert_eq!((y0, y1), (330.0, 350.0));
+        assert_eq!(ty - y0, 2.0);
+        let ((_, y0, _, _), _) = v[2];
+        assert_eq!(y0, 352.0);
+        for i in 0..v.len() {
+            for j in 0..i {
+                let ((a0, b0, a1, b1), _) = v[i];
+                let ((c0, d0, c1, d1), _) = v[j];
+                assert!(!(a0 < c1 && c0 < a1 && b0 < d1 && d0 < b1), "boxes {i} and {j} overlap");
+            }
+        }
     }
 
     #[test]

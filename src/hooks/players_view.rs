@@ -17,7 +17,7 @@
 //!   roster label at 16 bytes).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::config::{Rgb, MAX_SUPPORTED_PLAYERS};
@@ -131,10 +131,30 @@ struct BuildingColours {
     at_ms: u64,
     marks_copy: Vec<u8>,
     marks: usize,
+    /// The building style call (`STYLE_GEN`) these colours were last checked against.
+    generation: u64,
     colours: Vec<Option<Rgb>>,
 }
 
 static BUILDING_COLOURS: Mutex<Option<BuildingColours>> = Mutex::new(None);
+/// Counts vanilla's building style calls. The colours are used only for the style call that
+/// checked them last: the marks come from the per-frame temp allocator (`[ctx+0x10]` at
+/// 0x1402119df), so their address alone does not tell one style from another (review T-49
+/// finding 1).
+static STYLE_GEN: AtomicU64 = AtomicU64::new(0);
+/// The board key and marks the last worked-out colours were for: the restyle retries start afresh
+/// only when these change, not on every vanilla recomputation (review T-49 finding 2).
+type StyleInput = ((usize, isize, i64), Vec<u8>);
+static LAST_STYLE_INPUT: Mutex<Option<StyleInput>> = Mutex::new(None);
+
+/// Forget the builders' colours (outside a modded session, and when a session ends): vanilla 2P or
+/// solo then colours every building as vanilla does.
+pub fn clear_building_colours() {
+    *BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_STYLE_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    UNKNOWN_SINCE_MS.store(0, Ordering::Relaxed);
+    RESTYLE_TRIES.store(0, Ordering::Relaxed);
+}
 static ORIG_BUILDING_STYLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BUILDING_COLOR: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_STYLE: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +184,8 @@ unsafe extern "C" fn detour_building_style(style: *mut u8, ctx: *mut c_void) {
     type FnStyle = unsafe extern "C" fn(*mut u8, *mut c_void);
     let orig: FnStyle = unsafe { std::mem::transmute(ORIG_BUILDING_STYLE.load(Ordering::Relaxed)) };
     unsafe { orig(style, ctx) };
+    // Every style call, ours or not, makes the colours kept so far stale until checked again.
+    let generation = STYLE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     if style.is_null() || !mod_session() || !ownership_view() {
         return;
     }
@@ -189,6 +211,7 @@ unsafe extern "C" fn detour_building_style(style: *mut u8, ctx: *mut c_void) {
             && now.saturating_sub(c.at_ms) < 300
         {
             c.marks = marks as usize;
+            c.generation = generation;
             return;
         }
     }
@@ -219,26 +242,36 @@ unsafe extern "C" fn detour_building_style(style: *mut u8, ctx: *mut c_void) {
     if crate::logger::verbose() {
         mod_log!("Ownership View: {marked} building(s) hold a player's unit; builder known for {known}.");
     }
-    // A restyle the mod did not ask for (the board or the view changed) starts the retries afresh.
-    if !RESTYLE_ASKED.swap(false, Ordering::Relaxed) {
-        RESTYLE_TRIES.store(0, Ordering::Relaxed);
+    // A changed board or set of marked buildings starts the retries afresh; vanilla recomputing
+    // the same style (it does so on its own, 0x1404a5b90 and others) does not.
+    {
+        let mut last = LAST_STYLE_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+        let same = last.as_ref().is_some_and(|(k, m)| *k == key && m.as_slice() == marks_now);
+        if !same {
+            RESTYLE_TRIES.store(0, Ordering::Relaxed);
+            *last = Some((key, marks_now.to_vec()));
+        }
     }
     UNKNOWN_SINCE_MS.store(if known < marked { now.max(1) } else { 0 }, Ordering::Relaxed);
-    *BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(BuildingColours { key, at_ms: now, marks_copy: marks_now.to_vec(), marks: marks as usize, colours });
+    *BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) = Some(BuildingColours {
+        key,
+        at_ms: now,
+        marks_copy: marks_now.to_vec(),
+        marks: marks as usize,
+        generation,
+        colours,
+    });
 }
 
 /// When the last restyle left a marked building's builder unknown (0 = none), and how many
 /// restyles the mod asked for since.
 static UNKNOWN_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static RESTYLE_TRIES: AtomicUsize = AtomicUsize::new(0);
-static RESTYLE_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Have vanilla recolour every building next frame (`rva::BUILDING_RESTYLE`), working the
 /// builders out again. Game thread only (the map is drawn there).
 unsafe fn request_restyle() {
     *BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    RESTYLE_ASKED.store(true, Ordering::Relaxed);
     unsafe { *game::ptr_at::<u8>(rva::BUILDING_RESTYLE) = 1 };
 }
 
@@ -246,7 +279,14 @@ unsafe fn request_restyle() {
 /// get the host's owner map a moment after the board) is coloured again a few times
 /// (`players::RESTYLE_WAITS_MS`).
 pub fn restyle_tick(modded: bool) {
-    if !modded || !ownership_view() {
+    if !modded {
+        if BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            clear_building_colours();
+        }
+        UNKNOWN_SINCE_MS.store(0, Ordering::Relaxed);
+        return;
+    }
+    if !ownership_view() {
         UNKNOWN_SINCE_MS.store(0, Ordering::Relaxed);
         return;
     }
@@ -268,13 +308,16 @@ pub fn restyle_tick(modded: bool) {
 unsafe extern "C" fn detour_building_color(b: i64, style: *mut u8) -> u32 {
     type FnColor = unsafe extern "C" fn(i64, *mut u8) -> u32;
     let orig: FnColor = unsafe { std::mem::transmute(ORIG_BUILDING_COLOR.load(Ordering::Relaxed)) };
-    if style.is_null() || b < 0 || !ownership_view() {
+    if style.is_null() || b < 0 || !mod_session() || !ownership_view() {
         return unsafe { orig(b, style) };
     }
     let marks = unsafe { *(style.add(STYLE_MARKS) as *const usize) };
+    let generation = STYLE_GEN.load(Ordering::Relaxed);
     let colour = {
         let c = BUILDING_COLOURS.lock().unwrap_or_else(|e| e.into_inner());
-        c.as_ref().filter(|c| c.marks == marks && marks != 0).and_then(|c| c.colours.get(b as usize).copied().flatten())
+        c.as_ref()
+            .filter(|c| c.generation == generation && c.marks == marks && marks != 0)
+            .and_then(|c| c.colours.get(b as usize).copied().flatten())
     };
     let Some(colour) = colour else { return unsafe { orig(b, style) } };
     unsafe {
