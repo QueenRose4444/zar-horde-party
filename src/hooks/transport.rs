@@ -111,7 +111,7 @@ static IN_COOP_LEAVE: AtomicBool = AtomicBool::new(false);
 /// own "X joined" for the same Hello does not overwrite them.
 static PENDING_TELLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-fn queue_tell(text: String) {
+pub(crate) fn queue_tell(text: String) {
     PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
 }
 static IN_LINK_RECV: AtomicBool = AtomicBool::new(false);
@@ -875,11 +875,11 @@ unsafe fn host_on_unmodded_hello(pid: u8, name: &str) -> bool {
             let ok = unsafe { steam_lobby::set_lobby_member_limit(lobby, 2) };
             mod_log!("Host: Steam lobby {lobby} capped to 2 members (ok={ok}).");
         }
-        queue_tell(format!("CO-OP: {who} does not have the More Players mod: this is a normal 2-player game."));
+        queue_tell(crate::players::no_mod_notice(&who));
         true
     } else {
         unsafe { host_refuse_guest(pid, "refused: no More Players mod (or another version) in a modded game") };
-        queue_tell(format!("CO-OP: {who} tried to join without the More Players mod (all players need it for 3 or more)."));
+        queue_tell(crate::players::refused_no_mod_notice(&who));
         false
     }
 }

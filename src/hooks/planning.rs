@@ -605,6 +605,10 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
             orig(&slice, ctx);
             crate::hooks::ui::end_name_override();
         }
+        // A ping (MARK) vanilla just added: record who sent it, for its colour (cosmetic).
+        if kind == vanilla_msg::MARK {
+            unsafe { crate::hooks::players_view::mark_fresh_ping(sender_id) };
+        }
     }
 }
 

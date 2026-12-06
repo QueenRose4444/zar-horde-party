@@ -121,6 +121,10 @@ pub struct PeerSlot {
     /// The colour this player picked for itself (`PLAYER_COLORS`); None = not heard yet, shown in
     /// its slot's default colour. Cosmetic only.
     pub color: Option<crate::config::Rgb>,
+    /// The colour this player shows as on every screen: the host's table, where a colour two
+    /// players want goes to the one who joined first (`players::resolve_colors`). None = not
+    /// resolved yet (then `color`, else the slot default). Never written back to `color`.
+    pub shown: Option<crate::config::Rgb>,
     /// Battle stock (loadout + cooldowns) of a *remote* player; set only from the battle table at
     /// battle start, then changed only by that player's own commands and cooldown ticks.
     pub stock: PlayerStockSnapshot,
@@ -164,6 +168,7 @@ impl PeerSlot {
             cursor_x: 0.0,
             cursor_y: 0.0,
             color: None,
+            shown: None,
             stock: PlayerStockSnapshot::default(),
             loadout: [0u8; LOADOUT_BYTES],
             loadout_known: false,
@@ -261,6 +266,8 @@ pub struct ModState {
     pub colors_dirty: bool,
     /// Guest: the own colour last sent to the host.
     pub my_color_sent: Option<crate::config::Rgb>,
+    /// Guest: the colour-clash note last told to the player (`my_colour_note`).
+    pub colour_note_told: Option<String>,
     /// Host: a guest's cursor moved since the last CURSORS batch, and when that went out.
     pub cursors_changed: bool,
     pub cursor_batch_ms: u64,
@@ -363,6 +370,7 @@ impl ModState {
             owner_map_checked_ms: 0,
             colors_dirty: false,
             my_color_sent: None,
+            colour_note_told: None,
             cursors_changed: false,
             cursor_batch_ms: 0,
             planners: std::array::from_fn(|_| PlannerSlot::default()),
@@ -426,6 +434,7 @@ impl ModState {
         self.owner_map_checked_ms = 0;
         self.colors_dirty = false;
         self.my_color_sent = None;
+        self.colour_note_told = None;
         self.cursors_changed = false;
         self.cursor_batch_ms = 0;
         set_vanilla_session(false);
@@ -759,8 +768,56 @@ impl ModState {
     pub fn color_of(&self, pid: u8) -> crate::config::Rgb {
         self.peers
             .get(pid as usize)
-            .and_then(|p| p.color)
+            .and_then(|p| p.shown.or(p.color))
             .unwrap_or_else(|| self.local_config.slot_color(pid))
+    }
+
+    /// Host: the colour each player wants, in the order clashes are settled: the host first, then
+    /// the guests in the order they joined (`since_ms`, then slot).
+    pub fn wanted_colors(&self) -> Vec<(u8, crate::config::Rgb)> {
+        let mut guests: Vec<&PeerSlot> = self.peers[1..].iter().filter(|p| Self::is_player(p)).collect();
+        guests.sort_by_key(|p| (p.since_ms, p.player_id));
+        let want = |p: &PeerSlot| p.color.unwrap_or_else(|| self.local_config.slot_color(p.player_id));
+        std::iter::once(&self.peers[0]).chain(guests).map(|p| (p.player_id, want(p))).collect()
+    }
+
+    /// Host: settle every player's shown colour (`players::resolve_colors`). True when one changed.
+    pub fn resolve_shown_colors(&mut self) -> bool {
+        let shown = crate::players::resolve_colors(&self.wanted_colors());
+        let mut changed = false;
+        for (i, p) in self.peers.iter_mut().enumerate() {
+            let now = shown.iter().find(|(pid, _)| *pid as usize == i).map(|&(_, c)| c);
+            if p.shown != now {
+                p.shown = now;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Guest: the note for this player when its own pick shows as another colour (the host gave it
+    /// to a player who joined earlier). None when everyone sees the pick.
+    pub fn my_colour_note(&self, me: u8) -> Option<String> {
+        let mine = self.peers.get(me as usize)?;
+        let (pick, shown) = (mine.color?, mine.shown?);
+        let holder = self
+            .peers
+            .iter()
+            .find(|p| p.player_id != me && Self::is_player(p) && self.color_of(p.player_id) == pick)
+            .map(|p| self.name_of(p.player_id));
+        crate::players::colour_clash_note(pick, shown, holder.as_deref())
+    }
+
+    /// Guest, after the host's colour table: the clash note when it is not the one last told
+    /// (None when it was told already or there is none now). The host's first table can come
+    /// before this player's own pick reaches it, so the note shows up only with a later one.
+    pub fn take_new_colour_note(&mut self, me: u8) -> Option<String> {
+        let note = self.my_colour_note(me);
+        if note == self.colour_note_told {
+            return None;
+        }
+        self.colour_note_told.clone_from(&note);
+        note
     }
 
     /// Host: every player in the game with the colour it shows as here (`PLAYER_COLORS` table), so
@@ -1076,6 +1133,7 @@ mod tests {
         // A new player in the slot starts with no colour.
         st.mark_departed(2, None, false);
         assert_eq!(st.peers[2].color, None);
+        assert_eq!(st.peers[2].shown, None);
         // Owners: the book on the host, the hashed map on a guest.
         let line = "p zone = 3 1.000 2.000 3.000 4.000 5.000 6.000 1 1 1";
         st.owners.set(line, 1);
@@ -1085,6 +1143,33 @@ mod tests {
         assert_eq!(st.guest_line_owner(line, false), Some(1));
         st.reset_session();
         assert!(st.owner_map.is_empty() && !st.money_live && !st.name_override_active);
+    }
+
+    #[test]
+    fn a_colour_clash_is_told_once_when_it_starts() {
+        use crate::config::Rgb;
+        let (orange, green) = (Rgb::new(255, 140, 40), Rgb::new(80, 220, 120));
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        for p in 1..=2 {
+            st.peers[p].active = true;
+            st.peers[p].joined = true;
+        }
+        // Guest 2 (player id 2). The host's first table came before this player's pick reached it.
+        st.peers[1].shown = Some(orange);
+        st.peers[2].shown = Some(green);
+        assert_eq!(st.take_new_colour_note(2), None);
+        // Its pick (orange, player 2's) is set; the next table still shows it green: told now.
+        st.peers[2].color = Some(orange);
+        assert_eq!(st.take_new_colour_note(2).as_deref(), Some("ORANGE is Player 2's: you show as GREEN."));
+        // Further tables with the same answer say nothing more.
+        assert_eq!(st.take_new_colour_note(2), None);
+        // The clash ends (player 2 left): nothing to tell; a new clash is told again.
+        st.peers[2].shown = Some(orange);
+        assert_eq!(st.take_new_colour_note(2), None);
+        st.peers[2].shown = Some(green);
+        assert!(st.take_new_colour_note(2).is_some());
+        st.reset_session();
+        assert_eq!(st.colour_note_told, None);
     }
 
     #[test]

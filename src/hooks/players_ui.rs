@@ -43,12 +43,12 @@ type FnCtx = unsafe extern "C" fn(*mut c_void);
 type FnOwnerColor = unsafe extern "C" fn(i64) -> u32;
 
 /// A co-op session with the mod on both ends (plain vanilla 2P keeps every vanilla behaviour).
-fn mod_session() -> bool {
+pub(crate) fn mod_session() -> bool {
     let phase = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) };
     phase == 2 && !state::vanilla_session()
 }
 
-fn is_host() -> bool {
+pub(crate) fn is_host() -> bool {
     unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 }
 }
 
@@ -58,6 +58,9 @@ static ORIG_WORLD_TO_SCREEN: AtomicUsize = AtomicUsize::new(0);
 /// Absolute return addresses of vanilla's two partner-cursor projections (`rva::RET_CURSOR_*`).
 static RET_CURSOR_PROJECT_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static RET_CURSOR_LABEL_PROJECT_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Absolute return address of vanilla's per-ping projection (`rva::RET_PING_PROJECT`); MAX = pings
+/// keep vanilla's two colours (the call was not where expected).
+static RET_PING_PROJECT_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The Odin context the text pass got last frame (the world draw passes the same one to both).
 static LAST_CTX: AtomicUsize = AtomicUsize::new(0);
 static CTX_MISMATCH_LOGGED: AtomicUsize = AtomicUsize::new(0);
@@ -90,6 +93,14 @@ unsafe extern "C" fn detour_ui_text_pass() {
 /// draw (rectangles go in the batch flushed at 0x1403ccfbd, so the mod's discs and boxes must be
 /// added there) and the one before vanilla's label in the text pass. Every other call goes
 /// straight to the original.
+///
+/// Pings: vanilla projects each ping (0x1403cc69d) right after loading its colour, host or guest
+/// by the ping's side byte (0x1403cc635..0x1403cc683), into callee-saved registers the drawing
+/// after the call uses: xmm12 (r, g in the low lanes, the rest zero), xmm8 (b), xmm7 (alpha); r12
+/// points at the ping's side byte (`+0xc`). For a ping whose sender the mod recorded (`+0xd`,
+/// `players::ping_sender_byte`) the stub puts the sender's colour (`players_view::PING_RGB`, kept
+/// each frame) in xmm12 and xmm8 before the projection; world_to_screen keeps them (Win64:
+/// xmm6..xmm15 are callee-saved). Alpha stays vanilla's.
 #[unsafe(naked)]
 unsafe extern "C" fn detour_world_to_screen() {
     core::arch::naked_asm!(
@@ -98,18 +109,37 @@ unsafe extern "C" fn detour_world_to_screen() {
         "je 2f",
         "cmp rax, qword ptr [rip + {ret_label}]",
         "je 3f",
+        "cmp rax, qword ptr [rip + {ret_ping}]",
+        "je 4f",
         "jmp qword ptr [rip + {orig}]",
         "2:",
         "mov r8, qword ptr [rsp + {ctx_at}]",
         "jmp {ring}",
         "3:",
         "jmp {label}",
+        "4:",
+        "movzx eax, byte ptr [r12 + 1]",
+        "sub eax, 1",
+        "cmp eax, {slots}",
+        "jae 5f",
+        "shl eax, 4",
+        "lea r10, [rip + {table}]",
+        "add r10, rax",
+        "cmp dword ptr [r10 + 12], 0",
+        "je 5f",
+        "movsd xmm12, qword ptr [r10]",
+        "movss xmm8, dword ptr [r10 + 8]",
+        "5:",
+        "jmp qword ptr [rip + {orig}]",
         ret_ring = sym RET_CURSOR_PROJECT_ABS,
         ret_label = sym RET_CURSOR_LABEL_PROJECT_ABS,
+        ret_ping = sym RET_PING_PROJECT_ABS,
         orig = sym ORIG_WORLD_TO_SCREEN,
         ctx_at = const WORLD_DRAW_CTX_AT_CALLEE,
         ring = sym cursor_ring_project,
         label = sym cursor_label_project,
+        slots = const MAX_SUPPORTED_PLAYERS,
+        table = sym crate::hooks::players_view::PING_RGB,
     );
 }
 
@@ -208,7 +238,11 @@ unsafe fn draw_cursor_shapes(ctx: *mut c_void) {
 /// its cursor projection (`cursor_ring_project`) next frame.
 unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
     LAST_CTX.store(ctx as usize, Ordering::Relaxed);
-    if !mod_session() {
+    let modded = mod_session();
+    // Each player's ping colour for the next frame's pings (cleared outside a modded session).
+    crate::hooks::players_view::refresh_ping_colours(modded);
+    crate::hooks::players_view::restyle_tick(modded);
+    if !modded {
         return;
     }
     let any = {
@@ -232,18 +266,23 @@ unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
 
 // ---------------------------------------------------------------- owners
 
-/// Who built a board line on this machine: plain lines are the host's; a guest's own lines are in
-/// its owned list (0x1407341a8) before the host's owner map lists them.
-fn owner_lookup<'a>(st: &'a ModState, is_host: bool, own: &'a [String], me: u8) -> impl Fn(&str) -> Option<u8> + 'a {
+/// Who built a `p ` board line on this machine (`players::line_owner`; plain lines are the
+/// host's). `owned` is the owned list (`owned_lines`): on the host every guest line, so a line
+/// not in it is the host's own and one in it goes to the owner book; on a guest its own lines,
+/// before the host's owner map lists them. Other lines on a guest go to the owner map (the
+/// host's own lines are in it as the host's; a line not in it yet is unknown).
+pub(crate) fn owner_lookup<'a>(st: &'a ModState, is_host: bool, owned: &'a [String], me: u8) -> impl Fn(&str) -> Option<u8> + 'a {
     move |line: &str| {
-        if !is_host && own.iter().any(|l| l == line) {
-            return Some(me);
+        let in_owned = owned.iter().any(|l| l == line);
+        match (is_host, in_owned) {
+            (true, false) => Some(crate::plan::HOST),
+            (false, true) => Some(me),
+            _ => st.guest_line_owner(line, is_host),
         }
-        st.guest_line_owner(line, is_host)
     }
 }
 
-unsafe fn read_str(p: *const OdinSlice<u8>) -> String {
+pub(crate) unsafe fn read_str(p: *const OdinSlice<u8>) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -254,8 +293,9 @@ unsafe fn read_str(p: *const OdinSlice<u8>) -> String {
     String::from_utf8_lossy(unsafe { s.as_slice() }).into_owned()
 }
 
-unsafe fn owned_lines_if_guest(is_host: bool) -> Vec<String> {
-    if is_host { Vec::new() } else { unsafe { game::read_string_list(rva::OWNED_LINES) } }
+/// The owned list (`rva::OWNED_LINES`): on the host every guest line, on a guest its own.
+pub(crate) unsafe fn owned_lines() -> Vec<String> {
+    unsafe { game::read_string_list(rva::OWNED_LINES) }
 }
 
 /// Detour for the planning tick's guard: when it refuses a change because it touched another
@@ -268,7 +308,7 @@ unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const O
     }
     let host = is_host();
     let (old_s, new_s) = unsafe { (read_str(old), read_str(new)) };
-    let own = unsafe { owned_lines_if_guest(host) };
+    let own = unsafe { owned_lines() };
     let names: Vec<String> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
@@ -337,7 +377,7 @@ unsafe fn refresh_zone_owners() {
     let host = is_host();
     let board = unsafe { read_str(board_ptr) };
     let lines = players::zone_lines(&board);
-    let own = unsafe { owned_lines_if_guest(host) };
+    let own = unsafe { owned_lines() };
     let owners: Vec<Option<u8>> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
@@ -420,7 +460,7 @@ unsafe fn unit_points_at(idx: i64) -> Option<((f32, f32), (f32, f32))> {
 
 /// The builder of the unit at `(abs, raw)` (`unit_points`), from the board's unit lines
 /// (`players::unit_lines`).
-fn unit_builder(pts: ((f32, f32), (f32, f32)), lines: &[(&str, (f32, f32))], lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+pub(crate) fn unit_builder(pts: ((f32, f32), (f32, f32)), lines: &[(&str, (f32, f32))], lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
     let (abs, raw) = pts;
     players::unit_owner_in(abs, lines, UNIT_LINE_EPS, lookup).or_else(|| players::unit_owner_in(raw, lines, UNIT_LINE_EPS, lookup))
 }
@@ -446,7 +486,7 @@ unsafe fn cached_unit_owner(unit: i64, pts: ((f32, f32), (f32, f32))) -> Option<
     let host = is_host();
     let board = unsafe { read_str(board_ptr) };
     let lines = players::unit_lines(&board);
-    let own = unsafe { owned_lines_if_guest(host) };
+    let own = unsafe { owned_lines() };
     let owner = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
@@ -463,6 +503,22 @@ static ORIG_STATS_OWNER_ROW: AtomicUsize = AtomicUsize::new(0);
 const PANEL_UNIT: usize = 0x2d0;
 const PANEL_ZONE: usize = 0x2d8;
 
+/// The builder of the unit or zone a stats panel shows (`PANEL_UNIT`, `PANEL_ZONE`), from the
+/// caches above (the panel asks every frame).
+pub(crate) unsafe fn panel_owner(panel: *const u8) -> Option<u8> {
+    if panel.is_null() {
+        return None;
+    }
+    let (unit, zone) = unsafe { (*(panel.add(PANEL_UNIT) as *const i64), *(panel.add(PANEL_ZONE) as *const i64)) };
+    if unit >= 0 {
+        unsafe { unit_points_at(unit) }.and_then(|pts| unsafe { cached_unit_owner(unit, pts) })
+    } else if zone >= 0 {
+        unsafe { zone_owner(zone) }
+    } else {
+        None
+    }
+}
+
 /// Detour for the stats panel's "Owned by {name}" row: the builder of the unit or zone it shows.
 unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
     type FnRow = unsafe extern "C" fn(*mut u8, *mut c_void);
@@ -471,14 +527,7 @@ unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
         unsafe { orig(panel, ctx) };
         return;
     }
-    let (unit, zone) = unsafe { (*(panel.add(PANEL_UNIT) as *const i64), *(panel.add(PANEL_ZONE) as *const i64)) };
-    let owner = if unit >= 0 {
-        unsafe { unit_points_at(unit) }.and_then(|pts| unsafe { cached_unit_owner(unit, pts) })
-    } else if zone >= 0 {
-        unsafe { zone_owner(zone) }
-    } else {
-        None
-    };
+    let owner = unsafe { panel_owner(panel) };
     let name = owner.map(|o| state::lock().name_of(o));
     if let Some(n) = &name {
         unsafe { ui::begin_name_override(n) };
@@ -505,7 +554,7 @@ unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
     let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
     // Parsed once for the whole selection (review finding 6).
     let lines = players::unit_lines(&board);
-    let own = unsafe { owned_lines_if_guest(host) };
+    let own = unsafe { owned_lines() };
     let names: Vec<String> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
@@ -575,6 +624,13 @@ unsafe extern "C" fn detour_owner_zone_color(zone: i64) -> u32 {
         return unsafe { orig(zone) };
     };
     let c = state::lock().color_of(owner);
+    unsafe { with_coop_colours(c, || orig(zone)) }
+}
+
+/// Run `f` with both of vanilla's co-op colours (`COL_COOP_HOST`, `COL_COOP_GUEST`; alpha kept)
+/// set to `c`, then put them back: vanilla code that picks host or guest colour for one thing
+/// draws it in `c` instead.
+pub(crate) unsafe fn with_coop_colours<R>(c: Rgb, f: impl FnOnce() -> R) -> R {
     unsafe {
         let host = game::ptr_at::<[f32; 4]>(rva::COL_COOP_HOST);
         let guest = game::ptr_at::<[f32; 4]>(rva::COL_COOP_GUEST);
@@ -582,7 +638,7 @@ unsafe extern "C" fn detour_owner_zone_color(zone: i64) -> u32 {
         let [r, gg, b, _] = c.to_rgba_f32(1.0);
         *host = [r, gg, b, h[3]];
         *guest = [r, gg, b, g[3]];
-        let out = orig(zone);
+        let out = f();
         *host = h;
         *guest = g;
         out
@@ -606,6 +662,12 @@ pub unsafe fn install() -> Result<usize, String> {
     }
     RET_CURSOR_PROJECT_ABS.store(base + rva::RET_CURSOR_PROJECT, Ordering::SeqCst);
     RET_CURSOR_LABEL_PROJECT_ABS.store(base + rva::RET_CURSOR_LABEL_PROJECT, Ordering::SeqCst);
+    // Pings by player are optional: without the expected call there, pings keep vanilla's colours.
+    if unsafe { game::call_target(rva::RET_PING_PROJECT) } == Some(w2s) {
+        RET_PING_PROJECT_ABS.store(base + rva::RET_PING_PROJECT, Ordering::SeqCst);
+    } else {
+        mod_log!("WARN: the ping projection at RVA 0x{:x} is not a call to world_to_screen; pings keep vanilla's colours.", rva::RET_PING_PROJECT);
+    }
     let made = unsafe {
         crate::hooks::create_group(&[
             (rva::FN_WORLD_TO_SCREEN, detour_world_to_screen as *mut c_void, &ORIG_WORLD_TO_SCREEN, "world_to_screen"),
@@ -620,6 +682,7 @@ pub unsafe fn install() -> Result<usize, String> {
     if made.is_err() {
         RET_CURSOR_PROJECT_ABS.store(usize::MAX, Ordering::SeqCst);
         RET_CURSOR_LABEL_PROJECT_ABS.store(usize::MAX, Ordering::SeqCst);
+        RET_PING_PROJECT_ABS.store(usize::MAX, Ordering::SeqCst);
     }
     made
 }

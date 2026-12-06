@@ -2,15 +2,19 @@
 //! as mod messages (cosmetic only: never part of the battle, its commands or its state hash).
 //!
 //! - Colours: a guest sends its own colour (`PLAYER_COLORS`, one entry) once it has its slot and
-//!   whenever it changes; the host sends every player's colour to every modded guest when the
-//!   table changes, so all machines show the same colours.
+//!   whenever it changes; the host settles clashes (two players who want the same colour: the
+//!   later joiner shows the next free one, `players::resolve_colors`) and sends every player's
+//!   shown colour to every modded guest when the table changes, so all machines show the same
+//!   colours. Nobody's own saved pick changes; a guest whose pick is shown as another is told.
 //! - Cursors: each guest's vanilla CURSOR goes to the host only; the host sends each modded guest
 //!   the other guests' cursors in one `CURSORS` message, at most every `CURSOR_BATCH_MS` and only
 //!   when one moved. The host's own cursor goes to everyone as vanilla's CURSOR.
-//! - Owners: the host sends its owner book as `OWNER_MAP` (line hash -> player) when it changes.
+//! - Owners: the host sends its owner book as `OWNER_MAP` (line hash -> player) when it changes,
+//!   with its own board lines as the host's (they are `p ` lines too in a stage's planning).
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
-use crate::hooks::{lockstep, transport};
+use crate::game::{self, rva, OdinSlice};
+use crate::hooks::{lockstep, players_ui, transport};
 use crate::mod_log;
 use crate::players;
 use crate::protocol::{self, mod_msg, wrap_envelope, CursorEntry};
@@ -40,11 +44,20 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
                         mod_log!("Player {sender_id} picked colour {},{},{}.", c.r, c.g, c.b);
                     }
                 } else if sender_id == 0 {
+                    // The host's table: the colour each player shows as (clashes settled there,
+                    // `players::resolve_colors`), this player's own included; its own pick stays.
                     let me = lockstep::local_player_id(&st);
                     for (pid, c) in entries {
                         if pid != me {
                             st.peers[pid as usize].color = Some(c);
                         }
+                        st.peers[pid as usize].shown = Some(c);
+                    }
+                    let note = st.take_new_colour_note(me);
+                    drop(st);
+                    if let Some(n) = note {
+                        mod_log!("My colour is shown as another: {n}");
+                        transport::queue_tell(format!("CO-OP: {n}"));
                     }
                 }
             }
@@ -77,7 +90,7 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
                 let n = entries.len();
                 state::lock().owner_map = entries.into_iter().collect();
                 if crate::logger::verbose() {
-                    mod_log!("Owner map from the host: {n} guest build line(s).");
+                    mod_log!("Owner map from the host: {n} build line(s).");
                 }
             }
             true
@@ -118,6 +131,10 @@ unsafe fn host_tick(now: u64) {
             st.peers[0].color = Some(mine);
             st.colors_dirty = true;
         }
+        // Two players who want the same colour: the one who joined later shows another.
+        if st.resolve_shown_colors() {
+            st.colors_dirty = true;
+        }
         let modded = any_modded_guest(&st);
 
         let colors = (st.colors_dirty && modded).then(|| {
@@ -152,7 +169,16 @@ unsafe fn host_tick(now: u64) {
         let mut owners = None;
         if modded && now.saturating_sub(st.owner_map_checked_ms) >= OWNER_MAP_CHECK_MS {
             st.owner_map_checked_ms = now;
-            let entries = st.owner_map_entries();
+            // The guests' lines first (they matter most if the map is ever cut), then the host's
+            // own, so a guest can tell a host build from another guest's on its way.
+            let mut entries = st.owner_map_entries();
+            let (board, guest_lines) = unsafe {
+                (
+                    players_ui::read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)),
+                    game::read_string_list(rva::OWNED_LINES),
+                )
+            };
+            entries.extend(players::host_line_entries(&board, &guest_lines));
             let digest = players::owner_map_digest(&entries);
             if st.owner_map_digest_sent != Some(digest) {
                 st.owner_map_digest_sent = Some(digest);

@@ -3,6 +3,7 @@ pub mod plan_host;
 pub mod planning;
 pub mod players_net;
 pub mod players_ui;
+pub mod players_view;
 pub mod settings_page;
 pub mod steam_lobby;
 pub mod transport;
@@ -59,6 +60,10 @@ pub unsafe fn install_all() -> Result<usize, String> {
     match unsafe { players_ui::install() } {
         Ok(n) => total += n,
         Err(e) => crate::mod_log!("Player cursor/name hooks not installed ({e}); vanilla's partner cursor and names stay."),
+    }
+    match unsafe { players_view::install() } {
+        Ok(n) => total += n,
+        Err(e) => crate::mod_log!("Player colour hooks not installed ({e}); pings, the Ownership View and the stats panel keep vanilla's two colours."),
     }
 
     // Phase B: atomically enable all hooks at once.

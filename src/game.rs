@@ -438,6 +438,55 @@ pub mod rva {
     /// `[2]f32` added to a zone's corners for board / partner-list coordinates (0x1402183d8).
     pub const WORLD_ORIGIN: usize = 0x732f18;
 
+    // Each player in their own colour where vanilla has two (hooks::players_view). Verified
+    // 2026-12-06 on v0.45.1.
+    /// Return address of the `call FN_WORLD_TO_SCREEN` at 0x1403cc69d that projects each ping, right
+    /// after the ping's colour was loaded into xmm12/xmm8/xmm7 by its side byte (0x1403cc635..
+    /// 0x1403cc683); r12 = the ping's side byte (`PING_RING + i * 16 + 0xc`).
+    pub const RET_PING_PROJECT: usize = 0x3cc6a2;
+    /// `sub_1403b1040(panel, ctx)`: draws the stats panel from a copy of `panel` (0x880 bytes at
+    /// `rsp + 0x3c0`); its "Owned by {name}" row (the copy's `+0x418`) is written in the partner's
+    /// colour (0x1403b396a..0x1403b39ad), its only use of the co-op colours. Called from the text
+    /// pass (0x1403db0aa) and 0x14021a786.
+    pub const FN_STATS_PANEL_DRAW: usize = 0x3b1040;
+    /// `sub_1402117c0(style *Style, ctx)`: the map's building colour style. In the Ownership View
+    /// (`VIEW_MODE` 5) it marks each building holding a player's unit 1 (the host's) or 2 (a guest's)
+    /// in a byte array (`style + 0x40`, length `style + 0x48`) and packs the two owner colours
+    /// (`style + 0x50`, `+ 0x54`, `r | g << 8 | b << 16 | a << 24`). A unit is matched to the building
+    /// whose anchor (`BUILDING_ANCHORS`) is within 0.05 of it (0x14066d140 = 0.0025, squared).
+    pub const FN_BUILDING_STYLE: usize = 0x2117c0;
+    /// `sub_1402241d0(building i64, style *Style) -> u32`: one building's packed colour; in the
+    /// Ownership View mark 1 gives `style + 0x50`, mark 2 `style + 0x54` (0x1402241e8..). Called per
+    /// vertex when the map colours are rebuilt (0x1400e6cad, 0x14001e64d).
+    pub const FN_BUILDING_COLOR: usize = 0x2241d0;
+    /// `sub_14035cb00(ctx)`: the main menu's buttons. Its co-op button shows `peer_name` cut to 16
+    /// bytes in "{name}  CONNECTED" (`globe.coop_connected`, 0x14035f2a8..), the only read of
+    /// `peer_name` there; the button grows to the left with its text.
+    pub const FN_MAIN_MENU: usize = 0x35cb00;
+    /// u8 view of the planning map: 2 the height view, 5 the Ownership View (Shift+V); the map
+    /// legend (layout `sub_14012c390`, 0x14012c3f6) is drawn for these two only, its kind = this.
+    pub const VIEW_MODE: usize = 0x726669;
+    /// Buildings' anchor points (`[]` packed [2]f32, relative to `WORLD_ORIGIN`), indexed like the
+    /// style's marks (0x140211b46, 0x140211d15).
+    pub const BUILDING_ANCHORS: usize = 0x726490;
+    pub const BUILDING_ANCHORS_LEN: usize = 0x726498; // i64, BUILDING_ANCHORS + 0x8
+    /// u8: recolour every building next frame (style + `FN_BUILDING_COLOR` for each, then the map
+    /// meshes; 0x14001e589..0x14001e685 and 0x1404a5b43..). Vanilla sets it on its own changes
+    /// (0x1400865bf, 0x1400f7dc6, ...); it only drives the map's colours (also read at 0x14011f11a
+    /// to skip the per-building update when a full one is coming).
+    pub const BUILDING_RESTYLE: usize = 0x723c50;
+    /// Return address of the map legend's "YOU" swatch, `call` fill-rect at 0x1403cf739 with this
+    /// machine's side colour (0x1403cf64a..; Ownership View only).
+    pub const RET_LEGEND_YOU_SWATCH: usize = 0x3cf73e;
+    /// Return address of the fill-rect `call` at 0x1403cf9e5: the Ownership View legend's partner
+    /// swatch (the partner's colour, 0x1403cf749..0x1403cf7fa, then a `jmp` here) and the height
+    /// view legend's last swatch (`VIEW_MODE` 2) share it.
+    pub const RET_LEGEND_PEER_SWATCH: usize = 0x3cf9ea;
+    /// Return address of the `call FN_DRAW_TEXT` at 0x1403dc57c: the Ownership View legend's partner
+    /// label (a copy of `peer_name`, 0x1403dc44c, at the position set at 0x1403dc468, in the light
+    /// legend colour, then a `jmp` here) and the height view legend's last label share it.
+    pub const RET_LEGEND_PEER_TEXT: usize = 0x3dc581;
+
     // Settings screen (the Mods page, see `mods_page`). docs/handoff/research/mod-platform.md §A.
     /// `sub_1401fb180(ctx)`: rebuilds the settings widget list (tab rows, BACK, then `switch(tab)`
     /// with an unchecked jump table at 0x1401fb6de). Called by draw, click and slider drag.
@@ -794,6 +843,42 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "world_to_screen",
         rva: rva::FN_WORLD_TO_SCREEN,
         prologue: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0xE8, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x8C, 0x24, 0xD0],
+    },
+    // Each player in their own colour (hooks::players_view; bytes read from the v0.45.1 exe on
+    // 2026-12-06).
+    HookSpec {
+        name: "coop_ping_send",
+        rva: rva::FN_COOP_PING_SEND,
+        prologue: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8, 0x00, 0x00, 0x00],
+    },
+    HookSpec {
+        name: "stats_panel_draw",
+        rva: rva::FN_STATS_PANEL_DRAW,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8,
+            0x0C, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "building_style",
+        rva: rva::FN_BUILDING_STYLE,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8,
+            0x01, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "building_color",
+        rva: rva::FN_BUILDING_COLOR,
+        prologue: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x8B, 0x05, 0x4D, 0xFA, 0x4F, 0x00, 0x8B, 0x1C, 0x88],
+    },
+    HookSpec {
+        name: "main_menu",
+        rva: rva::FN_MAIN_MENU,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98,
+            0x04, 0x00, 0x00,
+        ],
     },
 ];
 

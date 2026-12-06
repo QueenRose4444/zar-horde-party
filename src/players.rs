@@ -146,10 +146,27 @@ pub fn removed_board_lines<'a>(old: &'a str, new: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Who built a board line, as every machine writes them: a plain line is the host's own, a
-/// `p ...` line a guest's (`lookup` = the host's owner book, or the owner map on a guest).
+/// Who built a board line, as every machine writes them: a plain line is the host's own; a
+/// `p ...` line goes to `lookup` (the host's own builds of the stage are `p ` lines too, seen live
+/// 2026-12-06: `p garrison = ..` on every machine's board, missing from the host's owned list).
 pub fn line_owner(line: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
     if line.starts_with("p ") { lookup(line) } else { Some(HOST) }
+}
+
+/// Host: its own board lines for the `OWNER_MAP` (`(line_hash, HOST)`, sorted): every board line of
+/// `board` that is not a guest's (`guest_lines`, the host's owned list). Guests learn from them
+/// that a `p ` line they do not own is the host's and not another guest's still on its way.
+pub fn host_line_entries(board: &str, guest_lines: &[String]) -> Vec<(u64, u8)> {
+    let guests: std::collections::HashSet<&str> = guest_lines.iter().map(String::as_str).collect();
+    let mut v: Vec<(u64, u8)> = board
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| is_board_line(l) && !guests.contains(l))
+        .map(|l| (line_hash(l), HOST))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// The owners to name for a change that touched other players' builds: every known owner of the
@@ -283,6 +300,163 @@ pub const CURSOR_RING_ABGR: u32 = 0xe60f_0d0d;
 /// Whether a batched message is due: something changed and the last one went `interval_ms` ago.
 pub fn batch_due(changed: bool, last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
     changed && now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
+// ---------------------------------------------------------------- colours shown to everyone
+
+/// The colour each player shows as, from the colour each one wants, given in priority order (the
+/// host first, then the guests in the order they joined): the first to want a colour keeps it; a
+/// later player who wants a colour already shown gets the next palette colour after it that is
+/// free, preferring one nobody else wants either. Only the host runs this and sends the result
+/// to everyone, so every screen agrees; nobody's own saved pick is changed.
+pub fn resolve_colors(wanted: &[(u8, Rgb)]) -> Vec<(u8, Rgb)> {
+    use crate::config::PALETTE;
+    let mut shown: Vec<(u8, Rgb)> = Vec::with_capacity(wanted.len());
+    for (i, &(pid, want)) in wanted.iter().enumerate() {
+        let taken = |c: Rgb, shown: &[(u8, Rgb)]| shown.iter().any(|&(_, s)| s == c);
+        if !taken(want, &shown) {
+            shown.push((pid, want));
+            continue;
+        }
+        let others_want = |c: Rgb| wanted.iter().enumerate().any(|(j, &(_, w))| j != i && w == c);
+        let start = PALETTE.iter().position(|p| p.2 == want).map_or(0, |k| k + 1);
+        let order = (0..PALETTE.len()).map(|k| PALETTE[(start + k) % PALETTE.len()].2);
+        let pick = order
+            .clone()
+            .find(|&c| !taken(c, &shown) && !others_want(c))
+            .or_else(|| order.clone().find(|&c| !taken(c, &shown)))
+            // More players than palette colours cannot happen (8 < 12); keep the wish then.
+            .unwrap_or(want);
+        shown.push((pid, pick));
+    }
+    shown
+}
+
+/// The name a colour goes by on the Mods page (`BLUE`), or `R,G,B` for a custom slot colour.
+pub fn colour_label(c: Rgb) -> String {
+    crate::config::PALETTE
+        .iter()
+        .find(|p| p.2 == c)
+        .map_or_else(|| format!("{},{},{}", c.r, c.g, c.b), |p| p.1.to_string())
+}
+
+/// The short note for a player whose own pick is shown as another colour because `holder` (a
+/// name) shows it already. None when the pick is what everyone sees.
+pub fn colour_clash_note(pick: Rgb, shown: Rgb, holder: Option<&str>) -> Option<String> {
+    if pick == shown {
+        return None;
+    }
+    let pick_name = colour_label(pick);
+    let shown_name = colour_label(shown);
+    Some(match holder {
+        Some(h) => format!("{pick_name} is {}'s: you show as {shown_name}.", short_name(h, 16)),
+        None => format!("{pick_name} is taken: you show as {shown_name}."),
+    })
+}
+
+/// `name` cut to `max` characters (the last two `..`) for texts that must fit one line.
+pub fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let keep: String = name.chars().take(max.saturating_sub(2)).collect();
+    format!("{keep}..")
+}
+
+// ---------------------------------------------------------------- short texts
+
+/// The main menu's co-op button shows `{name}  CONNECTED` with the name cut to 16 bytes
+/// (0x14035f2b6), so the roster label ("A, B (3P)") lost its end and pushed the button wide, over
+/// QUIT in a small window. With three or more players it says how many ("3P  CONNECTED", no
+/// wider than vanilla's 2-player button); None keeps the name (one other player).
+pub fn menu_roster_label(players: usize) -> Option<String> {
+    (players >= 3).then(|| format!("{players}P"))
+}
+
+/// The host's notice for a player whose game has no More Players. Short enough for the status
+/// line of a narrow (944 px) window: at most 54 characters.
+pub fn no_mod_notice(who: &str) -> String {
+    format!("CO-OP: {} has no More Players: 2P game.", short_name(who.trim(), 12))
+}
+
+/// The host's notice for a player refused for having no More Players in a 3+ player game (same
+/// 54-character limit).
+pub fn refused_no_mod_notice(who: &str) -> String {
+    format!("CO-OP: {} can't join: no More Players mod.", short_name(who.trim(), 12))
+}
+
+// ---------------------------------------------------------------- pings
+
+/// Vanilla's pings (`rva::PING_RING`): 8 entries of 16 bytes, `+0` position `[2]f32`, `+8` age
+/// (seconds), `+0xc` side (1 = the host's), `+0xd..+0x10` written as zero by both writers
+/// (0x140078041, 0x14033ec0b) and read by nobody; the expiry and the full-ring replacement copy
+/// the dword at `+0xc` whole (0x14000f1ea, 0x140078005), so a byte stored at `+0xd` moves with
+/// its ping. The mod stores the sender there as `player id + 1` (0 = not known: vanilla colours).
+pub const PING_STRIDE: usize = 16;
+pub const PING_SLOTS: usize = 8;
+pub const PING_SENDER_AT: usize = 0xd;
+
+/// The byte stored for a ping sent by player `pid`.
+pub fn ping_sender_byte(pid: u8) -> u8 {
+    pid.saturating_add(1)
+}
+
+/// The ping a sender was just recorded into: vanilla writes a new ping at `[count - 1]` with age 0
+/// (after making room when the ring is full). None when there is no such fresh, unmarked ping
+/// (vanilla refused the ping: not planning, an overlay up, an off-map position).
+pub fn fresh_ping_index(count: i64, entry: impl Fn(usize) -> (f32, u8)) -> Option<usize> {
+    let n = usize::try_from(count).ok().filter(|&n| (1..=PING_SLOTS).contains(&n))?;
+    let (age, sender) = entry(n - 1);
+    (age == 0.0 && sender == 0).then_some(n - 1)
+}
+
+// ---------------------------------------------------------------- the Owners view
+
+/// The owner colour as vanilla packs it into the building style (`r | g << 8 | b << 16`), with the
+/// alpha byte of vanilla's own packed value.
+pub fn repack_keep_alpha(c: Rgb, vanilla: u32) -> u32 {
+    (vanilla & 0xff00_0000) | pack_abgr(c, 0) & 0x00ff_ffff
+}
+
+/// The Ownership View legend's roster label ("Ryla, Alex (3P)", `protocol::format_roster_display`)
+/// as runs of text: each other player's name in their colour, the commas and the count in `text`.
+/// `others` are the other players in roster order. None when the runs would not spell `label`
+/// exactly (the label is then drawn as vanilla draws it).
+pub fn legend_runs(label: &str, others: &[(String, Rgb)], total: usize, text: Rgb) -> Option<Vec<(String, Rgb)>> {
+    if others.len() < 2 {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(others.len() * 2 + 1);
+    for (i, (name, colour)) in others.iter().enumerate() {
+        if i > 0 {
+            runs.push((", ".to_string(), text));
+        }
+        runs.push((name.clone(), *colour));
+    }
+    runs.push((format!(" ({total}P)"), text));
+    let spelled: String = runs.iter().map(|(s, _)| s.as_str()).collect();
+    (spelled == label).then_some(runs)
+}
+
+/// The legend's partner swatch `x0..x1` cut into `n` side-by-side stripes on whole pixels (one per
+/// other player), left to right.
+pub fn swatch_stripes(x0: f32, x1: f32, n: usize) -> Vec<(f32, f32)> {
+    if n == 0 || x1 <= x0 {
+        return Vec::new();
+    }
+    let at = |i: usize| (x0 + (x1 - x0) * i as f32 / n as f32).round();
+    (0..n).map(|i| (if i == 0 { x0 } else { at(i) }, if i + 1 == n { x1 } else { at(i + 1) })).collect()
+}
+
+/// After a building restyle that left a marked building's builder unknown (on a guest the host's
+/// owner map can arrive a moment after the board), ask vanilla for a fresh restyle after these
+/// waits, one after the other; then stop until the next change.
+pub const RESTYLE_WAITS_MS: [u64; 3] = [400, 1200, 3000];
+
+/// Whether the next asked-for restyle is due: `since_ms` is when the last one (or the restyle
+/// that found the unknown builder) ran, `tries` how many were asked for since the board changed.
+pub fn restyle_due(since_ms: u64, now_ms: u64, tries: usize) -> bool {
+    since_ms != 0 && RESTYLE_WAITS_MS.get(tries).is_some_and(|&w| now_ms.saturating_sub(since_ms) >= w)
 }
 
 #[cfg(test)]
@@ -430,5 +604,143 @@ mod tests {
         assert!(!batch_due(false, 0, 1000, 66));
         assert!(!batch_due(true, 1000, 1050, 66));
         assert!(batch_due(true, 1000, 1066, 66));
+    }
+
+    fn pal(name: &str) -> Rgb {
+        crate::config::PALETTE.iter().find(|p| p.0 == name).unwrap().2
+    }
+
+    #[test]
+    fn colours_resolve_first_come_first_kept() {
+        // No clash: everyone keeps their own.
+        let w = vec![(0, pal("blue")), (1, pal("orange")), (2, pal("green"))];
+        assert_eq!(resolve_colors(&w), w);
+        // P2 (joined later) wants the host's blue: it gets the next free one after blue that
+        // nobody else wants (orange is P1's wish, green P3's): purple.
+        let w = vec![(0, pal("blue")), (1, pal("orange")), (3, pal("blue")), (2, pal("green"))];
+        let r = resolve_colors(&w);
+        assert_eq!(r, vec![(0, pal("blue")), (1, pal("orange")), (3, pal("purple")), (2, pal("green"))]);
+        // The seen case: P3 picked purple while P4 kept its slot's purple. P3 joined first, so
+        // P4 moves on (to gold: the next palette colour after purple).
+        let w = vec![(0, pal("blue")), (1, pal("orange")), (2, pal("purple")), (3, pal("purple"))];
+        assert_eq!(resolve_colors(&w)[3], (3, pal("gold")));
+        // Everyone wants the same colour: all distinct, the first keeps it.
+        let w: Vec<(u8, Rgb)> = (0..8).map(|p| (p, pal("red"))).collect();
+        let r = resolve_colors(&w);
+        assert_eq!(r[0].1, pal("red"));
+        for (i, a) in r.iter().enumerate() {
+            assert!(r[i + 1..].iter().all(|b| b.1 != a.1), "{r:?}");
+        }
+        // Deterministic: the same input gives the same table.
+        assert_eq!(resolve_colors(&w), r);
+        // A custom slot colour (not in the palette) that clashes starts at the palette's start.
+        let custom = Rgb::new(1, 2, 3);
+        let w = vec![(0, custom), (1, custom)];
+        assert_eq!(resolve_colors(&w), vec![(0, custom), (1, pal("blue"))]);
+    }
+
+    #[test]
+    fn colour_notes_and_labels() {
+        assert_eq!(colour_label(pal("purple")), "PURPLE");
+        assert_eq!(colour_label(Rgb::new(1, 2, 3)), "1,2,3");
+        assert_eq!(colour_clash_note(pal("red"), pal("red"), Some("A")), None);
+        assert_eq!(
+            colour_clash_note(pal("purple"), pal("gold"), Some("Player 4")).as_deref(),
+            Some("PURPLE is Player 4's: you show as GOLD.")
+        );
+        assert_eq!(colour_clash_note(pal("red"), pal("lime"), None).as_deref(), Some("RED is taken: you show as LIME."));
+        // A long name is cut so the note stays one line on the Mods page (49 characters).
+        let n = colour_clash_note(pal("purple"), pal("brown"), Some("An extremely long Steam name here")).unwrap();
+        assert!(n.chars().count() <= 49, "{n}");
+        assert_eq!(short_name("Ryla", 4), "Ryla");
+        assert_eq!(short_name("Alexander", 6), "Alex..");
+    }
+
+    #[test]
+    fn short_texts_fit() {
+        assert_eq!(menu_roster_label(2), None);
+        assert_eq!(menu_roster_label(3).as_deref(), Some("3P"));
+        // Vanilla cuts the button's name at 16 bytes; "8P" is shorter than most names.
+        assert!(menu_roster_label(8).unwrap().len() <= 3);
+        assert_eq!(no_mod_notice("Player 2"), "CO-OP: Player 2 has no More Players: 2P game.");
+        // 944 px at about 15.7 px a character from x = 32: 54 characters at most.
+        assert!(no_mod_notice("A very long Steam persona name").chars().count() <= 54);
+        assert!(refused_no_mod_notice("A very long Steam persona name").chars().count() <= 54);
+        assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no More Players mod.");
+    }
+
+    #[test]
+    fn pings_record_their_sender() {
+        assert_eq!(ping_sender_byte(0), 1);
+        assert_eq!(ping_sender_byte(7), 8);
+        assert_eq!(PING_STRIDE * PING_SLOTS, 0x80);
+        // The fresh ping is the last one, age 0, not marked yet.
+        let ring = [(1.5f32, 2u8), (0.0, 0)];
+        assert_eq!(fresh_ping_index(2, |i| ring[i]), Some(1));
+        // Already marked, aged, or no pings: nothing to mark.
+        let marked = [(0.0f32, 3u8)];
+        assert_eq!(fresh_ping_index(1, |i| marked[i]), None);
+        let aged = [(0.2f32, 0u8)];
+        assert_eq!(fresh_ping_index(1, |i| aged[i]), None);
+        assert_eq!(fresh_ping_index(0, |_| (0.0, 0)), None);
+        assert_eq!(fresh_ping_index(9, |_| (0.0, 0)), None);
+    }
+
+    #[test]
+    fn owner_colour_repacks_like_vanilla() {
+        assert_eq!(repack_keep_alpha(Rgb::new(0x11, 0x22, 0x33), 0x80aa_bbcc), 0x8033_2211);
+    }
+
+    #[test]
+    fn legend_names_in_their_colours() {
+        let (o, g, t) = (Rgb::new(255, 140, 40), Rgb::new(80, 220, 120), Rgb::new(0xdc, 0xdc, 0xe2));
+        let others = vec![("Player 2".to_string(), o), ("Player 3".to_string(), g)];
+        let runs = legend_runs("Player 2, Player 3 (3P)", &others, 3, t).unwrap();
+        let want: Vec<(String, Rgb)> = vec![
+            ("Player 2".into(), o),
+            (", ".into(), t),
+            ("Player 3".into(), g),
+            (" (3P)".into(), t),
+        ];
+        assert_eq!(runs, want);
+        // The label as it is now must be spelled exactly, else vanilla draws it.
+        assert_eq!(legend_runs("Player 2, Player 3 (4P)", &others, 3, t), None);
+        assert_eq!(legend_runs("Player 2, Ryla (3P)", &others, 3, t), None);
+        // One other player: vanilla's label (the name alone) and colours are right already.
+        assert_eq!(legend_runs("Player 2", &others[..1], 2, t), None);
+    }
+
+    #[test]
+    fn host_lines_for_the_owner_map() {
+        let board = "money = 5\nitem = 0 0\np garrison = 1.000 2.000 1\r\np garrison = 3.000 4.000 1\nzone = 3 0 0 1 0 0 1 1 1 1\n";
+        let guest = vec!["p garrison = 3.000 4.000 1".to_string()];
+        let v = host_line_entries(board, &guest);
+        let mut want = vec![(line_hash("p garrison = 1.000 2.000 1"), HOST), (line_hash("zone = 3 0 0 1 0 0 1 1 1 1"), HOST)];
+        want.sort_unstable();
+        assert_eq!(v, want);
+        assert!(host_line_entries("", &guest).is_empty());
+    }
+
+    #[test]
+    fn swatch_stripes_cover_the_swatch() {
+        assert_eq!(swatch_stripes(100.0, 110.0, 2), vec![(100.0, 105.0), (105.0, 110.0)]);
+        let s = swatch_stripes(100.5, 110.5, 3);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].0, 100.5);
+        assert_eq!(s[2].1, 110.5);
+        assert!(s.windows(2).all(|w| w[0].1 == w[1].0 && w[0].0 < w[0].1));
+        assert!(swatch_stripes(100.0, 110.0, 0).is_empty());
+        assert!(swatch_stripes(110.0, 100.0, 2).is_empty());
+    }
+
+    #[test]
+    fn restyles_are_asked_for_a_few_times() {
+        assert!(!restyle_due(0, 10_000, 0), "nothing unknown");
+        assert!(!restyle_due(1_000, 1_399, 0));
+        assert!(restyle_due(1_000, 1_400, 0));
+        assert!(!restyle_due(1_000, 2_100, 1));
+        assert!(restyle_due(1_000, 2_200, 1));
+        assert!(restyle_due(1_000, 4_000, 2));
+        assert!(!restyle_due(1_000, 1_000_000, RESTYLE_WAITS_MS.len()), "then it stops");
     }
 }

@@ -134,12 +134,21 @@ fn refresh_values(pg: &mut Page) {
                     (cfg, st.host_modded)
                 };
                 pg.values = more_players::values(&cfg);
+                // One line each (49 characters fit), so the notes end above the key hints.
                 pg.read_only = Some(if state::vanilla_session() || modded == Some(false) {
-                    "The host's game has no More Players: vanilla 2-player rules.".into()
+                    "The host has no More Players: vanilla 2P rules.".into()
                 } else {
-                    "Read only: in co-op the host's settings count (your colour is yours).".into()
+                    "Host's settings, read only (My colour is yours).".into()
                 });
                 pg.info = vec![(more_players::money_summary(&cfg), ui::GREY)];
+                // The host gave this player's pick to someone who joined first: say what it shows as.
+                let note = {
+                    let st = state::lock();
+                    st.my_colour_note(crate::hooks::lockstep::local_player_id(&st))
+                };
+                if let Some(n) = note {
+                    pg.info.push((n, ui::YELLOW));
+                }
                 pg.stamp = None;
                 pg.load_error = None;
             } else {
@@ -210,6 +219,31 @@ fn note_load_error(pg: &mut Page, e: String) {
         mod_log!("Mods page: {msg}");
         pg.load_error = Some(msg);
     }
+}
+
+/// Which notes to show, for notes of `(lines, droppable)` starting at `start_y`: all of them when
+/// the last line starts at `last_y` or above; else droppable ones are left out, last first, until
+/// they fit (notes that are not droppable always stay).
+fn fit_notes(notes: &[(usize, bool)], start_y: f32, last_y: f32) -> Vec<bool> {
+    let last_line = |keep: &[bool]| {
+        let mut y = start_y;
+        let mut last = f32::NEG_INFINITY;
+        for (&(lines, _), _) in notes.iter().zip(keep).filter(|(_, k)| **k) {
+            last = y + lines.saturating_sub(1) as f32 * WRAP_PITCH;
+            y = last + NOTE_PITCH;
+        }
+        last
+    };
+    let mut keep = vec![true; notes.len()];
+    for i in (0..notes.len()).rev() {
+        if last_line(&keep) <= last_y {
+            break;
+        }
+        if notes[i].1 {
+            keep[i] = false;
+        }
+    }
+    keep
 }
 
 /// `text` split at spaces into lines no wider than `max_w` pixels (a single longer word is cut).
@@ -376,32 +410,39 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
         y += ROW_PITCH;
     }
 
-    // Notes.
+    // Notes: `(text, colour, droppable)`. The vanilla key hints ("[Esc] back  [Tab] next tab") sit
+    // on the row below `FOOTER_Y`, so notes that would reach it drop the droppable ones first.
     y += 6.0;
-    let mut notes: Vec<(String, (u8, u8, u8))> = pg.info.clone();
+    let mut notes: Vec<(String, (u8, u8, u8), bool)> = pg.info.iter().map(|(t, c)| (t.clone(), *c, false)).collect();
     if let Some(r) = &pg.read_only {
-        notes.push((r.clone(), ui::YELLOW));
+        notes.push((r.clone(), ui::YELLOW, false));
     }
     match &m.backend {
-        Backend::MorePlayers => notes.push(("Saved in mods/configs/zar-more-players.ini".into(), ui::GREY)),
+        Backend::MorePlayers => notes.push(("Saved in mods/configs/zar-more-players.ini".into(), ui::GREY, true)),
         Backend::Ini { path, .. } => {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            notes.push((format!("Saved in mods/configs/{name}"), ui::GREY));
+            notes.push((format!("Saved in mods/configs/{name}"), ui::GREY, true));
         }
         Backend::None if matches!(m.status, Status::Failed(_)) => {}
-        Backend::None => notes.push(("This mod has no settings on this page.".into(), ui::GREY)),
+        Backend::None => notes.push(("This mod has no settings on this page.".into(), ui::GREY, true)),
     }
     if m.settings.len() > MAX_ROWS {
-        notes.push((format!("{} more setting(s): edit the ini.", m.settings.len() - MAX_ROWS), ui::GREY));
+        notes.push((format!("{} more setting(s): edit the ini.", m.settings.len() - MAX_ROWS), ui::GREY, false));
     }
     if let Some(e) = &pg.load_error {
-        notes.push((e.clone(), ui::RED));
+        notes.push((e.clone(), ui::RED, false));
     }
     if let Some(e) = &pg.error {
-        notes.push((e.clone(), ui::RED));
+        notes.push((e.clone(), ui::RED, false));
     }
-    for (n, rgb) in notes {
-        let parts = unsafe { wrap(ctx, &n, max_w) };
+    let wrapped: Vec<(Vec<String>, (u8, u8, u8), bool)> =
+        notes.into_iter().map(|(n, rgb, d)| (unsafe { wrap(ctx, &n, max_w) }, rgb, d)).collect();
+    let shape: Vec<(usize, bool)> = wrapped.iter().map(|(parts, _, d)| (parts.len(), *d)).collect();
+    let keep = fit_notes(&shape, y, FOOTER_Y);
+    for ((parts, rgb, _), kept) in wrapped.into_iter().zip(keep) {
+        if !kept {
+            continue;
+        }
         let count = parts.len();
         for (i, part) in parts.into_iter().enumerate() {
             b.text(left + TEXT_PAD, y, part, rgb, Align::Left);
@@ -418,7 +459,11 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     } else {
         format!("{loaded} loaded, {failed} failed: see mods/logs/mod-loader.log")
     };
-    b.text(left + TEXT_PAD, FOOTER_Y.max(y), footer, if failed > 0 { ui::RED } else { ui::GREY }, Align::Left);
+    // Only where it clears the key hints (seen at 1280x720 on a guest's read-only page, where it
+    // was written over them); a failed file is listed in red in the row of mods anyway.
+    if y <= FOOTER_Y {
+        b.text(left + TEXT_PAD, FOOTER_Y, footer, if failed > 0 { ui::RED } else { ui::GREY }, Align::Left);
+    }
 
     if b.out_of_actions && !pg.warned {
         pg.warned = true;
@@ -639,4 +684,28 @@ fn save_mod_ini(path: &std::path::Path, def: &SettingDef, value: &str) -> Result
 pub unsafe fn after_draw(ctx: *mut c_void) {
     let texts = page().texts.clone();
     unsafe { ui::draw_texts(ctx, &texts) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_end_above_the_key_hints() {
+        // The guest's read-only page at 1280x720: money, read only, Saved in from y 574.
+        let page = [(1, false), (1, false), (1, true)];
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true]);
+        // One more line (a colour note): Saved in starts at 652, the last line that fits.
+        let page = [(1, false), (1, false), (1, false), (1, true)];
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true; 4]);
+        // Two more: it would start at 678, on the key hints' row, so it goes.
+        let page = [(1, false), (1, false), (1, false), (1, false), (1, true)];
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true, true, false]);
+        let page = [(1, false), (2, false), (2, false), (1, true)];
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true, true, false]);
+        // Notes that are not droppable always stay, even past the line.
+        let page = [(5, false), (1, false)];
+        assert_eq!(fit_notes(&page, 574.0, FOOTER_Y), vec![true, true]);
+        assert!(fit_notes(&[], 574.0, FOOTER_Y).is_empty());
+    }
 }
