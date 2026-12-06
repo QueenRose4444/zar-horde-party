@@ -63,6 +63,123 @@ pub mod mod_msg {
     /// An older host ignores it.
     pub const MONEY_FRAME: u8 = 0x86;
     pub const PLAYER_LEFT: u8 = 0x88;
+    /// Each player's own colour (cosmetic, T-10): a guest sends its own entry to the host when it
+    /// learns its slot and whenever it changes; the host sends everyone the whole table.
+    pub const PLAYER_COLORS: u8 = 0x89;
+    /// Host -> each guest, at most ~15 times a second and only when one moved: every other
+    /// guest's planning cursor (the host's own goes as vanilla's CURSOR). Replaces relaying each
+    /// guest's CURSOR to every other guest one by one.
+    pub const CURSORS: u8 = 0x8A;
+    /// Host -> guests, when it changes: who built each guest-side board line, as
+    /// `(hash of the "p ..." line text, player id)`, so a guest can name a build's owner.
+    pub const OWNER_MAP: u8 = 0x8B;
+}
+
+/// `PLAYER_COLORS{(pid, r, g, b)...}`.
+pub fn encode_player_colors(entries: &[(u8, crate::config::Rgb)]) -> Vec<u8> {
+    let n = entries.len().min(crate::config::MAX_SUPPORTED_PLAYERS);
+    let mut out = Vec::with_capacity(2 + 4 * n);
+    out.push(mod_msg::PLAYER_COLORS);
+    out.push(n as u8);
+    for (pid, c) in entries.iter().take(n) {
+        out.extend_from_slice(&[*pid, c.r, c.g, c.b]);
+    }
+    out
+}
+
+/// Entries with a player id outside the slot table are dropped.
+pub fn decode_player_colors(data: &[u8]) -> Option<Vec<(u8, crate::config::Rgb)>> {
+    if data.len() < 2 || data[0] != mod_msg::PLAYER_COLORS {
+        return None;
+    }
+    let n = data[1] as usize;
+    let body = data.get(2..2 + 4 * n)?;
+    Some(
+        body.chunks_exact(4)
+            .filter(|e| (e[0] as usize) < crate::config::MAX_SUPPORTED_PLAYERS)
+            .map(|e| (e[0], crate::config::Rgb::new(e[1], e[2], e[3])))
+            .collect(),
+    )
+}
+
+/// One player's planning cursor in a `CURSORS` message (world position, as vanilla's CURSOR).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorEntry {
+    pub player_id: u8,
+    pub active: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Vanilla's CURSOR case drops positions with |x| or |y| at or past this (0x14066ff90 bound).
+pub const CURSOR_LIMIT: f32 = 1.0e7;
+
+pub fn cursor_pos_ok(x: f32, y: f32) -> bool {
+    x.is_finite() && y.is_finite() && x.abs() < CURSOR_LIMIT && y.abs() < CURSOR_LIMIT
+}
+
+/// `CURSORS{count, (pid, active, x f32, y f32)...}`.
+pub fn encode_cursors(entries: &[CursorEntry]) -> Vec<u8> {
+    let n = entries.len().min(crate::config::MAX_SUPPORTED_PLAYERS);
+    let mut out = Vec::with_capacity(2 + 10 * n);
+    out.push(mod_msg::CURSORS);
+    out.push(n as u8);
+    for e in entries.iter().take(n) {
+        out.push(e.player_id);
+        out.push(u8::from(e.active));
+        out.extend_from_slice(&e.x.to_le_bytes());
+        out.extend_from_slice(&e.y.to_le_bytes());
+    }
+    out
+}
+
+/// Entries with a bad player id or position are dropped.
+pub fn decode_cursors(data: &[u8]) -> Option<Vec<CursorEntry>> {
+    if data.len() < 2 || data[0] != mod_msg::CURSORS {
+        return None;
+    }
+    let n = data[1] as usize;
+    let body = data.get(2..2 + 10 * n)?;
+    Some(
+        body.chunks_exact(10)
+            .map(|e| CursorEntry {
+                player_id: e[0],
+                active: e[1] != 0,
+                x: f32::from_le_bytes([e[2], e[3], e[4], e[5]]),
+                y: f32::from_le_bytes([e[6], e[7], e[8], e[9]]),
+            })
+            .filter(|e| (e.player_id as usize) < crate::config::MAX_SUPPORTED_PLAYERS && cursor_pos_ok(e.x, e.y))
+            .collect(),
+    )
+}
+
+/// Most entries one `OWNER_MAP` carries (9 bytes each: about 36 KB, well under a Steam message).
+pub const OWNER_MAP_MAX: usize = 4000;
+
+/// `OWNER_MAP{count u16, (line hash u64, pid)...}`.
+pub fn encode_owner_map(entries: &[(u64, u8)]) -> Vec<u8> {
+    let n = entries.len().min(OWNER_MAP_MAX);
+    let mut out = Vec::with_capacity(3 + 9 * n);
+    out.push(mod_msg::OWNER_MAP);
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for (h, pid) in entries.iter().take(n) {
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(*pid);
+    }
+    out
+}
+
+pub fn decode_owner_map(data: &[u8]) -> Option<Vec<(u64, u8)>> {
+    if data.len() < 3 || data[0] != mod_msg::OWNER_MAP {
+        return None;
+    }
+    let n = u16::from_le_bytes([data[1], data[2]]) as usize;
+    let body = data.get(3..3 + 9 * n)?;
+    Some(
+        body.chunks_exact(9)
+            .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), e[8]))
+            .collect(),
+    )
 }
 
 /// `MONEY_FRAME{n}` (unwrapped form; it travels in an envelope like every mod message).
@@ -375,6 +492,7 @@ impl BattleTable {
 }
 
 /// Which vanilla messages should Host automatically relay to all *other* guests when received from `sender_id`?
+/// Not CURSOR: the host batches the guests' cursors into one `CURSORS` message per guest instead.
 pub fn should_host_relay_to_other_guests(msg_kind: u8) -> bool {
     matches!(
         msg_kind,
@@ -384,10 +502,19 @@ pub fn should_host_relay_to_other_guests(msg_kind: u8) -> bool {
             | vanilla_msg::SPEED
             | vanilla_msg::RESUME
             | vanilla_msg::RETRY_OR_CONTINUE
-            | vanilla_msg::CURSOR
             | vanilla_msg::MARK
             | vanilla_msg::MENU_OFF
     )
+}
+
+/// A vanilla CURSOR (`[0x13, active, x f32, y f32]`, case 0x13 of `sub_14033e2e0`).
+pub fn decode_vanilla_cursor(payload: &[u8]) -> Option<(bool, f32, f32)> {
+    if payload.len() < 10 || payload[0] != vanilla_msg::CURSOR {
+        return None;
+    }
+    let x = f32::from_le_bytes(payload[2..6].try_into().ok()?);
+    let y = f32::from_le_bytes(payload[6..10].try_into().ok()?);
+    cursor_pos_ok(x, y).then_some((payload[1] != 0, x, y))
 }
 
 /// Extract the `name` string from a vanilla `Hello` (`0x01`) packet if well-formed.
@@ -511,6 +638,67 @@ mod tests {
         assert!(is_vanilla_packet(&[vanilla_msg::HELLO]));
         assert!(is_vanilla_packet(&[vanilla_msg::MAP_ACK]));
         assert!(!is_vanilla_packet(&[0x1a]));
+    }
+
+    #[test]
+    fn player_colors_roundtrip() {
+        use crate::config::Rgb;
+        let t = vec![(0u8, Rgb::new(70, 170, 255)), (3, Rgb::new(1, 2, 3))];
+        let enc = encode_player_colors(&t);
+        assert_eq!(enc[0], mod_msg::PLAYER_COLORS);
+        assert_eq!(decode_player_colors(&enc), Some(t.clone()));
+        // A cut message is refused; an id outside the slot table is dropped.
+        assert!(decode_player_colors(&enc[..enc.len() - 1]).is_none());
+        let bad = encode_player_colors(&[(9, Rgb::new(9, 9, 9)), (1, Rgb::new(4, 5, 6))]);
+        assert_eq!(decode_player_colors(&bad), Some(vec![(1, Rgb::new(4, 5, 6))]));
+        assert!(decode_player_colors(&[mod_msg::CURSORS, 0]).is_none());
+        // Never more than the slot table.
+        let many: Vec<(u8, Rgb)> = (0..20).map(|i| (i % 8, Rgb::new(i, i, i))).collect();
+        assert_eq!(encode_player_colors(&many)[1] as usize, crate::config::MAX_SUPPORTED_PLAYERS);
+        // Cosmetic and mod-only: an unmodded game never mistakes it for its own message.
+        assert!(!is_vanilla_packet(&enc));
+    }
+
+    #[test]
+    fn cursors_roundtrip_and_checks() {
+        let c = vec![
+            CursorEntry { player_id: 1, active: true, x: 10323.959, y: -11924.5 },
+            CursorEntry { player_id: 2, active: false, x: 0.0, y: 0.0 },
+        ];
+        let enc = encode_cursors(&c);
+        assert_eq!(enc.len(), 2 + 10 * 2);
+        assert_eq!(decode_cursors(&enc), Some(c.clone()));
+        assert!(decode_cursors(&enc[..enc.len() - 1]).is_none());
+        // Bad positions and ids are dropped, as vanilla's own CURSOR case drops them.
+        let bad = encode_cursors(&[
+            CursorEntry { player_id: 1, active: true, x: f32::NAN, y: 0.0 },
+            CursorEntry { player_id: 2, active: true, x: 2.0e7, y: 0.0 },
+            CursorEntry { player_id: 8, active: true, x: 1.0, y: 1.0 },
+            CursorEntry { player_id: 3, active: true, x: 1.0, y: 2.0 },
+        ]);
+        assert_eq!(decode_cursors(&bad).unwrap().iter().map(|e| e.player_id).collect::<Vec<_>>(), vec![3]);
+        assert!(!is_vanilla_packet(&enc));
+        // Vanilla's own CURSOR.
+        let mut v = vec![vanilla_msg::CURSOR, 1];
+        v.extend_from_slice(&5.5f32.to_le_bytes());
+        v.extend_from_slice(&(-7.25f32).to_le_bytes());
+        assert_eq!(decode_vanilla_cursor(&v), Some((true, 5.5, -7.25)));
+        assert!(decode_vanilla_cursor(&v[..9]).is_none());
+        // The host no longer relays CURSOR one by one (it batches them).
+        assert!(!should_host_relay_to_other_guests(vanilla_msg::CURSOR));
+        assert!(should_host_relay_to_other_guests(vanilla_msg::MARK));
+    }
+
+    #[test]
+    fn owner_map_roundtrip() {
+        let m = vec![(0x0123_4567_89ab_cdefu64, 1u8), (42, 0xFF), (7, 3)];
+        let enc = encode_owner_map(&m);
+        assert_eq!(enc.len(), 3 + 9 * 3);
+        assert_eq!(decode_owner_map(&enc), Some(m));
+        assert!(decode_owner_map(&enc[..enc.len() - 1]).is_none());
+        assert_eq!(decode_owner_map(&encode_owner_map(&[])), Some(vec![]));
+        let big: Vec<(u64, u8)> = (0..(OWNER_MAP_MAX as u64 + 10)).map(|i| (i, 1)).collect();
+        assert_eq!(decode_owner_map(&encode_owner_map(&big)).unwrap().len(), OWNER_MAP_MAX);
     }
 
     #[test]

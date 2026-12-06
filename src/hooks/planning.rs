@@ -181,12 +181,29 @@ pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
 /// moves too, and a retry (`sub_14023e780`, money set from `0x723940` after its own stage-cash
 /// call) gets the money for the players there. A new stage's cash is worked out for the players
 /// then (`detour_stage_cash`), so the count is taken from it, not rescaled again.
+///
+/// Only while the money is a stage's money (T-32): outside a stage (menu, globe, results; vanilla's
+/// game state is not 1..=2) there is nothing to rescale, and when a stage starts its cash is set
+/// a few frames after the state turns to planning (seen live: a rescale in between took
+/// "cash 0 -> -125", which showed vanilla's one-time "over budget" hint on a fresh profile). So a
+/// count change outside a stage is left to the next stage cash, and after entering a stage
+/// nothing is rescaled until that stage's cash was worked out.
 unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
     if unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0 {
         return;
     }
+    let game_state = unsafe { *game::ptr_at::<i64>(rva::GAME_STATE) };
     {
         let mut st = state::lock();
+        if !crate::players::is_stage_state(game_state) {
+            if st.money_live {
+                st.money_live = false;
+                if crate::logger::verbose() {
+                    mod_log!("Left the stage (game state {game_state}): money is rescaled again once a stage's cash is set.");
+                }
+            }
+            return;
+        }
         if let Some(n_cash) = st.stage_cash_n.take() {
             let money = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
             let start = unsafe { *game::ptr_at::<f32>(rva::BATTLE_START_MONEY) };
@@ -194,6 +211,11 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
             if money != start || st.money_n.is_none() {
                 st.money_n = Some(n_cash);
             }
+            st.money_live = true;
+        }
+        if !st.money_live {
+            // In a stage whose cash is not set yet (or was never worked out in co-op).
+            return;
         }
     }
     let (n_now, prev, mode, cfg) = {
@@ -412,19 +434,22 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
             mod_log!("Battle starting (START_BATTLE received).");
         }
 
+        // Every player's cursor is the mod's to draw (players_ui), each in its own colour with its
+        // own name; vanilla's single partner cursor (0x1406be9b8) would jump between them.
         vanilla_msg::CURSOR => {
-            if payload.len() >= 10 {
-                let active = payload[1] != 0;
-                let x = f32::from_le_bytes(payload[2..6].try_into().unwrap());
-                let y = f32::from_le_bytes(payload[6..10].try_into().unwrap());
+            if let Some((active, x, y)) = crate::protocol::decode_vanilla_cursor(payload) {
                 let mut st = state::lock();
                 if (sender_id as usize) < MAX_SUPPORTED_PLAYERS {
                     let p = &mut st.peers[sender_id as usize];
                     p.cursor_active = active;
                     p.cursor_x = x;
                     p.cursor_y = y;
+                    if is_host {
+                        st.cursors_changed = true;
+                    }
                 }
             }
+            return;
         }
 
         vanilla_msg::MENU_OFF => {
@@ -504,12 +529,23 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
         len: payload.len() as isize,
     };
     let orig: FnCoopHandleMsg = unsafe { std::mem::transmute(orig_addr) };
-    // Always restore Odin's own heap-allocated `peer_name` before vanilla runs (it may free it on Hello/Bye),
-    // then re-apply our formatted multi-player roster label right after!
-    unsafe {
-        crate::hooks::ui::restore_hud_peer_name();
-        orig(&slice, ctx);
-        crate::hooks::ui::reapply_hud_peer_name();
+    if matches!(kind, vanilla_msg::HELLO | vanilla_msg::BYE) {
+        // Restore Odin's own heap-allocated `peer_name` before vanilla runs (its Hello frees and
+        // replaces it, 0x14033f8f2..0x14033f935), then re-apply the roster label right after.
+        unsafe {
+            crate::hooks::ui::restore_hud_peer_name();
+            orig(&slice, ctx);
+            crate::hooks::ui::reapply_hud_peer_name();
+        }
+    } else {
+        // Anything vanilla says about "the partner" while handling this message is about its
+        // sender ("{name} is ready", "{name} pressed RETRY"), not the whole roster (T2-19).
+        let name = state::lock().name_of(sender_id);
+        unsafe {
+            crate::hooks::ui::begin_name_override(&name);
+            orig(&slice, ctx);
+            crate::hooks::ui::end_name_override();
+        }
     }
 }
 

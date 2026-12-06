@@ -66,6 +66,30 @@ impl Rgb {
     }
 }
 
+/// The colours a player can pick for themselves (`[colors] mine`, the Mods page "My colour" row):
+/// `(ini value, label, colour)`. The first eight are the slot defaults; all twelve are far apart
+/// in hue or brightness, so two players rarely end up looking alike on the map.
+pub const PALETTE: [(&str, &str, Rgb); 12] = [
+    ("blue", "BLUE", Rgb::new(70, 170, 255)),
+    ("orange", "ORANGE", Rgb::new(255, 140, 40)),
+    ("green", "GREEN", Rgb::new(80, 220, 120)),
+    ("purple", "PURPLE", Rgb::new(200, 110, 255)),
+    ("gold", "GOLD", Rgb::new(255, 220, 60)),
+    ("cyan", "CYAN", Rgb::new(60, 230, 230)),
+    ("pink", "PINK", Rgb::new(255, 110, 180)),
+    ("coral", "CORAL", Rgb::new(255, 95, 95)),
+    ("red", "RED", Rgb::new(225, 35, 45)),
+    ("lime", "LIME", Rgb::new(175, 240, 60)),
+    ("white", "WHITE", Rgb::new(240, 240, 240)),
+    ("brown", "BROWN", Rgb::new(185, 125, 70)),
+];
+
+/// `PALETTE` index of an ini value (`auto` and unknown names = None).
+pub fn palette_index(value: &str) -> Option<usize> {
+    let v = value.trim();
+    PALETTE.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(v))
+}
+
 #[derive(Debug, Clone)]
 pub struct ModConfig {
     pub max_players: usize,
@@ -78,7 +102,12 @@ pub struct ModConfig {
     pub ownership_mode: OwnershipMode,
     pub debug_log: bool,
     pub allow_unknown_build: bool,
+    /// Default colour of each player slot (p1 = host, p2 = first guest, ...): used for a player
+    /// who keeps `mine = auto`, and for any player whose own colour has not arrived yet.
     pub player_colors: [Rgb; MAX_SUPPORTED_PLAYERS],
+    /// This player's own colour, an index into `PALETTE` (`[colors] mine`); None = `auto`, the
+    /// colour of the slot this player has in the session. Sent to everyone in co-op (T-10).
+    pub my_color: Option<usize>,
     /// TCP keepalive on co-op sockets: idle time before the first probe, in ms (0 = off).
     /// Windows sends 10 probes, so a silent drop is noticed after about idle + 10 * interval.
     pub keepalive_idle_ms: u32,
@@ -120,6 +149,7 @@ impl Default for ModConfig {
                 Rgb::new(255, 110, 180), // P7 Guest 6: Pink
                 Rgb::new(255, 95, 95),   // P8 Guest 7: Coral
             ],
+            my_color: None,
             keepalive_idle_ms: 5000,
             keepalive_interval_ms: 1000,
             battle_stall_timeout_ms: 30_000,
@@ -177,7 +207,13 @@ money_rescale = recompute
 carry_share = vanilla_half
 
 [colors]
-# Player colors (R G B, 0-255) for cursors, pings, and Ownership View (Shift+V)
+# Your own colour in co-op: your cursor and name label on the other players' screens, and your
+# builds in Ownership View (Shift+V). Everyone in the session sees the colour you pick here.
+#   auto = the default colour of your player slot below (p1 = host, p2 = first guest, ...)
+#   or one of: blue, orange, green, purple, gold, cyan, pink, coral, red, lime, white, brown
+# Also on Settings > MODS > MORE PLAYERS ("My colour"), which a guest can change too.
+mine = auto
+# Default colour of each player slot (R G B, 0-255), for players who keep "auto"
 p1 = 70 170 255
 p2 = 255 140 40
 p3 = 80 220 120
@@ -231,6 +267,27 @@ impl ModConfig {
             }
         };
         (base_share * self.money_multiplier.clamp(0.05, 10.0)).max(0.01)
+    }
+
+    /// The colour player `pid` shows as when it keeps `auto` (its slot's default).
+    pub fn slot_color(&self, pid: u8) -> Rgb {
+        self.player_colors[(pid as usize).min(MAX_SUPPORTED_PLAYERS - 1)]
+    }
+
+    /// This player's own colour while it has slot `my_id`: the one picked, else the slot default.
+    pub fn my_rgb(&self, my_id: u8) -> Rgb {
+        match self.my_color {
+            Some(i) if i < PALETTE.len() => PALETTE[i].2,
+            _ => self.slot_color(my_id),
+        }
+    }
+
+    /// The ini value of `my_color` (`auto` or a palette name).
+    pub fn my_color_value(&self) -> &'static str {
+        match self.my_color {
+            Some(i) if i < PALETTE.len() => PALETTE[i].0,
+            _ => "auto",
+        }
     }
 
     /// Share of the host's solo-earned carried money the host keeps in co-op (vanilla passes 0.5).
@@ -350,6 +407,9 @@ impl ModConfig {
                 ("debug", "debug_log") => {
                     cfg.debug_log = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
+                ("colors", "mine") => {
+                    cfg.my_color = palette_index(val);
+                }
                 ("colors", key_name) if key_name.starts_with('p') => {
                     if let Ok(idx) = key_name[1..].parse::<usize>() {
                         if (1..=MAX_SUPPORTED_PLAYERS).contains(&idx) {
@@ -420,6 +480,34 @@ carry_share = keep_all
         assert_eq!(shipped.money_rescale, MoneyRescale::Recompute);
         assert_eq!(shipped.carry_share, CarryShare::VanillaHalf);
         assert_eq!((shipped.battle_load_timeout_ms, shipped.hello_timeout_ms), (0, 120_000));
+    }
+
+    #[test]
+    fn colour_config() {
+        // The shipped ini: auto, and the eight slot defaults are the first eight palette colours.
+        let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
+        assert_eq!(shipped.my_color, None);
+        assert_eq!(shipped.my_color_value(), "auto");
+        for (i, c) in shipped.player_colors.iter().enumerate() {
+            assert_eq!(*c, PALETTE[i].2, "p{}", i + 1);
+        }
+        // auto = the colour of the slot the player has now.
+        assert_eq!(shipped.my_rgb(0), Rgb::new(70, 170, 255));
+        assert_eq!(shipped.my_rgb(2), Rgb::new(80, 220, 120));
+        // A picked colour, whatever the slot; names are case-blind; unknown = auto.
+        let c = ModConfig::parse("[colors]\nmine = Lime\np3 = 1 2 3\n");
+        assert_eq!(c.my_color, palette_index("lime"));
+        assert_eq!(c.my_rgb(5), Rgb::new(175, 240, 60));
+        assert_eq!(c.my_color_value(), "lime");
+        assert_eq!(c.slot_color(2), Rgb::new(1, 2, 3));
+        assert_eq!(c.slot_color(200), c.player_colors[MAX_SUPPORTED_PLAYERS - 1]);
+        assert_eq!(ModConfig::parse("[colors]\nmine = mauve\n").my_color, None);
+        // Every palette name parses back to itself, and no two colours are the same.
+        for (i, (name, label, rgb)) in PALETTE.iter().enumerate() {
+            assert_eq!(palette_index(name), Some(i));
+            assert_eq!(label.to_ascii_lowercase(), *name);
+            assert!(PALETTE.iter().filter(|p| p.2 == *rgb).count() == 1, "{name}");
+        }
     }
 
     #[test]

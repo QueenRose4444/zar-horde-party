@@ -1,0 +1,198 @@
+//! The network side of each player shown as themselves: colours, cursors and build owners travel
+//! as mod messages (cosmetic only: never part of the battle, its commands or its state hash).
+//!
+//! - Colours: a guest sends its own colour (`PLAYER_COLORS`, one entry) once it has its slot and
+//!   whenever it changes; the host sends every player's colour to every modded guest when the
+//!   table changes, so all machines show the same colours.
+//! - Cursors: each guest's vanilla CURSOR goes to the host only; the host sends each modded guest
+//!   the other guests' cursors in one `CURSORS` message, at most every `CURSOR_BATCH_MS` and only
+//!   when one moved. The host's own cursor goes to everyone as vanilla's CURSOR.
+//! - Owners: the host sends its owner book as `OWNER_MAP` (line hash -> player) when it changes.
+
+use crate::config::MAX_SUPPORTED_PLAYERS;
+use crate::hooks::{lockstep, transport};
+use crate::mod_log;
+use crate::players;
+use crate::protocol::{self, mod_msg, wrap_envelope, CursorEntry};
+use crate::state::{self, ModState};
+
+/// Shortest gap between two CURSORS batches from the host (about 15 a second).
+pub const CURSOR_BATCH_MS: u64 = 66;
+/// How often the host looks for a change in its owner book to send.
+pub const OWNER_MAP_CHECK_MS: u64 = 250;
+
+/// A mod message about players. Returns false when `payload` is another kind.
+pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
+    match payload.first().copied() {
+        Some(mod_msg::PLAYER_COLORS) => {
+            if let Some(entries) = protocol::decode_player_colors(payload) {
+                let mut st = state::lock();
+                if is_host {
+                    // A guest announces only its own colour (the host trusts the transport id).
+                    let idx = sender_id as usize;
+                    if let Some(&(_, c)) = entries.iter().find(|(pid, _)| *pid == sender_id)
+                        && idx > 0
+                        && idx < MAX_SUPPORTED_PLAYERS
+                        && st.peers[idx].color != Some(c)
+                    {
+                        st.peers[idx].color = Some(c);
+                        st.colors_dirty = true;
+                        mod_log!("Player {sender_id} picked colour {},{},{}.", c.r, c.g, c.b);
+                    }
+                } else if sender_id == 0 {
+                    let me = lockstep::local_player_id(&st);
+                    for (pid, c) in entries {
+                        if pid != me {
+                            st.peers[pid as usize].color = Some(c);
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Some(mod_msg::CURSORS) => {
+            if !is_host
+                && sender_id == 0
+                && let Some(entries) = protocol::decode_cursors(payload)
+            {
+                let mut st = state::lock();
+                let me = lockstep::local_player_id(&st);
+                for e in entries {
+                    // The host's own cursor comes as vanilla's CURSOR.
+                    if e.player_id != me && e.player_id != 0 {
+                        let p = &mut st.peers[e.player_id as usize];
+                        p.cursor_active = e.active;
+                        p.cursor_x = e.x;
+                        p.cursor_y = e.y;
+                    }
+                }
+            }
+            true
+        }
+        Some(mod_msg::OWNER_MAP) => {
+            if !is_host
+                && sender_id == 0
+                && let Some(entries) = protocol::decode_owner_map(payload)
+            {
+                let n = entries.len();
+                state::lock().owner_map = entries.into_iter().collect();
+                if crate::logger::verbose() {
+                    mod_log!("Owner map from the host: {n} guest build line(s).");
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Host: a guest was onboarded; it needs the colour table and the owner map.
+pub fn on_guest_onboarded() {
+    let mut st = state::lock();
+    st.colors_dirty = true;
+    st.owner_map_digest_sent = None;
+    st.owner_map_checked_ms = 0;
+}
+
+/// Once per network poll, in a modded session: send what changed.
+pub unsafe fn tick(is_host: bool) {
+    if state::vanilla_session() {
+        return;
+    }
+    if is_host {
+        unsafe { host_tick(transport::now_ms()) };
+    } else {
+        unsafe { guest_tick() };
+    }
+}
+
+fn any_modded_guest(st: &ModState) -> bool {
+    st.peers[1..].iter().any(|p| ModState::is_player(p) && p.is_modded)
+}
+
+unsafe fn host_tick(now: u64) {
+    let (colors, cursors, owners) = {
+        let mut st = state::lock();
+        let mine = st.local_config.my_rgb(0);
+        if st.peers[0].color != Some(mine) {
+            st.peers[0].color = Some(mine);
+            st.colors_dirty = true;
+        }
+        let modded = any_modded_guest(&st);
+
+        let colors = (st.colors_dirty && modded).then(|| {
+            st.colors_dirty = false;
+            wrap_envelope(0, 0, &protocol::encode_player_colors(&st.color_table()))
+        });
+
+        let mut cursors = Vec::new();
+        if players::batch_due(st.cursors_changed, st.cursor_batch_ms, now, CURSOR_BATCH_MS) {
+            st.cursors_changed = false;
+            st.cursor_batch_ms = now;
+            let guests: Vec<(CursorEntry, bool)> = st.peers[1..]
+                .iter()
+                .filter(|p| ModState::is_player(p))
+                .map(|p| {
+                    let e = CursorEntry { player_id: p.player_id, active: p.cursor_active, x: p.cursor_x, y: p.cursor_y };
+                    (e, p.is_modded)
+                })
+                .collect();
+            for (to, modded) in &guests {
+                if !modded {
+                    continue;
+                }
+                let others: Vec<CursorEntry> =
+                    guests.iter().map(|(e, _)| *e).filter(|e| e.player_id != to.player_id).collect();
+                if !others.is_empty() {
+                    cursors.push((to.player_id, wrap_envelope(0, 0, &protocol::encode_cursors(&others))));
+                }
+            }
+        }
+
+        let mut owners = None;
+        if modded && now.saturating_sub(st.owner_map_checked_ms) >= OWNER_MAP_CHECK_MS {
+            st.owner_map_checked_ms = now;
+            let entries = st.owner_map_entries();
+            let digest = players::owner_map_digest(&entries);
+            if st.owner_map_digest_sent != Some(digest) {
+                st.owner_map_digest_sent = Some(digest);
+                if entries.len() > protocol::OWNER_MAP_MAX {
+                    mod_log!("WARN: owner map has {} lines; only {} are sent.", entries.len(), protocol::OWNER_MAP_MAX);
+                }
+                owners = Some(wrap_envelope(0, 0, &protocol::encode_owner_map(&entries)));
+            }
+        }
+        (colors, cursors, owners)
+    };
+    unsafe {
+        if let Some(p) = colors {
+            transport::host_broadcast_raw(&p, None);
+        }
+        for (pid, p) in cursors {
+            transport::host_send_raw_to_peer(pid, &p);
+        }
+        if let Some(p) = owners {
+            transport::host_broadcast_raw(&p, None);
+        }
+    }
+}
+
+unsafe fn guest_tick() {
+    let pkt = {
+        let mut st = state::lock();
+        // Only once this guest has its slot from a modded host.
+        if st.host_modded != Some(true) || st.my_player_id == 0 {
+            return;
+        }
+        let me = lockstep::local_player_id(&st);
+        let mine = st.local_config.my_rgb(me);
+        st.peers[me as usize].color = Some(mine);
+        if st.my_color_sent == Some(mine) {
+            return;
+        }
+        st.my_color_sent = Some(mine);
+        mod_log!("Sending my colour {},{},{} (slot {me}).", mine.r, mine.g, mine.b);
+        wrap_envelope(me, 0, &protocol::encode_player_colors(&[(me, mine)]))
+    };
+    unsafe { transport::guest_send_raw_to_host(&pkt) };
+}

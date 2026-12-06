@@ -123,13 +123,16 @@ fn refresh_values(pg: &mut Page) {
             if guest {
                 let (cfg, modded) = {
                     let st = state::lock();
-                    (st.session_config.clone(), st.host_modded)
+                    // The host's settings, with this player's own colour (a personal row).
+                    let mut cfg = st.session_config.clone();
+                    cfg.my_color = st.local_config.my_color;
+                    (cfg, st.host_modded)
                 };
                 pg.values = more_players::values(&cfg);
                 pg.read_only = Some(if state::vanilla_session() || modded == Some(false) {
                     "The host's game has no More Players: vanilla 2-player rules.".into()
                 } else {
-                    "Read only: in co-op the host's settings count.".into()
+                    "Read only: in co-op the host's settings count (your colour is yours).".into()
                 });
                 pg.info = vec![(more_players::money_summary(&cfg), ui::GREY)];
                 pg.stamp = None;
@@ -310,8 +313,12 @@ unsafe fn build(ctx: *mut c_void, left: f32, right: f32) -> Vec<Widget> {
     for (row, def) in m.settings.iter().enumerate().take(MAX_ROWS) {
         let Some(raw) = pg.values.get(row).cloned() else { break };
         let active = def.active_when.as_ref().is_none_or(|(k, v)| value_of(k) == Some(v.as_str()));
-        let enabled = active && !read_only;
-        let (label_rgb, value_rgb) = if enabled { (ui::WHITE, ui::YELLOW) } else { (ui::GREY, ui::GREY) };
+        let personal = matches!(m.backend, Backend::MorePlayers) && more_players::is_personal(&def.key);
+        let enabled = active && (!read_only || personal);
+        let (label_rgb, mut value_rgb) = if enabled { (ui::WHITE, ui::YELLOW) } else { (ui::GREY, ui::GREY) };
+        if personal && let Some(c) = more_players::swatch(&raw) {
+            value_rgb = (c.r, c.g, c.b);
+        }
         match def.kind {
             Kind::Toggle => {
                 let Some(id) = b.action(PageAction::Step { row, dir: 1 }) else { break };
@@ -528,12 +535,13 @@ enum Target {
 fn apply_step(row: usize, dir: i32) {
     let change = {
         let pg = page();
-        if pg.read_only.is_some() {
-            return;
-        }
         let mods = registry::lock();
         let Some(m) = mods.get(pg.selected) else { return };
         let (Some(def), Some(old)) = (m.settings.get(row), pg.values.get(row)) else { return };
+        let personal = matches!(m.backend, Backend::MorePlayers) && more_players::is_personal(&def.key);
+        if pg.read_only.is_some() && !personal {
+            return;
+        }
         let Some(new) = def.step(old, dir) else { return };
         let target = match &m.backend {
             Backend::MorePlayers => Target::MorePlayers,

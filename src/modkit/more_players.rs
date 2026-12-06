@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::registry::{Backend, ModEntry, Status};
 use super::settings::{parse_choices, Kind, NumFormat, NumberSpec, SettingDef};
-use crate::config::{CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode, DEFAULT_CONFIG_INI};
+use crate::config::{CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode, Rgb, DEFAULT_CONFIG_INI, PALETTE};
 
 fn row(section: &str, key: &str, label: &str, kind: Kind, default: &str) -> SettingDef {
     SettingDef {
@@ -36,7 +36,31 @@ pub fn settings() -> Vec<SettingDef> {
         row("economy", "money_multiplier", "Money multiplier", num(0.1, 5.0, 0.05, 2, NumFormat::Times), "1.00"),
         row("economy", "money_rescale", "When players join/leave", Kind::Choice(parse_choices("recompute=RESCALE|keep=KEEP")), "recompute"),
         row("economy", "carry_share", "Host keeps solo savings", Kind::Choice(parse_choices("vanilla_half=HALF|one_over_n=1/N|keep_all=ALL")), "vanilla_half"),
+        row("colors", "mine", "My colour", Kind::Choice(parse_choices(&my_color_choices())), "auto"),
     ]
+}
+
+/// `auto=AUTO (SLOT)|blue=BLUE|...`: the slot's own colour, then the palette.
+fn my_color_choices() -> String {
+    let mut spec = String::from("auto=AUTO (SLOT)");
+    for (value, label, _) in PALETTE {
+        spec.push('|');
+        spec.push_str(value);
+        spec.push('=');
+        spec.push_str(label);
+    }
+    spec
+}
+
+/// A row each player sets for themselves, also as a co-op guest (the host's settings count for
+/// everything else).
+pub fn is_personal(key: &str) -> bool {
+    key == "mine"
+}
+
+/// The colour a `My colour` value shows in (`auto`: None, the slot's colour is not known here).
+pub fn swatch(value: &str) -> Option<Rgb> {
+    crate::config::palette_index(value).map(|i| PALETTE[i].2)
 }
 
 /// The values of `settings()` for a config, as the ini spells them.
@@ -70,6 +94,7 @@ pub fn values(cfg: &ModConfig) -> Vec<String> {
                 CarryShare::KeepAll => "keep_all",
             }
             .into(),
+            "mine" => cfg.my_color_value().into(),
             _ => d.default.clone(),
         })
         .collect()
@@ -139,6 +164,32 @@ mod tests {
         assert_eq!(c.ownership_mode, OwnershipMode::Shared);
         assert_eq!(c.money_mode, MoneyMode::EqualSplit);
         assert!((c.money_multiplier - 1.05).abs() < 1e-6);
+        // `auto` steps to the first palette colour.
+        assert_eq!(c.my_color, Some(0));
+        assert_eq!(c.my_color_value(), "blue");
+    }
+
+    #[test]
+    fn my_colour_row_is_personal_and_steps_through_the_palette() {
+        let defs = settings();
+        let mine = defs.iter().find(|d| d.key == "mine").unwrap();
+        assert!(is_personal(&mine.key));
+        assert!(defs.iter().filter(|d| is_personal(&d.key)).count() == 1);
+        assert_eq!(mine.display("auto"), "AUTO (SLOT)");
+        assert_eq!(mine.step("auto", -1).as_deref(), Some(PALETTE[PALETTE.len() - 1].0));
+        assert_eq!(mine.step(PALETTE[PALETTE.len() - 1].0, 1).as_deref(), Some("auto"));
+        assert_eq!(swatch("green"), Some(PALETTE[2].2));
+        assert_eq!(swatch("auto"), None);
+        // Every palette value reads back as the same colour.
+        for (value, _, rgb) in PALETTE {
+            let t = edited_ini(None, mine, value);
+            let c = ModConfig::parse(&t);
+            assert_eq!(c.my_rgb(3), rgb, "{value}");
+            assert_eq!(values(&c).last().map(String::as_str), Some(value));
+        }
+        // And `auto` is the slot's colour.
+        let c = ModConfig::parse(&edited_ini(None, mine, "auto"));
+        assert_eq!(c.my_rgb(3), c.slot_color(3));
     }
 
     #[test]

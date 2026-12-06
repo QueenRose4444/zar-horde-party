@@ -351,6 +351,72 @@ pub mod rva {
     pub const COL_COOP_HOST: usize = 0x71b018; // [f32; 4]
     pub const COL_COOP_GUEST: usize = 0x71b028; // [f32; 4]
 
+    // Each player as themselves (hooks::players_ui; docs in that module). Verified 2026-12-06.
+    /// `sub_1403d9320(rcx, xmm1 [4]f32, ctx)`: the game screen's text pass, called once per frame
+    /// from the world draw `sub_1403cabd0` (0x1403d0163); writes vanilla's one partner cursor
+    /// label (0x1403d9985..0x1403d9c0e). Its result is not used (0x1403d0168 calls on at once).
+    pub const FN_UI_TEXT_PASS: usize = 0x3d9320;
+    /// `sub_140091280(world [2]f32 as u64, out *[2]f32) -> bool`: world point to screen pixels,
+    /// false when off screen (0x1403cc043, 0x1403d9992). Contextless.
+    pub const FN_WORLD_TO_SCREEN: usize = 0x091280;
+    /// Return address of the `call sub_1403c4390` at 0x1403cc14e that draws one row of vanilla's
+    /// partner cursor ring. `sub_1403c4390(x0, y0, x1, y1 f32, abgr u32, ctx)` appends one filled
+    /// rectangle to the frame's rectangle batch (0x140735a20), flushed later in the frame. Two
+    /// other functions (0x140176d80, 0x140410e20, other batches) have the same bytes, so no
+    /// pattern finds it on its own: the mod reads it from this call (`fill_rect_addr`).
+    pub const RET_CURSOR_RING_ROW: usize = 0x3cc153;
+    /// Return address of the world draw's `call FN_WORLD_TO_SCREEN` (0x1403cc052) for vanilla's
+    /// partner cursor: reached only while 0x1406be9b8 is set; on false vanilla skips the ring,
+    /// disc and name box. The mod draws every player's cursor shapes there (players_ui).
+    pub const RET_CURSOR_PROJECT: usize = 0x3cc057;
+    /// Return address of the text pass's `call FN_WORLD_TO_SCREEN` (0x1403d99a1) before vanilla
+    /// writes its partner's name; on false it skips the name.
+    pub const RET_CURSOR_LABEL_PROJECT: usize = 0x3d99a6;
+    /// `sub_1403d8230(old ^string, new ^string, ctx) -> int`: the planning tick's guard: nonzero
+    /// (2 = a gate in a partner wall) when the change from `old` to `new` touches the partner's
+    /// builds; the tick then writes "coop.flash.not_yours"/"gate_theirs" with `peer_name`
+    /// (0x1403a5af1..0x1403a5c34) and undoes the change.
+    pub const FN_TOUCH_GUARD: usize = 0x3d8230;
+    /// `sub_140331160(ctx)`: builds the "delete safe zone(s)" confirm dialog; for a partner's zone
+    /// its body is "confirm.delete_zone(s).body_coop_theirs" with `peer_name` (0x140331a2b).
+    pub const FN_CONFIRM_DELETE_ZONES: usize = 0x331160;
+    /// `sub_14048e600(ctx)`: Refund (X) on the selection. In co-op it first drops from the
+    /// selection what this player did not build (units 0x14048ebdf.., zones 0x14048e813.., walls
+    /// 0x14048e906..) and, when nothing of theirs is left, flashes "coop.flash.not_yours" with
+    /// `peer_name` (0x14048eaf3); it ends in the delete-zone confirm (`FN_CONFIRM_DELETE_ZONES`).
+    pub const FN_REFUND_SELECTION: usize = 0x48e600;
+    /// `sub_1402744c0(panel, ctx)`: the stats panel's "Owned by {name}" row (`coop.owned_by`,
+    /// `peer_name` at 0x1402747d0) for a partner's unit (`panel + 0x2d0`, a unit index, read at
+    /// 0x1402744d6), zone (`+ 0x2d8`, 0x1402745fc) or hold (`+ 0x2e8`); called at 0x1402533b7.
+    pub const FN_STATS_OWNER_ROW: usize = 0x2744c0;
+    /// Selected units: `[dynamic]i64` unit ids (data, len), read by the refund at 0x14048ebdf.
+    pub const UNIT_SELECTION: usize = 0x729d10;
+    pub const UNIT_SELECTION_LEN: usize = 0x729d18; // i64, UNIT_SELECTION + 0x8
+    /// Unit id -> unit index (`[]i32`, -1 = gone), read at 0x14048ebf9.
+    pub const UNIT_ID_MAP: usize = 0x71d318;
+    pub const UNIT_ID_MAP_LEN: usize = 0x71d320; // i64, UNIT_ID_MAP + 0x8
+    /// Unit positions (`[]` packed [2]f32, relative to `WORLD_ORIGIN`) and the unit count, read by
+    /// the ownership check `sub_1403c7fb0` (0x1403c7ffc, 0x1403c7fdc).
+    pub const UNIT_POS: usize = 0x71d100;
+    pub const UNIT_COUNT: usize = 0x71d2b8; // i64
+    /// i64 game state: 1..=2 while a stage is loaded and planned (2 = planning), 0 = menus.
+    pub const GAME_STATE: usize = 0x7228f0;
+    /// Non-null while a full-screen overlay object is up (set at 0x140020135); vanilla then skips
+    /// the money delta path and hides the partner cursor (0x1401e761d, 0x1403cbebe).
+    pub const PLANNING_OVERLAY: usize = 0x729c08;
+    /// u8: the partner's plan key (stage) differs from ours (0x14033ff09); partner cursor hidden.
+    pub const PLAN_KEY_MISMATCH: usize = 0x7345d9;
+    /// The board text as last diffed by the planning tick (`string`; 0x1403a5a88, 0x1403a5b43).
+    pub const LAST_BOARD: usize = 0x734550;
+    /// Safe zones `[]Zone` data pointer (stride 0x50: `+0` corners `[^][2]f32`, `+8` corner count).
+    pub const ZONES: usize = 0x72a558;
+    pub const ZONES_LEN: usize = 0x72a560; // i64, ZONES + 0x8
+    /// Selected zone indices (`[]i64` pointer) of the delete confirm (0x140331192).
+    pub const ZONE_SELECTION: usize = 0x729d78;
+    pub const ZONE_SELECTION_LEN: usize = 0x729d80; // i64, ZONE_SELECTION + 0x8
+    /// `[2]f32` added to a zone's corners for board / partner-list coordinates (0x1402183d8).
+    pub const WORLD_ORIGIN: usize = 0x732f18;
+
     // Settings screen (the Mods page, see `mods_page`). docs/handoff/research/mod-platform.md §A.
     /// `sub_1401fb180(ctx)`: rebuilds the settings widget list (tab rows, BACK, then `switch(tab)`
     /// with an unchecked jump table at 0x1401fb6de). Called by draw, click and slider drag.
@@ -661,7 +727,81 @@ pub const HOOK_SPECS: &[HookSpec] = &[
             0x0F, 0x29, 0x74, 0x24, 0x40,
         ],
     },
+    // Each player as themselves (bytes read from the v0.45.1 exe on 2026-12-06).
+    HookSpec {
+        name: "ui_text_pass",
+        rva: rva::FN_UI_TEXT_PASS,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0xB8, 0x58, 0x20, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "touch_guard",
+        rva: rva::FN_TOUCH_GUARD,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8,
+            0x03, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "confirm_delete_zones",
+        rva: rva::FN_CONFIRM_DELETE_ZONES,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8,
+            0x01, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "stats_owner_row",
+        rva: rva::FN_STATS_OWNER_ROW,
+        prologue: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00],
+    },
+    HookSpec {
+        name: "refund_selection",
+        rva: rva::FN_REFUND_SELECTION,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8,
+            0x00, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "world_to_screen",
+        rva: rva::FN_WORLD_TO_SCREEN,
+        prologue: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0xE8, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x8C, 0x24, 0xD0],
+    },
 ];
+
+/// The first bytes of the fill-rect function (`rva::RET_CURSOR_RING_ROW`), v0.45.1.
+pub const FILL_RECT_PROLOGUE: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x70, 0x44, 0x0F, 0x29, 0x4C, 0x24, 0x60, 0x44, 0x0F, 0x29, 0x44];
+
+/// The absolute target of the `call rel32` that returns to `ret_rva` (None when no E8 call ends
+/// there).
+pub unsafe fn call_target(ret_rva: usize) -> Option<usize> {
+    let p = unsafe { ptr_at::<u8>(ret_rva - 5) };
+    if unsafe { *p } != 0xE8 {
+        return None;
+    }
+    let rel = unsafe { std::ptr::read_unaligned(p.add(1) as *const i32) };
+    Some((base() + ret_rva).wrapping_add_signed(rel as isize))
+}
+
+/// The fill-rect function, found through vanilla's cursor-ring call and checked against its
+/// first bytes (None, logged once, when it does not match: other players' cursors are then not
+/// drawn; nothing else depends on it).
+pub fn fill_rect_addr() -> Option<usize> {
+    static ADDR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ADDR.get_or_init(|| {
+        let found = unsafe { call_target(rva::RET_CURSOR_RING_ROW) }.filter(|&a| {
+            let head = unsafe { std::slice::from_raw_parts(a as *const u8, FILL_RECT_PROLOGUE.len()) };
+            head == FILL_RECT_PROLOGUE
+        });
+        match found {
+            Some(a) => crate::mod_log!("Fill-rect found at RVA 0x{:x} (through the cursor-ring call).", a - base()),
+            None => crate::mod_log!("WARN: fill-rect not found at the cursor-ring call; other players' cursors are not drawn."),
+        }
+        found
+    })
+}
 
 /// Read the live inputs of the battle-start charge formula (all equal on every machine).
 pub unsafe fn read_charge_inputs() -> crate::charges::ChargeInputs {

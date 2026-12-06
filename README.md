@@ -4,7 +4,8 @@ A drop-in, non-destructive native `winhttp.dll` mod for **Zombies Aren't Real** 
 
 ## Features
 - **3–8 Player Co-op** (default `max_players = 4`): uses the exact same normal **Steam Invite / Join Friend** flow (as well as `--coop-host` / `--coop-join` direct TCP). No special launcher or alternate networking method required.
-- **Host-Relay Star Topology**: guests connect to the host as usual; the host relays lockstep battle commands, seals, state hashes, loadouts, pings, cursors, and stage/rule/plan updates to all players.
+- **Host-Relay Star Topology**: guests connect to the host as usual; the host relays lockstep battle commands, seals, state hashes, loadouts, pings, and stage/rule/plan updates to all players. Planning cursors are batched: the host sends each guest the other guests' cursors in one message, at most about 15 times a second and only when one moved.
+- **Every player as themselves**: each player has their own colour (picked on the MODS page) and name, and every other player's planning cursor is drawn in its colour with its name. Where the game names "the partner" for one build, it names the player who built it (see [Players, names and colours](#players-names-and-colours)).
 - **Independent Per-Player Battle Loadouts & Cooldowns**: extends the game's per-player battle stock (`PlayerStock[0..N-1]`) so all players keep independent battle abilities, SP, and recharge timers with deterministic lockstep execution.
 - **Configurable Co-op Money Scaling**:
   - Default `money_mode = scaled`, `extra_player_bonus = 0.50` (+50% stage budget per extra player, split evenly):
@@ -12,6 +13,7 @@ A drop-in, non-destructive native `winhttp.dll` mod for **Zombies Aren't Real** 
     - **3 players**: 200% total (**66.7%** each)
     - **4 players**: 250% total (**62.5%** each)
   - Supports `equal_split` (`100% / N`), `fixed_per_player`, custom `extra_player_bonus` (e.g. `0.25`), and `money_multiplier`.
+- **Planning money fixes**: players who joined in the menu no longer get the game's one-time "over budget" hint at the start of planning (the money is rescaled once the stage's cash exists), and with `ownership_mode = shared` selling another player's build in the same change as a partner's owed build still refunds its builder.
 - **Settings > MODS page** in the game's own settings screen (see below): change the mod's settings in game; they are saved and applied at once.
 - **Live Hot-Reload**: editing the ini while the game runs also works (~1 s); in co-op the host sends the new settings to every guest.
 - **Mod loader**: loads `mods/*.dll` and Ultimate ASI Loader style `scripts/*.asi` plugins, so other mods that would also ship as `winhttp.dll` can be used beside this one (see below).
@@ -53,12 +55,23 @@ The game cleans its own `logs/` folder at startup, so nothing of ours goes there
 Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The page uses the game's own buttons, toggles and colours.
 
 - The row of buttons at the top lists every loaded mod: **MORE PLAYERS** first, then each file from `mods/` and `scripts/` (one that failed to load is listed with the reason, in red).
-- **More Players** shows: max players, who can change builds (ownership), money mode, bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, and how much of the host's solo savings the host keeps. A row that does not apply to the chosen money mode is greyed out. `<` and `>` change a value; the change is written to `mods/configs/zar-more-players.ini` at once and applied:
+- **More Players** shows: max players, who can change builds (ownership), money mode, bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour). A row that does not apply to the chosen money mode is greyed out. `<` and `>` change a value; the change is written to `mods/configs/zar-more-players.ini` at once and applied:
   - outside co-op it is used by the next session you host;
   - while you host, it applies now and is sent to every guest;
-  - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count).
+  - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count); **My colour** stays yours to change, and the others see the new colour at once.
 - Only the changed line of the ini is rewritten: comments and other settings stay as they are.
-- Settings not on the page (player colours, network timeouts, `debug_log`, `allow_unknown_build`) are still in the ini.
+- Settings not on the page (each slot's default colour `p1`..`p8`, network timeouts, `debug_log`, `allow_unknown_build`) are still in the ini.
+
+## Players, names and colours
+Everything here is for show: none of it goes into the battle simulation, its commands or its state hash.
+
+- **Names**: each player's Steam name (or the name a direct-TCP game sends in its Hello); a player with no name shows as `Host` or `Player N` (N = their slot, the host being 1).
+- **Colours**: each slot has a default colour (`[colors] p1`..`p8`: blue, orange, green, purple, gold, cyan, pink, coral). A player can pick their own with **My colour** on the MODS page (`[colors] mine`, one of blue, orange, green, purple, gold, cyan, pink, coral, red, lime, white, brown; `auto` = the slot's colour). The host sends every player's colour to everyone, so all screens agree.
+- **Cursors**: in planning, every other player's cursor is drawn the way the game draws its partner's (a dot with a name box), in that player's colour with that player's name. The game's own single partner cursor is not used in a modded session.
+- **Who built it**: where the game names "the partner" for one build, the mod names the player who built it: the *that belongs to ...* flash (Refund or a change on someone else's build), the delete-zone confirm, and the stats panel's *Owned by ...* row. The host sends guests who built each guest build (a hash of the build line and a player id), so guests can name other guests.
+- **Owners view (Shift+V)**: a safe zone is shaded in its builder's colour.
+- Still the game's own two colours: pings (the game picks one of two colours per ping), units in the Owners view and that view's legend.
+- Network: three mod messages (`PLAYER_COLORS`, `CURSORS`, `OWNER_MAP`); an older version of the mod ignores them.
 
 ## Mod loader
 At startup, after its own hooks, `winhttp.dll` loads:
@@ -114,6 +127,10 @@ Created on first launch with comments for every setting. The main ones:
 [coop]
 max_players = 4
 ownership_mode = per_player     # or shared
+
+[colors]
+mine = auto                     # or blue, orange, green, purple, gold, cyan, pink, coral, red, lime, white, brown
+p1 = 70 170 255                 # each slot's default colour (R G B), p1..p8
 
 [economy]
 money_mode = scaled             # or equal_split, fixed_per_player

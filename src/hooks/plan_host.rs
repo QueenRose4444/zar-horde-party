@@ -689,6 +689,8 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     let orig: FnLocalTick = unsafe { std::mem::transmute(ORIG_LOCAL_TICK.load(Ordering::Relaxed)) };
     if !is_host() || !in_coop() || state::vanilla_session() {
         unsafe { orig(force, ctx) };
+        // The touch guard may have named another player's builds for this tick's flash.
+        unsafe { crate::hooks::ui::end_name_override() };
         return;
     }
     let outer = {
@@ -706,6 +708,7 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
         }
     };
     unsafe { orig(force, ctx) };
+    unsafe { crate::hooks::ui::end_name_override() };
     if outer {
         let mut st = state::lock();
         if let Some(snap) = st.host_tick_snap.take() {

@@ -118,6 +118,9 @@ pub struct PeerSlot {
     pub cursor_active: bool,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    /// The colour this player picked for itself (`PLAYER_COLORS`); None = not heard yet, shown in
+    /// its slot's default colour. Cosmetic only.
+    pub color: Option<crate::config::Rgb>,
     /// Battle stock (loadout + cooldowns) of a *remote* player; set only from the battle table at
     /// battle start, then changed only by that player's own commands and cooldown ticks.
     pub stock: PlayerStockSnapshot,
@@ -160,6 +163,7 @@ impl PeerSlot {
             cursor_active: false,
             cursor_x: 0.0,
             cursor_y: 0.0,
+            color: None,
             stock: PlayerStockSnapshot::default(),
             loadout: [0u8; LOADOUT_BYTES],
             loadout_known: false,
@@ -241,6 +245,25 @@ pub struct ModState {
     /// paired with saved original `peer_name` Odin slice so `coop_leave` frees Odin's own memory cleanly.
     pub roster_display_buf: Vec<u8>,
     pub saved_vanilla_peer_name: Option<(usize, isize)>,
+    /// One player's name, put in `peer_name` while vanilla writes a text about that player only
+    /// ("{name} is ready", "that belongs to {name}"; `ui::begin_name_override`).
+    pub name_override_buf: Vec<u8>,
+    pub name_override_active: bool,
+
+    // ---- Each player as themselves (names, colours, cursors; cosmetic only) ----
+    /// Guest: who built each guest-side board line (`players::line_hash` of the `p ...` text ->
+    /// player id), from the host's OWNER_MAP.
+    pub owner_map: std::collections::HashMap<u64, u8>,
+    /// Host: digest of the last OWNER_MAP sent, and when the book was last checked.
+    pub owner_map_digest_sent: Option<u64>,
+    pub owner_map_checked_ms: u64,
+    /// Host: the colour table changed (a guest's colour arrived, a guest joined): send it out.
+    pub colors_dirty: bool,
+    /// Guest: the own colour last sent to the host.
+    pub my_color_sent: Option<crate::config::Rgb>,
+    /// Host: a guest's cursor moved since the last CURSORS batch, and when that went out.
+    pub cursors_changed: bool,
+    pub cursor_batch_ms: u64,
 
     // ---- Per-player planning (host side, T2-02..T2-05, T2-11, T2-16) ----
     /// Each guest's copy of vanilla's single "partner" planning slots.
@@ -271,6 +294,9 @@ pub struct ModState {
     pub stage_cash_n: Option<usize>,
     /// Guest: the `money_n` last sent to the host as MONEY_FRAME (review finding 2).
     pub money_frame_sent: Option<usize>,
+    /// The money is this stage's money for `money_n` players: a stage's cash was worked out since
+    /// the game last left a stage. Rescales wait for it (T-32).
+    pub money_live: bool,
     /// (grant share, carry share) of the last co-op money calculation. Kept across `reset_session`:
     /// vanilla removes the old co-op share after leaving co-op (T2-10).
     pub last_coop_shares: Option<(f32, f32)>,
@@ -330,6 +356,15 @@ impl ModState {
             roster_dirty: false,
             roster_display_buf: Vec::new(),
             saved_vanilla_peer_name: None,
+            name_override_buf: Vec::new(),
+            name_override_active: false,
+            owner_map: std::collections::HashMap::new(),
+            owner_map_digest_sent: None,
+            owner_map_checked_ms: 0,
+            colors_dirty: false,
+            my_color_sent: None,
+            cursors_changed: false,
+            cursor_batch_ms: 0,
             planners: std::array::from_fn(|_| PlannerSlot::default()),
             plan_edits: VecDeque::new(),
             plan_resident: None,
@@ -342,6 +377,7 @@ impl ModState {
             money_n: None,
             stage_cash_n: None,
             money_frame_sent: None,
+            money_live: false,
             last_coop_shares: None,
             logged_share_skip: false,
             host_modded: None,
@@ -376,12 +412,22 @@ impl ModState {
         self.money_n = None;
         self.stage_cash_n = None;
         self.money_frame_sent = None;
+        self.money_live = false;
         self.host_modded = None;
         self.departed_sids.clear();
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
         // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
         self.roster_display_buf = Vec::new();
         self.saved_vanilla_peer_name = None;
+        self.name_override_buf = Vec::new();
+        self.name_override_active = false;
+        self.owner_map.clear();
+        self.owner_map_digest_sent = None;
+        self.owner_map_checked_ms = 0;
+        self.colors_dirty = false;
+        self.my_color_sent = None;
+        self.cursors_changed = false;
+        self.cursor_batch_ms = 0;
         set_vanilla_session(false);
     }
 
@@ -702,6 +748,44 @@ impl ModState {
         Some(fin)
     }
 
+    /// The name shown for player `pid` (`plan::ORPHAN`: a player who left).
+    pub fn name_of(&self, pid: u8) -> String {
+        let name = self.peers.get(pid as usize).map(|p| p.name.as_str()).unwrap_or("");
+        crate::players::display_name(pid, name)
+    }
+
+    /// Player `pid`'s colour on this machine: the one it picked (heard over the network, or this
+    /// machine's own), else its slot's default from this machine's ini.
+    pub fn color_of(&self, pid: u8) -> crate::config::Rgb {
+        self.peers
+            .get(pid as usize)
+            .and_then(|p| p.color)
+            .unwrap_or_else(|| self.local_config.slot_color(pid))
+    }
+
+    /// Host: every player in the game with the colour it shows as here (`PLAYER_COLORS` table), so
+    /// every machine shows the same colours, slot defaults included.
+    pub fn color_table(&self) -> Vec<(u8, crate::config::Rgb)> {
+        self.peers.iter().filter(|p| Self::is_player(p)).map(|p| (p.player_id, self.color_of(p.player_id))).collect()
+    }
+
+    /// Who built a guest-side (`p ...`) board line: the host's owner book, or on a guest the
+    /// owner map the host sent.
+    pub fn guest_line_owner(&self, line: &str, is_host: bool) -> Option<u8> {
+        if is_host {
+            self.owners.get(line)
+        } else {
+            self.owner_map.get(&crate::players::line_hash(line)).copied()
+        }
+    }
+
+    /// Host: the owner book as `OWNER_MAP` entries (sorted, so equal books encode alike).
+    pub fn owner_map_entries(&self) -> Vec<(u64, u8)> {
+        let mut v: Vec<(u64, u8)> = self.owners.iter().map(|(l, p)| (crate::players::line_hash(l), p)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Build roster list for `ROSTER_UPDATE`.
     pub fn build_roster(&self) -> Vec<RosterEntry> {
         self.peers
@@ -970,6 +1054,37 @@ mod tests {
         st.plan_batch = Some(PlanBatch::new(1, Vec::new(), 0));
         st.mark_departed(2, None, false);
         assert!(!st.plan_batch.as_ref().unwrap().orphaned);
+    }
+
+    #[test]
+    fn names_colours_and_owners_per_player() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.peers[0].name = "Rose".into();
+        assert_eq!(st.name_of(0), "Rose");
+        assert_eq!(st.name_of(2), "Player 3");
+        assert_eq!(st.name_of(crate::plan::ORPHAN), "a player who left");
+        // Slot default until the player's own colour arrives.
+        assert_eq!(st.color_of(2), st.local_config.player_colors[2]);
+        let lime = crate::config::Rgb::new(175, 240, 60);
+        st.peers[2].color = Some(lime);
+        assert_eq!(st.color_of(2), lime);
+        // Only players in the game are in the table.
+        assert!(st.color_table().is_empty());
+        st.peers[2].active = true;
+        st.peers[2].joined = true;
+        assert_eq!(st.color_table(), vec![(2, lime)]);
+        // A new player in the slot starts with no colour.
+        st.mark_departed(2, None, false);
+        assert_eq!(st.peers[2].color, None);
+        // Owners: the book on the host, the hashed map on a guest.
+        let line = "p zone = 3 1.000 2.000 3.000 4.000 5.000 6.000 1 1 1";
+        st.owners.set(line, 1);
+        assert_eq!(st.guest_line_owner(line, true), Some(1));
+        assert_eq!(st.guest_line_owner(line, false), None);
+        st.owner_map = st.owner_map_entries().into_iter().collect();
+        assert_eq!(st.guest_line_owner(line, false), Some(1));
+        st.reset_session();
+        assert!(st.owner_map.is_empty() && !st.money_live && !st.name_override_active);
     }
 
     #[test]

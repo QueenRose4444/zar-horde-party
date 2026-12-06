@@ -279,6 +279,11 @@ impl OwnerBook {
         self.map.clear();
     }
 
+    /// Every `(line, builder)` entry, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u8)> + '_ {
+        self.map.iter().map(|(l, p)| (l.as_str(), *p))
+    }
+
     /// A player left: their builds stay on the board but nobody may edit them.
     pub fn orphan_player(&mut self, pid: u8) -> usize {
         let mut n = 0;
@@ -636,19 +641,30 @@ pub fn line_size(line: &str) -> Option<f64> {
     }
 }
 
+/// For each added line, the removed line it is most likely a piece of (same kind, most shared
+/// numbers), or None. Several added lines can come from one removed line (a cut).
+pub fn piece_sources(removed: &[String], added: &[String]) -> Vec<Option<usize>> {
+    added
+        .iter()
+        .map(|a| {
+            removed
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| line_kind(r) == line_kind(a))
+                .map(|(ri, r)| (ri, similarity(r, a)))
+                .filter(|(_, s)| *s > 0)
+                .max_by_key(|(_, s)| *s)
+                .map(|(ri, _)| ri)
+        })
+        .collect()
+}
+
 /// What each removed line lost: its size minus the sizes of the new lines made from it (a cut
 /// zone leaves pieces: same kind, shared corner numbers). None when a size is not known.
 pub fn lost_sizes(removed: &[String], added: &[String]) -> Vec<Option<f64>> {
     let mut pieces: Vec<Vec<usize>> = vec![Vec::new(); removed.len()];
-    for (ai, a) in added.iter().enumerate() {
-        let best = removed
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| line_kind(r) == line_kind(a))
-            .map(|(ri, r)| (ri, similarity(r, a)))
-            .filter(|(_, s)| *s > 0)
-            .max_by_key(|(_, s)| *s);
-        if let Some((ri, _)) = best {
+    for (ai, ri) in piece_sources(removed, added).into_iter().enumerate() {
+        if let Some(ri) = ri {
             pieces[ri].push(ai);
         }
     }
@@ -729,6 +745,10 @@ pub fn host_refund_shares(removed: &[(String, Option<u8>)], added: &[String], gu
 ///   charged back and given to the builders. If that refund cannot be told apart (no known base,
 ///   or the same edit also builds or sells something else) the edit is refused, so no money is
 ///   created or lost; the guest can sell again.
+/// - Both at once (T-33): in shared mode one edit can remove partner lines (counted in `owed`,
+///   no money to the seller) and another guest's build (shown to the seller as its own, so its
+///   refund went to the seller). The `owed` split covers the first; the sale check runs on the
+///   rest (the lines `owed` did not count, and the new lines that are not pieces of counted ones).
 pub fn decide_edit(
     seq: u32,
     sender: u8,
@@ -747,38 +767,65 @@ pub fn decide_edit(
         Some(e) => e.1 += v,
         None => out.push((o, v)),
     };
+    let mut credit: Vec<(u8, f32)> = Vec::new();
+    let mut new_text: Option<String> = None;
+    let mut counted_mask = vec![false; info.removed.len()];
     if let Some(owed) = info.owed.filter(|v| *v > 0.0) {
         let counted: Vec<usize> =
             (0..info.removed.len()).filter(|&i| shown_as_partner(&info.removed[i], sender, owners, shared)).collect();
         if counted.is_empty() {
             // Nothing here vanilla can have counted (texts that did not match): the host keeps it.
-            return EditDecision::Plain;
-        }
-        let w = split_weights(&info.removed, &info.added, &counted);
-        let total: f64 = w.iter().sum();
-        let mut credit = Vec::new();
-        let mut host_share = 0.0f32;
-        for (&i, wi) in counted.iter().zip(&w) {
-            let share = (f64::from(owed) * wi / total) as f32;
-            match owner_of(&info.removed[i]) {
-                o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), share),
-                // Not in the book: the host's own line (or one nobody knows the builder of).
-                None => host_share += share,
-                // A departed player's line: nobody is owed for it.
-                Some(_) => {}
+            if !shared {
+                return EditDecision::Plain;
+            }
+        } else {
+            let w = split_weights(&info.removed, &info.added, &counted);
+            let total: f64 = w.iter().sum();
+            let mut host_share = 0.0f32;
+            for (&i, wi) in counted.iter().zip(&w) {
+                counted_mask[i] = true;
+                let share = (f64::from(owed) * wi / total) as f32;
+                match owner_of(&info.removed[i]) {
+                    o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), share),
+                    // Not in the book: the host's own line (or one nobody knows the builder of).
+                    None => host_share += share,
+                    // A departed player's line: nobody is owed for it.
+                    Some(_) => {}
+                }
+            }
+            new_text = Some(if host_share > 0.0 { set_owed(text, host_share) } else { strip_owed(text) });
+            if !shared {
+                return EditDecision::Move { transfer: Transfer { seq, charge: None, credit }, text: new_text };
             }
         }
-        let text = if host_share > 0.0 { set_owed(text, host_share) } else { strip_owed(text) };
-        return EditDecision::Move { transfer: Transfer { seq, charge: None, credit }, text: Some(text) };
     }
     if !shared {
         // Vanilla's "not yours" guard keeps per_player guests off other guests' builds.
         return EditDecision::Plain;
     }
-    let pairs = pair_similar(&info.removed, &info.added);
+    // What the owed split already covers (with no sale): the edit as it is, or with its new `owed`.
+    let owed_only = |credit: Vec<(u8, f32)>, text: Option<String>| {
+        if credit.is_empty() && text.is_none() {
+            EditDecision::Plain
+        } else {
+            EditDecision::Move { transfer: Transfer { seq, charge: None, credit }, text }
+        }
+    };
+    // The sale check sees only what `owed` did not count.
+    let sources = piece_sources(&info.removed, &info.added);
+    let removed: Vec<String> =
+        info.removed.iter().zip(&counted_mask).filter(|(_, c)| !**c).map(|(l, _)| l.clone()).collect();
+    let added: Vec<String> = info
+        .added
+        .iter()
+        .zip(&sources)
+        .filter(|(_, s)| !s.is_some_and(|r| counted_mask[r]))
+        .map(|(l, _)| l.clone())
+        .collect();
+    let pairs = pair_similar(&removed, &added);
     let mut sold: Vec<u8> = Vec::new();
-    let mut other_change = info.added.len() > pairs.iter().flatten().count();
-    for (l, p) in info.removed.iter().zip(&pairs) {
+    let mut other_change = added.len() > pairs.iter().flatten().count();
+    for (l, p) in removed.iter().zip(&pairs) {
         let o = owner_of(l);
         match (p, is_foreign(o)) {
             (None, true) => sold.push(o.unwrap_or_default()),
@@ -787,7 +834,7 @@ pub fn decide_edit(
         }
     }
     if sold.is_empty() {
-        return EditDecision::Plain;
+        return owed_only(credit, new_text);
     }
     if other_change {
         return EditDecision::Refuse("it sells another player's build and changes something else in the same edit");
@@ -797,14 +844,13 @@ pub fn decide_edit(
     };
     let refund = (new - old) - (info.gtook - base.gtook) + (info.rtook - base.rtook);
     if refund <= 0.5 {
-        return EditDecision::Plain;
+        return owed_only(credit, new_text);
     }
-    let mut credit = Vec::new();
     let each = refund / sold.len() as f32;
     for o in sold {
         add_to(&mut credit, o, each);
     }
-    EditDecision::Move { transfer: Transfer { seq, charge: Some((sender, refund)), credit }, text: None }
+    EditDecision::Move { transfer: Transfer { seq, charge: Some((sender, refund)), credit }, text: new_text }
 }
 
 /// The sender's balance after a batch, from the balance before each of its edits (`bases`, in
@@ -1154,6 +1200,57 @@ mod tests {
         let moved = format!("money = {}\n- {ZA}\n+ {}\n", money_to_text(290.0), ZA.replace("11029.544", "11030.000"));
         let e = parse_edit_text(&moved);
         assert_eq!(decide_edit(9, 2, &e, &moved, &b, base(300.0), true), EditDecision::Plain);
+    }
+
+    #[test]
+    fn shared_sale_in_the_same_edit_as_an_owed_cut_still_refunds_the_builder() {
+        // T-33: in shared mode B (2) removes the host's wall (vanilla counts it in `owed` = 40, no
+        // money to B) and A's zone (shown to B as B's own, so its 100 refund went to B) in one
+        // edit. Before the fix the owed branch returned first and B kept A's 100.
+        let b = book();
+        let host_line = "wall = 5 6 7 8 1";
+        let text = format!("money = {}\n- {host_line}\n- {ZA}\nowed = {}\n", money_to_text(400.0), money_to_text(40.0));
+        let e = parse_edit_text(&text);
+        match decide_edit(10, 2, &e, &text, &b, base(300.0), true) {
+            EditDecision::Move { transfer, text: Some(t) } => {
+                assert_eq!(transfer.charge, Some((2, 100.0)));
+                assert_eq!(transfer.credit, vec![(1, 100.0)]);
+                // The host keeps the owed for its own wall.
+                assert!(t.contains(&format!("owed = {}", money_to_text(40.0))));
+            }
+            d => panic!("{d:?}"),
+        }
+        // The same cut with no sale (B's balance did not rise): only the owed part.
+        let flat = format!("money = {}\n- {host_line}\n- {ZA}\nowed = {}\n", money_to_text(300.0), money_to_text(40.0));
+        let e = parse_edit_text(&flat);
+        match decide_edit(11, 2, &e, &flat, &b, base(300.0), true) {
+            EditDecision::Move { transfer, text: Some(_) } => {
+                assert_eq!((transfer.charge, transfer.credit), (None, vec![]));
+            }
+            d => panic!("{d:?}"),
+        }
+        // A cut of the host's zone leaves a piece: the piece is part of the owed cut, not "something
+        // else", so the sale of A's zone in the same edit is still valued.
+        let hz = "zone = 3 500.125 600.250 700.375 600.250 600.500 800.625 1 1 1";
+        let piece = "zone = 3 500.125 600.250 650.250 600.250 600.500 700.125 1 1 1";
+        let cut = format!(
+            "money = {}\n- {hz}\n- {ZA}\n+ {piece}\nowed = {}\n",
+            money_to_text(400.0),
+            money_to_text(25.0)
+        );
+        let e = parse_edit_text(&cut);
+        match decide_edit(12, 2, &e, &cut, &b, base(300.0), true) {
+            EditDecision::Move { transfer, .. } => {
+                assert_eq!(transfer.charge, Some((2, 100.0)));
+                assert_eq!(transfer.credit, vec![(1, 100.0)]);
+            }
+            d => panic!("{d:?}"),
+        }
+        // per_player is unchanged: the owed split only (A's zone counted as the partner's).
+        match decide_edit(13, 2, &e, &cut, &b, base(300.0), false) {
+            EditDecision::Move { transfer, .. } => assert_eq!(transfer.charge, None),
+            d => panic!("{d:?}"),
+        }
     }
 
     #[test]

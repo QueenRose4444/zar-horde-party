@@ -10,6 +10,7 @@ pub mod modkit;
 pub mod mods_page;
 pub mod paths;
 pub mod plan;
+pub mod players;
 pub mod protocol;
 pub mod proxy;
 pub mod state;

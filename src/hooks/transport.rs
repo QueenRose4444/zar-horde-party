@@ -12,7 +12,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
 use crate::game::{self, rva, OdinSlice, LOADOUT_BYTES};
-use crate::hooks::{lockstep, plan_host, planning, steam_lobby, ui};
+use crate::hooks::{lockstep, plan_host, planning, players_net, steam_lobby, ui};
 use crate::mod_log;
 use crate::protocol::{
     self, decode_player_left, decode_player_loadout, decode_roster, encode_player_left,
@@ -348,6 +348,7 @@ unsafe fn is_vanilla_peer(st: &state::ModState, pid: u8) -> bool {
 /// Send `AssignSlot`, `RosterUpdate`, and (to a guest vanilla is not already talking to) MOD_HELLO and
 /// the cached `Hello`/`Where`/`Rules`/`Plan` to a newly joined modded guest.
 unsafe fn host_onboard_new_guest(pid: u8) {
+    players_net::on_guest_onboarded();
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) != 0 };
     if in_battle {
         mod_log!("Guest slot {pid} joined during a battle: spectator until the next battle starts.");
@@ -971,6 +972,10 @@ unsafe fn process_incoming_packet(
 
     // Handle mod-only control messages (0x80+).
     if kind >= 0x80 {
+        // Colours, cursors and build owners (players_net).
+        if players_net::handle(is_host, sender_id, &payload) {
+            return None;
+        }
         match kind {
             // Only the host assigns slots: a guest must never change the host's id.
             mod_msg::ASSIGN_SLOT if is_host => {
@@ -1518,6 +1523,10 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
         if dirty {
             unsafe { host_broadcast_roster() };
         }
+    }
+    // Colours, the other guests' cursors and build owners, when they changed.
+    if !IN_COOP_LEAVE.load(Ordering::Relaxed) {
+        unsafe { players_net::tick(is_host) };
     }
 
     IN_LINK_RECV.store(false, Ordering::SeqCst);

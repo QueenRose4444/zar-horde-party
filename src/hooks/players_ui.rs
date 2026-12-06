@@ -1,0 +1,576 @@
+//! Each co-op player shown as themselves on every screen (cosmetic only: nothing here touches the
+//! battle simulation, its commands or its state hash).
+//!
+//! - Cursors: vanilla keeps one partner cursor (0x1406be9b8) and draws it with one name
+//!   (`peer_name`). The mod keeps every player's cursor (`PeerSlot.cursor_*`, from vanilla's
+//!   CURSOR and the host's CURSORS batches) and draws each one the way vanilla draws its partner
+//!   cursor (dark ring, coloured disc, a box in the player's colour with the name on it): the
+//!   shapes where vanilla draws its partner's (its world-to-screen call for that cursor, so they
+//!   go in the same rectangle batch), the names right after the game screen's text pass
+//!   (`FN_UI_TEXT_PASS`), where vanilla writes its own label. Vanilla's own partner cursor and
+//!   label are skipped in a modded session (that projection answers "off screen").
+//! - Owner names: the planning tick's guard (`FN_TOUCH_GUARD`) says a change touched "the
+//!   partner's" builds; the mod looks up who built the lines it took away and puts that name in
+//!   `peer_name` until the tick is over (`plan_host::detour_local_tick`), so the flash reads "that
+//!   belongs to Alex". Refund (X) on a selection (`FN_REFUND_SELECTION`, which makes the same
+//!   flash itself) and the delete-zone confirm (`FN_CONFIRM_DELETE_ZONES`) get the selected
+//!   units' and zones' builders the same way, and so does the stats panel's "Owned by {name}"
+//!   row (`FN_STATS_OWNER_ROW`).
+//! - Ownership colours: `FN_OWNER_ZONE_COLOR` picks host or guest colour for a zone; the mod gives
+//!   it the zone builder's own colour for the call.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use minhook::MinHook;
+
+use crate::config::{Rgb, MAX_SUPPORTED_PLAYERS};
+use crate::game::{self, rva, OdinSlice};
+use crate::hooks::{lockstep, ui};
+use crate::mod_log;
+use crate::mods_page::ui::{draw_texts, text_width, Align, Text};
+use crate::players;
+use crate::state::{self, ModState};
+
+static ORIG_UI_TEXT_PASS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TOUCH_GUARD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CONFIRM_ZONES: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OWNER_COLOR: AtomicUsize = AtomicUsize::new(0);
+
+type FnWorldToScreen = unsafe extern "C" fn(u64, *mut [f32; 2]) -> u8;
+type FnFillRect = unsafe extern "C" fn(f32, f32, f32, f32, u32, *mut c_void);
+type FnGuard = unsafe extern "C" fn(*const OdinSlice<u8>, *const OdinSlice<u8>, *mut c_void) -> u64;
+type FnCtx = unsafe extern "C" fn(*mut c_void);
+type FnOwnerColor = unsafe extern "C" fn(i64) -> u32;
+
+/// A co-op session with the mod on both ends (plain vanilla 2P keeps every vanilla behaviour).
+fn mod_session() -> bool {
+    let phase = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) };
+    phase == 2 && !state::vanilla_session()
+}
+
+fn is_host() -> bool {
+    unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 }
+}
+
+// ---------------------------------------------------------------- cursors
+
+static ORIG_WORLD_TO_SCREEN: AtomicUsize = AtomicUsize::new(0);
+/// Absolute return addresses of vanilla's two partner-cursor projections (`rva::RET_CURSOR_*`).
+static RET_CURSOR_PROJECT_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static RET_CURSOR_LABEL_PROJECT_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The Odin context the text pass got last frame (the world draw passes the same one to both).
+static LAST_CTX: AtomicUsize = AtomicUsize::new(0);
+static CTX_MISMATCH_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the world draw `sub_1403cabd0` keeps its context: `[rsp + 0x50]` (read at 0x1403cc0dc
+/// for the cursor ring and at 0x1403d015b for the text pass). At the cursor projection call
+/// (0x1403cc052) that is `[rsp + 8 + 0x50]` inside the callee.
+const WORLD_DRAW_CTX_AT_CALLEE: usize = 8 + 0x50;
+
+/// `sub_1403d9320` takes a 16-byte vector in xmm1 (Odin's own convention), which a Rust detour
+/// could not pass on untouched: this stub calls the original with every argument register as it
+/// came, then `after_ui_text_pass(ctx)`. The caller does not use the result (0x1403d0168).
+#[unsafe(naked)]
+unsafe extern "C" fn detour_ui_text_pass() {
+    core::arch::naked_asm!(
+        "sub rsp, 0x38",
+        "mov [rsp + 0x30], r8",
+        "call qword ptr [rip + {orig}]",
+        "mov rcx, [rsp + 0x30]",
+        "call {after}",
+        "add rsp, 0x38",
+        "ret",
+        orig = sym ORIG_UI_TEXT_PASS,
+        after = sym after_ui_text_pass,
+    );
+}
+
+/// World to screen (`FN_WORLD_TO_SCREEN`, called from many places). Only vanilla's two partner
+/// cursor projections are taken over, told apart by their return address: the one in the world
+/// draw (rectangles go in the batch flushed at 0x1403ccfbd, so the mod's discs and boxes must be
+/// added there) and the one before vanilla's label in the text pass. Every other call goes
+/// straight to the original.
+#[unsafe(naked)]
+unsafe extern "C" fn detour_world_to_screen() {
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rsp]",
+        "cmp rax, qword ptr [rip + {ret_ring}]",
+        "je 2f",
+        "cmp rax, qword ptr [rip + {ret_label}]",
+        "je 3f",
+        "jmp qword ptr [rip + {orig}]",
+        "2:",
+        "mov r8, qword ptr [rsp + {ctx_at}]",
+        "jmp {ring}",
+        "3:",
+        "jmp {label}",
+        ret_ring = sym RET_CURSOR_PROJECT_ABS,
+        ret_label = sym RET_CURSOR_LABEL_PROJECT_ABS,
+        orig = sym ORIG_WORLD_TO_SCREEN,
+        ctx_at = const WORLD_DRAW_CTX_AT_CALLEE,
+        ring = sym cursor_ring_project,
+        label = sym cursor_label_project,
+    );
+}
+
+unsafe fn project_orig(packed: u64, out: *mut [f32; 2]) -> u8 {
+    let orig: FnWorldToScreen = unsafe { std::mem::transmute(ORIG_WORLD_TO_SCREEN.load(Ordering::Relaxed)) };
+    unsafe { orig(packed, out) }
+}
+
+/// Vanilla is about to draw its one partner cursor's ring, disc and name box. In a modded
+/// session the mod draws every other player's instead and tells vanilla this one is off screen.
+unsafe extern "C" fn cursor_ring_project(packed: u64, out: *mut [f32; 2], ctx: *mut c_void) -> u8 {
+    if !mod_session() {
+        return unsafe { project_orig(packed, out) };
+    }
+    let last = LAST_CTX.load(Ordering::Relaxed);
+    if last != 0 && ctx as usize == last {
+        unsafe { draw_cursor_shapes(ctx) };
+    } else if CTX_MISMATCH_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+        mod_log!("WARN: cursor draw: context 0x{:x} is not the text pass's 0x{last:x}; cursors not drawn.", ctx as usize);
+    }
+    0
+}
+
+/// Vanilla is about to write its partner's name: in a modded session the mod writes every
+/// player's (`after_ui_text_pass`).
+unsafe extern "C" fn cursor_label_project(packed: u64, out: *mut [f32; 2]) -> u8 {
+    if !mod_session() {
+        return unsafe { project_orig(packed, out) };
+    }
+    0
+}
+
+/// Vanilla draws its partner cursor only in co-op planning with the partner connected, no
+/// full-screen overlay up and both plans for the same stage (0x1403cbe96..0x1403cbed3, the same
+/// checks again before its label at 0x1403d9942..0x1403d997f).
+unsafe fn cursors_visible() -> bool {
+    unsafe {
+        *game::ptr_at::<u8>(rva::COOP_PHASE) == 2
+            && *game::ptr_at::<u8>(rva::COOP_PEER_CONNECTED) != 0
+            && *game::ptr_at::<i64>(rva::GAME_STATE) == 2
+            && *game::ptr_at::<usize>(rva::PLANNING_OVERLAY) == 0
+            && *game::ptr_at::<u8>(rva::PLAN_KEY_MISMATCH) == 0
+    }
+}
+
+/// Every other player's cursor that is on screen: name, colour and screen pixel.
+fn visible_cursors() -> Vec<(String, Rgb, f32, f32)> {
+    let cursors: Vec<(String, Rgb, f32, f32)> = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        st.peers
+            .iter()
+            .filter(|p| p.player_id != me && ModState::is_player(p) && p.cursor_active)
+            .map(|p| (st.name_of(p.player_id), st.color_of(p.player_id), p.cursor_x, p.cursor_y))
+            .collect()
+    };
+    cursors
+        .into_iter()
+        .filter_map(|(name, color, x, y)| {
+            let packed = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+            let mut out = [0f32; 2];
+            if unsafe { project_orig(packed, &mut out) } == 0 {
+                return None;
+            }
+            let [sx, sy] = out;
+            (sx.is_finite() && sy.is_finite()).then_some((name, color, sx, sy))
+        })
+        .collect()
+}
+
+/// The ring, disc and name box of each other player's cursor, as vanilla draws its partner's
+/// (0x1403cc0aa..0x1403cc3a3), in the player's own colour.
+unsafe fn draw_cursor_shapes(ctx: *mut c_void) {
+    let Some(fill_addr) = game::fill_rect_addr() else { return };
+    let fill: FnFillRect = unsafe { std::mem::transmute(fill_addr) };
+    for (name, color, sx, sy) in visible_cursors() {
+        let abgr = players::pack_abgr(color, 0xff);
+        unsafe {
+            for (dy, hw) in players::disc_rows(7.0, 7) {
+                fill(sx - hw, sy + dy, sx + hw, sy + dy + 1.0, players::CURSOR_RING_ABGR, ctx);
+            }
+            for (dy, hw) in players::disc_rows(5.0, 5) {
+                fill(sx - hw, sy + dy, sx + hw, sy + dy + 1.0, abgr, ctx);
+            }
+            let w = text_width(ctx, &name);
+            let ((x0, y0, x1, y1), _) = players::label_layout(sx, sy, w);
+            fill(x0, y0, x1, y1, abgr, ctx);
+        }
+    }
+}
+
+/// After the game screen's text pass: each other player's name on its box. Also keeps vanilla's
+/// partner-cursor flag up while any other player's cursor is shown, so the world draw reaches
+/// its cursor projection (`cursor_ring_project`) next frame.
+unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
+    LAST_CTX.store(ctx as usize, Ordering::Relaxed);
+    if !mod_session() {
+        return;
+    }
+    let any = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        st.peers.iter().any(|p| p.player_id != me && ModState::is_player(p) && p.cursor_active)
+    };
+    unsafe { *game::ptr_at::<u8>(rva::REMOTE_CURSOR_ACTIVE) = u8::from(any) };
+    if !any || !unsafe { cursors_visible() } {
+        return;
+    }
+    let texts: Vec<Text> = visible_cursors()
+        .into_iter()
+        .map(|(name, _, sx, sy)| {
+            let (_, (tx, ty)) = players::label_layout(sx, sy, 0.0);
+            Text { x: tx, y: ty, text: name, rgb: players::LABEL_TEXT_RGB, align: Align::Left }
+        })
+        .collect();
+    unsafe { draw_texts(ctx, &texts) };
+}
+
+// ---------------------------------------------------------------- owners
+
+/// Who built a board line on this machine: plain lines are the host's; a guest's own lines are in
+/// its owned list (0x1407341a8) before the host's owner map lists them.
+fn owner_lookup<'a>(st: &'a ModState, is_host: bool, own: &'a [String], me: u8) -> impl Fn(&str) -> Option<u8> + 'a {
+    move |line: &str| {
+        if !is_host && own.iter().any(|l| l == line) {
+            return Some(me);
+        }
+        st.guest_line_owner(line, is_host)
+    }
+}
+
+unsafe fn read_str(p: *const OdinSlice<u8>) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { *p };
+    if s.data.is_null() || s.len <= 0 || s.len > 0x100_0000 {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { s.as_slice() }).into_owned()
+}
+
+unsafe fn owned_lines_if_guest(is_host: bool) -> Vec<String> {
+    if is_host { Vec::new() } else { unsafe { game::read_string_list(rva::OWNED_LINES) } }
+}
+
+/// Detour for the planning tick's guard: when it refuses a change because it touched another
+/// player's builds, put the builders' names in `peer_name` for the flash the tick writes next.
+unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const OdinSlice<u8>, ctx: *mut c_void) -> u64 {
+    let orig: FnGuard = unsafe { std::mem::transmute(ORIG_TOUCH_GUARD.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(old, new, ctx) };
+    if r as u32 == 0 || !mod_session() {
+        return r;
+    }
+    let host = is_host();
+    let (old_s, new_s) = unsafe { (read_str(old), read_str(new)) };
+    let own = unsafe { owned_lines_if_guest(host) };
+    let names: Vec<String> = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        let removed = players::removed_board_lines(&old_s, &new_s);
+        let lookup = owner_lookup(&st, host, &own, me);
+        let owners = players::touched_owners(&removed, me, &lookup);
+        if crate::logger::verbose() {
+            mod_log!("Touch guard ({r}): removed {} line(s), owners {owners:?}.", removed.len());
+        }
+        owners.into_iter().map(|o| st.name_of(o)).collect()
+    };
+    if !names.is_empty() {
+        unsafe { ui::begin_name_override(&players::join_names(&names)) };
+    }
+    r
+}
+
+/// The corners of zone `i` in board coordinates (its corners plus the world origin), and as
+/// stored, or None when the index or the data does not look right.
+unsafe fn zone_corners(i: i64) -> Option<(Vec<(f32, f32)>, Vec<(f32, f32)>)> {
+    unsafe {
+        let data = *game::ptr_at::<usize>(rva::ZONES);
+        let len = *game::ptr_at::<i64>(rva::ZONES_LEN);
+        if data == 0 || i < 0 || i >= len || len > 100_000 {
+            return None;
+        }
+        let z = data + i as usize * 0x50;
+        let pts = *(z as *const *const [f32; 2]);
+        let n = *((z + 8) as *const i64);
+        if pts.is_null() || !(3..=4096).contains(&n) {
+            return None;
+        }
+        let [ox, oy] = *game::ptr_at::<[f32; 2]>(rva::WORLD_ORIGIN);
+        let raw: Vec<(f32, f32)> = std::slice::from_raw_parts(pts, n as usize).iter().map(|p| (p[0], p[1])).collect();
+        let abs = raw.iter().map(|(x, y)| (x + ox, y + oy)).collect();
+        Some((abs, raw))
+    }
+}
+
+/// Builders of every zone, cached until the board text or the zone list changes (or 300 ms pass:
+/// the owner book can change on its own).
+struct ZoneCache {
+    key: (usize, isize, usize, i64),
+    at_ms: u64,
+    owners: Vec<Option<u8>>,
+}
+
+static ZONE_CACHE: Mutex<Option<ZoneCache>> = Mutex::new(None);
+static LOGGED_ZONE_MATCH: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn zone_owners() -> Vec<Option<u8>> {
+    let board_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
+    let board_raw = unsafe { *board_ptr };
+    let zones = unsafe { (*game::ptr_at::<usize>(rva::ZONES), *game::ptr_at::<i64>(rva::ZONES_LEN)) };
+    let key = (board_raw.data as usize, board_raw.len, zones.0, zones.1);
+    let now = crate::hooks::transport::now_ms();
+    {
+        let c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = c.as_ref().filter(|c| c.key == key && now.saturating_sub(c.at_ms) < 300) {
+            return c.owners.clone();
+        }
+    }
+    let host = is_host();
+    let board = unsafe { read_str(board_ptr) };
+    let own = unsafe { owned_lines_if_guest(host) };
+    let owners: Vec<Option<u8>> = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        let lookup = owner_lookup(&st, host, &own, me);
+        (0..zones.1.clamp(0, 100_000))
+            .map(|i| {
+                let (abs, raw) = unsafe { zone_corners(i) }?;
+                let by_abs = players::zone_owner(&abs, &board, &lookup);
+                let found = by_abs.or_else(|| players::zone_owner(&raw, &board, &lookup));
+                if found.is_some() && LOGGED_ZONE_MATCH.swap(1, Ordering::Relaxed) == 0 {
+                    mod_log!(
+                        "Zone owners: zone lines match zone corners {} the world origin.",
+                        if by_abs.is_some() { "plus" } else { "without" }
+                    );
+                }
+                found
+            })
+            .collect()
+    };
+    *ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneCache { key, at_ms: now, owners: owners.clone() });
+    owners
+}
+
+static ORIG_REFUND_SELECTION: AtomicUsize = AtomicUsize::new(0);
+
+/// How far a unit may stand from its board line's point (lines carry 3 decimals).
+const UNIT_LINE_EPS: f32 = 1.0;
+
+/// An Odin `[dynamic]i64` at `data_rva` with its length at `len_rva`.
+unsafe fn read_i64_list(data_rva: usize, len_rva: usize) -> Vec<i64> {
+    unsafe {
+        let data = *game::ptr_at::<*const i64>(data_rva);
+        let len = *game::ptr_at::<i64>(len_rva);
+        if data.is_null() || !(1..=100_000).contains(&len) {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(data, len as usize).to_vec()
+    }
+}
+
+/// Where unit id `id` stands in board coordinates (its position plus the world origin), and as
+/// stored.
+unsafe fn unit_points(id: i64) -> Option<((f32, f32), (f32, f32))> {
+    unsafe {
+        let map = *game::ptr_at::<*const i32>(rva::UNIT_ID_MAP);
+        let map_len = *game::ptr_at::<i64>(rva::UNIT_ID_MAP_LEN);
+        if map.is_null() || id < 0 || id >= map_len || map_len > 10_000_000 {
+            return None;
+        }
+        unit_points_at(i64::from(*map.add(id as usize)))
+    }
+}
+
+/// `unit_points` for a unit index (not an id).
+unsafe fn unit_points_at(idx: i64) -> Option<((f32, f32), (f32, f32))> {
+    unsafe {
+        let count = *game::ptr_at::<i64>(rva::UNIT_COUNT);
+        let pos = *game::ptr_at::<*const [f32; 2]>(rva::UNIT_POS);
+        if idx < 0 || idx >= count || pos.is_null() {
+            return None;
+        }
+        let [x, y] = *pos.add(idx as usize);
+        let [ox, oy] = *game::ptr_at::<[f32; 2]>(rva::WORLD_ORIGIN);
+        Some(((x + ox, y + oy), (x, y)))
+    }
+}
+
+/// The builder of the unit at `(abs, raw)` (`unit_points`), from the board text.
+fn unit_builder(pts: ((f32, f32), (f32, f32)), board: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8> {
+    let (abs, raw) = pts;
+    players::unit_owner(abs, board, UNIT_LINE_EPS, lookup).or_else(|| players::unit_owner(raw, board, UNIT_LINE_EPS, lookup))
+}
+
+static ORIG_STATS_OWNER_ROW: AtomicUsize = AtomicUsize::new(0);
+
+/// The stats panel's object (`FN_STATS_OWNER_ROW`): unit index and zone index (-1 = none).
+const PANEL_UNIT: usize = 0x2d0;
+const PANEL_ZONE: usize = 0x2d8;
+
+/// Detour for the stats panel's "Owned by {name}" row: the builder of the unit or zone it shows.
+unsafe extern "C" fn detour_stats_owner_row(panel: *mut u8, ctx: *mut c_void) {
+    type FnRow = unsafe extern "C" fn(*mut u8, *mut c_void);
+    let orig: FnRow = unsafe { std::mem::transmute(ORIG_STATS_OWNER_ROW.load(Ordering::Relaxed)) };
+    if !mod_session() || panel.is_null() {
+        unsafe { orig(panel, ctx) };
+        return;
+    }
+    let (unit, zone) = unsafe { (*(panel.add(PANEL_UNIT) as *const i64), *(panel.add(PANEL_ZONE) as *const i64)) };
+    let owner = if unit >= 0 {
+        unsafe { unit_points_at(unit) }.and_then(|pts| {
+            let host = is_host();
+            let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
+            let own = unsafe { owned_lines_if_guest(host) };
+            let st = state::lock();
+            let me = lockstep::local_player_id(&st);
+            let lookup = owner_lookup(&st, host, &own, me);
+            unit_builder(pts, &board, &lookup)
+        })
+    } else if zone >= 0 {
+        unsafe { zone_owners() }.get(zone as usize).copied().flatten()
+    } else {
+        None
+    };
+    let name = owner.map(|o| state::lock().name_of(o));
+    if let Some(n) = &name {
+        unsafe { ui::begin_name_override(n) };
+    }
+    unsafe { orig(panel, ctx) };
+    if name.is_some() {
+        unsafe { ui::end_name_override() };
+    }
+}
+
+/// Detour for Refund (X) on the selection: the builders of the selected units and zones that are
+/// not this player's become `{name}` for vanilla's "that belongs to {name}" flash.
+unsafe extern "C" fn detour_refund_selection(ctx: *mut c_void) {
+    let orig: FnCtx = unsafe { std::mem::transmute(ORIG_REFUND_SELECTION.load(Ordering::Relaxed)) };
+    if !mod_session() {
+        unsafe { orig(ctx) };
+        return;
+    }
+    let host = is_host();
+    let units = unsafe { read_i64_list(rva::UNIT_SELECTION, rva::UNIT_SELECTION_LEN) };
+    let zones = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
+    let zone_own = if zones.is_empty() { Vec::new() } else { unsafe { zone_owners() } };
+    let unit_pts: Vec<_> = units.iter().filter_map(|&u| unsafe { unit_points(u) }).collect();
+    let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
+    let own = unsafe { owned_lines_if_guest(host) };
+    let names: Vec<String> = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        let lookup = owner_lookup(&st, host, &own, me);
+        let mut ids: Vec<u8> = Vec::new();
+        let unit_owners = unit_pts.iter().map(|&pts| unit_builder(pts, &board, &lookup));
+        let zone_owners = zones.iter().map(|&z| usize::try_from(z).ok().and_then(|z| zone_own.get(z).copied().flatten()));
+        for o in unit_owners.chain(zone_owners).flatten() {
+            if o != me && !ids.contains(&o) {
+                ids.push(o);
+            }
+        }
+        if crate::logger::verbose() {
+            mod_log!("Refund selection: {} unit(s), {} zone(s); other builders {ids:?}.", units.len(), zones.len());
+        }
+        ids.into_iter().map(|o| st.name_of(o)).collect()
+    };
+    let named = !names.is_empty();
+    if named {
+        unsafe { ui::begin_name_override(&players::join_names(&names)) };
+    }
+    unsafe { orig(ctx) };
+    if named {
+        unsafe { ui::end_name_override() };
+    }
+}
+
+/// Detour for the delete-zone confirm: the selected zones' builders (not this player) as `{name}`.
+unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
+    let orig: FnCtx = unsafe { std::mem::transmute(ORIG_CONFIRM_ZONES.load(Ordering::Relaxed)) };
+    if !mod_session() {
+        unsafe { orig(ctx) };
+        return;
+    }
+    let owners = unsafe { zone_owners() };
+    let selected: Vec<i64> = unsafe {
+        let data = *game::ptr_at::<*const i64>(rva::ZONE_SELECTION);
+        let len = *game::ptr_at::<i64>(rva::ZONE_SELECTION_LEN);
+        if data.is_null() || !(1..=100_000).contains(&len) {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data, len as usize).to_vec()
+        }
+    };
+    let names: Vec<String> = {
+        let st = state::lock();
+        let me = lockstep::local_player_id(&st);
+        let mut ids: Vec<u8> = Vec::new();
+        for z in selected {
+            if let Some(Some(o)) = owners.get(z.max(0) as usize).filter(|_| z >= 0)
+                && *o != me
+                && !ids.contains(o)
+            {
+                ids.push(*o);
+            }
+        }
+        ids.into_iter().map(|o| st.name_of(o)).collect()
+    };
+    let named = !names.is_empty();
+    if named {
+        unsafe { ui::begin_name_override(&players::join_names(&names)) };
+    }
+    unsafe { orig(ctx) };
+    if named {
+        unsafe { ui::end_name_override() };
+    }
+}
+
+/// Detour for the zone owner colour (Ownership View, Shift+V): the zone's builder's own colour.
+unsafe extern "C" fn detour_owner_zone_color(zone: i64) -> u32 {
+    let orig: FnOwnerColor = unsafe { std::mem::transmute(ORIG_OWNER_COLOR.load(Ordering::Relaxed)) };
+    if !mod_session() {
+        return unsafe { orig(zone) };
+    }
+    let owner = unsafe { zone_owners() }.get(zone.max(0) as usize).copied().flatten().filter(|_| zone >= 0);
+    let Some(owner) = owner.filter(|o| (*o as usize) < MAX_SUPPORTED_PLAYERS) else {
+        return unsafe { orig(zone) };
+    };
+    let c = state::lock().color_of(owner);
+    unsafe {
+        let host = game::ptr_at::<[f32; 4]>(rva::COL_COOP_HOST);
+        let guest = game::ptr_at::<[f32; 4]>(rva::COL_COOP_GUEST);
+        let (h, g) = (*host, *guest);
+        let [r, gg, b, _] = c.to_rgba_f32(1.0);
+        *host = [r, gg, b, h[3]];
+        *guest = [r, gg, b, g[3]];
+        let out = orig(zone);
+        *host = h;
+        *guest = g;
+        out
+    }
+}
+
+pub unsafe fn install() -> Result<usize, String> {
+    let base = game::base();
+    RET_CURSOR_PROJECT_ABS.store(base + rva::RET_CURSOR_PROJECT, Ordering::SeqCst);
+    RET_CURSOR_LABEL_PROJECT_ABS.store(base + rva::RET_CURSOR_LABEL_PROJECT, Ordering::SeqCst);
+    for (rva, detour, slot, name) in [
+        (rva::FN_WORLD_TO_SCREEN, detour_world_to_screen as *mut c_void, &ORIG_WORLD_TO_SCREEN, "world_to_screen"),
+        (rva::FN_UI_TEXT_PASS, detour_ui_text_pass as *mut c_void, &ORIG_UI_TEXT_PASS, "ui_text_pass"),
+        (rva::FN_TOUCH_GUARD, detour_touch_guard as *mut c_void, &ORIG_TOUCH_GUARD, "touch_guard"),
+        (rva::FN_CONFIRM_DELETE_ZONES, detour_confirm_delete_zones as *mut c_void, &ORIG_CONFIRM_ZONES, "confirm_delete_zones"),
+        (rva::FN_REFUND_SELECTION, detour_refund_selection as *mut c_void, &ORIG_REFUND_SELECTION, "refund_selection"),
+        (rva::FN_STATS_OWNER_ROW, detour_stats_owner_row as *mut c_void, &ORIG_STATS_OWNER_ROW, "stats_owner_row"),
+        (rva::FN_OWNER_ZONE_COLOR, detour_owner_zone_color as *mut c_void, &ORIG_OWNER_COLOR, "owner_zone_color"),
+    ] {
+        let target = unsafe { game::ptr_at::<c_void>(rva) };
+        let orig = unsafe { MinHook::create_hook(target, detour).map_err(|e| format!("{name} hook: {e:?}"))? };
+        slot.store(orig as usize, Ordering::SeqCst);
+    }
+    Ok(7)
+}

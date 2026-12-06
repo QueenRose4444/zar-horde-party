@@ -14,11 +14,12 @@ pub unsafe fn set_hud_peer_name(display: &str) {
     let peer_name_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::COOP_PEER_NAME) };
     let cur = unsafe { *peer_name_ptr };
 
-    // Save Odin's original pointer the first time we replace it (only if not already pointing at our buffer).
-    let our_ptr = st.roster_display_buf.as_ptr() as usize;
-    if st.saved_vanilla_peer_name.is_none() && (cur.data as usize) != our_ptr {
+    // Save Odin's original pointer the first time we replace it (only if not already pointing at
+    // one of our buffers: the roster label or a one-player name).
+    if st.saved_vanilla_peer_name.is_none() && !points_at_ours(&st, cur.data) {
         st.saved_vanilla_peer_name = Some((cur.data as usize, cur.len));
     }
+    st.name_override_active = false;
 
     st.roster_display_buf.clear();
     st.roster_display_buf.extend_from_slice(display.as_bytes());
@@ -32,9 +33,51 @@ pub unsafe fn set_hud_peer_name(display: &str) {
     }
 }
 
+fn points_at_ours(st: &state::ModState, p: *mut u8) -> bool {
+    let p = p as usize;
+    p != 0 && (p == st.roster_display_buf.as_ptr() as usize || p == st.name_override_buf.as_ptr() as usize)
+}
+
+/// Point `peer_name` at one player's name while vanilla writes a text about that player only
+/// ("{name} is ready", "that belongs to {name} - only they can change it", "This safe zone is
+/// {name}'s"): vanilla fills `{name}` from `peer_name`, which otherwise holds the roster label
+/// ("Ryla, Alex (3P)"). `end_name_override` puts the roster label back. Plain vanilla 2P: no-op.
+pub unsafe fn begin_name_override(name: &str) {
+    if state::vanilla_session() || name.is_empty() {
+        return;
+    }
+    let mut st = state::lock();
+    let peer_name_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::COOP_PEER_NAME) };
+    let cur = unsafe { *peer_name_ptr };
+    if st.saved_vanilla_peer_name.is_none() && !points_at_ours(&st, cur.data) {
+        st.saved_vanilla_peer_name = Some((cur.data as usize, cur.len));
+    }
+    st.name_override_buf = name.as_bytes().to_vec();
+    let slice = OdinSlice { data: st.name_override_buf.as_mut_ptr(), len: st.name_override_buf.len() as isize };
+    st.name_override_active = true;
+    unsafe { *peer_name_ptr = slice };
+}
+
+/// Undo `begin_name_override`: the roster label again (or vanilla's own name when there is none).
+pub unsafe fn end_name_override() {
+    let has_label = {
+        let mut st = state::lock();
+        if !std::mem::replace(&mut st.name_override_active, false) {
+            return;
+        }
+        !st.roster_display_buf.is_empty()
+    };
+    if has_label {
+        unsafe { reapply_hud_peer_name() };
+    } else {
+        unsafe { restore_hud_peer_name() };
+    }
+}
+
 /// Restore Odin's original `peer_name` pointer right before vanilla frees or reallocates it.
 pub unsafe fn restore_hud_peer_name() {
     let mut st = state::lock();
+    st.name_override_active = false;
     if let Some((orig_data, orig_len)) = st.saved_vanilla_peer_name.take() {
         let peer_name_ptr = unsafe { game::ptr_at::<OdinSlice<u8>>(rva::COOP_PEER_NAME) };
         unsafe {
