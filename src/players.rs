@@ -171,7 +171,8 @@ pub fn touched_owners(removed: &[&str], me: u8, lookup: &dyn Fn(&str) -> Option<
     count.into_iter().map(|(p, _)| p).collect()
 }
 
-/// The corners of a zone line (`[p ]zone = n x1 y1 .. xn yn flags..`).
+/// The corners of a zone line (`[p ]zone = n x1 y1 .. xn yn flags..`). Walls are 2-point zone
+/// lines (`zone = 2 x1 y1 x2 y2 1 1`), so 2 points count too.
 pub fn zone_points(line: &str) -> Option<Vec<(f32, f32)>> {
     let (key, rest) = line.split_once(" = ")?;
     if key.strip_prefix("p ").unwrap_or(key) != "zone" {
@@ -179,7 +180,7 @@ pub fn zone_points(line: &str) -> Option<Vec<(f32, f32)>> {
     }
     let mut it = rest.split_whitespace();
     let n: usize = it.next()?.parse().ok()?;
-    if !(3..=4096).contains(&n) {
+    if !(2..=4096).contains(&n) {
         return None;
     }
     let mut pts = Vec::with_capacity(n);
@@ -356,7 +357,9 @@ mod tests {
         assert_eq!(zone_points(HZ).unwrap().len(), 4);
         assert_eq!(zone_points(ZA).unwrap()[0], (11029.544, 11491.918));
         assert!(zone_points("p wall = 1 2 3 4").is_none());
-        assert!(zone_points("zone = 2 1 2 3 4").is_none());
+        // A wall: a 2-point zone line.
+        assert_eq!(zone_points("p zone = 2 1 2 3 4 1 1").unwrap(), vec![(1.0, 2.0), (3.0, 4.0)]);
+        assert!(zone_points("zone = 1 1 2").is_none());
         assert!(zone_points("zone = 3 1 2 3").is_none());
         let pts = vec![(11029.544, 11491.918), (11105.043, 11552.317), (11135.242, 11452.659)];
         let board = format!("money = 5\n{HZ}\n{ZA}\n");

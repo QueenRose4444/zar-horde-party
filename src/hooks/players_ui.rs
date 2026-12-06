@@ -298,7 +298,8 @@ unsafe fn zone_corners(i: i64) -> Option<(Vec<(f32, f32)>, Vec<(f32, f32)>)> {
         let z = data + i as usize * 0x50;
         let pts = *(z as *const *const [f32; 2]);
         let n = *((z + 8) as *const i64);
-        if pts.is_null() || !(3..=4096).contains(&n) {
+        // 2 points: a wall (a 2-point zone).
+        if pts.is_null() || !(2..=4096).contains(&n) {
             return None;
         }
         let [ox, oy] = *game::ptr_at::<[f32; 2]>(rva::WORLD_ORIGIN);
