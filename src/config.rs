@@ -56,6 +56,11 @@ pub struct ModConfig {
     pub debug_log: bool,
     pub allow_unknown_build: bool,
     pub player_colors: [Rgb; MAX_SUPPORTED_PLAYERS],
+    /// TCP keepalive on co-op sockets: idle time before the first probe, in ms (0 = off).
+    /// Windows sends 10 probes, so a silent drop is noticed after about idle + 10 * interval.
+    pub keepalive_idle_ms: u32,
+    /// TCP keepalive probe interval in ms.
+    pub keepalive_interval_ms: u32,
 }
 
 impl Default for ModConfig {
@@ -79,6 +84,8 @@ impl Default for ModConfig {
                 Rgb::new(255, 110, 180), // P7 Guest 6: Pink
                 Rgb::new(255, 95, 95),   // P8 Guest 7: Coral
             ],
+            keepalive_idle_ms: 5000,
+            keepalive_interval_ms: 1000,
         }
     }
 }
@@ -126,6 +133,14 @@ p5 = 255 220 60
 p6 = 60 230 230
 p7 = 255 110 180
 p8 = 255 95 95
+
+[network]
+# TCP keepalive on direct (IP) co-op connections, so a player whose connection drops without
+# closing (cable pulled, Wi-Fi lost) is treated as having left instead of freezing the battle.
+# A dead connection is noticed after about keepalive_idle_ms + 10 * keepalive_interval_ms.
+# keepalive_idle_ms = 0 turns it off.
+keepalive_idle_ms = 5000
+keepalive_interval_ms = 1000
 
 [debug]
 # Write a diagnostic log to mods/logs/zar-more-players-<pid>.log (the newest 10 are kept)
@@ -227,6 +242,16 @@ impl ModConfig {
                 }
                 ("advanced", "allow_unknown_build") => {
                     cfg.allow_unknown_build = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                }
+                ("network", "keepalive_idle_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.keepalive_idle_ms = n.min(600_000);
+                    }
+                }
+                ("network", "keepalive_interval_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.keepalive_interval_ms = n.clamp(100, 60_000);
+                    }
                 }
                 ("debug", "debug_log") => {
                     cfg.debug_log = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");

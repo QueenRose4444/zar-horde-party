@@ -1,6 +1,8 @@
 pub mod build_check;
+pub mod charges;
 pub mod config;
 pub mod game;
+pub mod hashbook;
 pub mod hooks;
 pub mod logger;
 pub mod paths;

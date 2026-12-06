@@ -43,6 +43,8 @@ pub mod mod_msg {
     pub const ASSIGN_SLOT: u8 = 0x81;
     pub const ROSTER_UPDATE: u8 = 0x82;
     pub const PLAYER_LOADOUT: u8 = 0x84;
+    /// Host -> each battle member, just before START_BATTLE: the agreed loadout of every member.
+    pub const BATTLE_TABLE: u8 = 0x85;
     pub const PLAYER_LEFT: u8 = 0x88;
 }
 
@@ -224,15 +226,78 @@ pub fn decode_player_loadout(data: &[u8]) -> Option<(u8, &[u8])> {
     Some((pid, &data[4..4 + len]))
 }
 
-pub fn encode_player_left(player_id: u8) -> Vec<u8> {
-    vec![mod_msg::PLAYER_LEFT, player_id]
+/// `PLAYER_LEFT{pid, final_sealed}`: `final_sealed` is the last tick the host received a seal for
+/// from that player (every frame of theirs up to it was relayed before this message).
+pub fn encode_player_left(player_id: u8, final_sealed: Option<i64>) -> Vec<u8> {
+    let mut out = vec![mod_msg::PLAYER_LEFT, player_id];
+    if let Some(t) = final_sealed {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out
 }
 
-pub fn decode_player_left(data: &[u8]) -> Option<u8> {
+/// Returns `(pid, final_sealed)`; older senders omit the tick.
+pub fn decode_player_left(data: &[u8]) -> Option<(u8, Option<i64>)> {
     if data.len() >= 2 && data[0] == mod_msg::PLAYER_LEFT {
-        Some(data[1])
+        let tick = data.get(2..10).map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+        Some((data[1], tick))
     } else {
         None
+    }
+}
+
+/// Bytes of one loadout in a `BATTLE_TABLE` entry (`0x98`, the vanilla loadout block).
+pub const TABLE_LOADOUT_BYTES: usize = 0x98;
+
+/// The loadouts every machine uses for one battle, in player-id order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BattleTable {
+    pub battle_seq: u32,
+    pub entries: Vec<(u8, [u8; TABLE_LOADOUT_BYTES])>,
+}
+
+impl BattleTable {
+    pub fn loadout_of(&self, pid: u8) -> Option<&[u8; TABLE_LOADOUT_BYTES]> {
+        self.entries.iter().find(|(p, _)| *p == pid).map(|(_, l)| l)
+    }
+
+    pub fn contains(&self, pid: u8) -> bool {
+        self.entries.iter().any(|(p, _)| *p == pid)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + self.entries.len() * (1 + TABLE_LOADOUT_BYTES));
+        out.push(mod_msg::BATTLE_TABLE);
+        out.extend_from_slice(&self.battle_seq.to_le_bytes());
+        out.push(self.entries.len().min(255) as u8);
+        for (pid, l) in self.entries.iter().take(255) {
+            out.push(*pid);
+            out.extend_from_slice(l);
+        }
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < 6 || data[0] != mod_msg::BATTLE_TABLE {
+            return None;
+        }
+        let battle_seq = u32::from_le_bytes(data[1..5].try_into().ok()?);
+        let count = data[5] as usize;
+        let mut pos = 6;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 1 + TABLE_LOADOUT_BYTES > data.len() {
+                return None;
+            }
+            let pid = data[pos];
+            let mut l = [0u8; TABLE_LOADOUT_BYTES];
+            l.copy_from_slice(&data[pos + 1..pos + 1 + TABLE_LOADOUT_BYTES]);
+            entries.push((pid, l));
+            pos += 1 + TABLE_LOADOUT_BYTES;
+        }
+        entries.sort_by_key(|(p, _)| *p);
+        entries.dedup_by_key(|(p, _)| *p);
+        Some(Self { battle_seq, entries })
     }
 }
 
@@ -318,6 +383,30 @@ mod tests {
         assert_eq!(dec, roster);
         assert_eq!(format_roster_display(0, &dec), "Ryla, Alex (3P)");
         assert_eq!(format_roster_display(2, &dec), "Rose, Ryla (3P)");
+    }
+
+    #[test]
+    fn player_left_roundtrip_and_legacy() {
+        let enc = encode_player_left(3, Some(1234));
+        assert_eq!(decode_player_left(&enc), Some((3, Some(1234))));
+        assert_eq!(decode_player_left(&[mod_msg::PLAYER_LEFT, 2]), Some((2, None)));
+        assert_eq!(decode_player_left(&encode_player_left(1, None)), Some((1, None)));
+    }
+
+    #[test]
+    fn battle_table_roundtrip() {
+        let mut l1 = [0u8; TABLE_LOADOUT_BYTES];
+        l1[8] = 5;
+        let l0 = [7u8; TABLE_LOADOUT_BYTES];
+        let t = BattleTable { battle_seq: 9, entries: vec![(2, l1), (0, l0)] };
+        let dec = BattleTable::decode(&t.encode()).expect("decode table");
+        assert_eq!(dec.battle_seq, 9);
+        assert_eq!(dec.entries.iter().map(|e| e.0).collect::<Vec<_>>(), vec![0, 2]); // pid order
+        assert_eq!(dec.loadout_of(2), Some(&l1));
+        assert!(!dec.contains(1));
+        let mut cut = t.encode();
+        cut.pop();
+        assert!(BattleTable::decode(&cut).is_none());
     }
 
     #[test]

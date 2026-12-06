@@ -5,19 +5,96 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 use windows_sys::Win32::Networking::WinSock::{
-    accept, closesocket, ioctlsocket, recv, send, setsockopt, WSAGetLastError, FIONBIO,
-    INVALID_SOCKET, IPPROTO_TCP, SOCKADDR, SOCKET, TCP_NODELAY, WSAECONNRESET, WSAEWOULDBLOCK,
+    accept, closesocket, ioctlsocket, recv, send, setsockopt, tcp_keepalive, WSAGetLastError, FIONBIO,
+    INVALID_SOCKET, IPPROTO_TCP, SIO_KEEPALIVE_VALS, SOCKADDR, SOCKET, TCP_NODELAY, WSAECONNABORTED,
+    WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT, WSAEWOULDBLOCK,
 };
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
-use crate::game::{self, rva, OdinSlice};
-use crate::hooks::{planning, steam_lobby, ui};
+use crate::game::{self, rva, OdinSlice, LOADOUT_BYTES};
+use crate::hooks::{lockstep, planning, steam_lobby, ui};
 use crate::mod_log;
 use crate::protocol::{
     self, decode_player_left, decode_player_loadout, decode_roster, encode_player_left,
-    encode_roster, mod_msg, unwrap_envelope, vanilla_msg, wrap_envelope, AssignSlotMsg,
+    encode_roster, mod_msg, unwrap_envelope, vanilla_msg, wrap_envelope,
+    AssignSlotMsg, BattleTable,
 };
-use crate::state;
+use crate::state::{self, PeerSlot};
+
+// `WSAIoctl` is behind windows-sys's `Win32_System_IO` feature (for OVERLAPPED); declare it here.
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAIoctl(
+        s: SOCKET,
+        code: u32,
+        in_buf: *const c_void,
+        in_len: u32,
+        out_buf: *mut c_void,
+        out_len: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+        completion: *const c_void,
+    ) -> i32;
+}
+
+/// Guest: the vanilla peer socket keepalive was last applied to.
+static GUEST_KEEPALIVE_SOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// Turn on TCP keepalive so a peer that vanishes without closing (cable, Wi-Fi) produces a socket
+/// error instead of an endless wait (B8). Times come from `[network]` in the ini.
+fn set_keepalive(sock: usize) {
+    if sock == 0 || sock == INVALID_SOCKET {
+        return;
+    }
+    let (idle, interval) = {
+        let st = state::lock();
+        (st.local_config.keepalive_idle_ms, st.local_config.keepalive_interval_ms)
+    };
+    if idle == 0 {
+        return;
+    }
+    let ka = tcp_keepalive { onoff: 1, keepalivetime: idle, keepaliveinterval: interval };
+    let mut returned = 0u32;
+    let rc = unsafe {
+        WSAIoctl(
+            sock as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const tcp_keepalive).cast(),
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        mod_log!("WARN: TCP keepalive could not be set on sock {sock:#x} (WSA error {}).", unsafe { WSAGetLastError() });
+    } else {
+        mod_log!("TCP keepalive on sock {sock:#x}: {idle} ms idle, {interval} ms interval.");
+    }
+}
+
+pub unsafe fn close_socket(sock: usize) {
+    if sock != 0 && sock != INVALID_SOCKET {
+        unsafe {
+            let _ = closesocket(sock as SOCKET);
+        }
+    }
+}
+
+/// Lockstep traffic that only battle members may receive while a battle runs (B9).
+fn is_battle_traffic(kind: u8) -> bool {
+    matches!(
+        kind,
+        vanilla_msg::SEAL
+            | vanilla_msg::CMD
+            | vanilla_msg::HASH
+            | vanilla_msg::SPEED
+            | vanilla_msg::RESUME
+            | vanilla_msg::MENU_OFF
+    )
+}
 
 type FnLinkSend = unsafe extern "C" fn(*const OdinSlice<u8>, *mut c_void);
 type FnLinkRecv = unsafe extern "C" fn(*mut c_void);
@@ -65,14 +142,15 @@ fn tcp_flush_only(sock: usize, send_buf: &mut Vec<u8>) -> bool {
 }
 
 /// Read all available 4-byte-LE-framed messages from a non-blocking TCP socket.
-/// Returns `(frames, still_alive)`.
-fn tcp_poll_frames(sock: usize, recv_buf: &mut Vec<u8>) -> (Vec<Vec<u8>>, bool) {
+/// Returns `(frames, still_alive, socket_error)` (`socket_error` 0 for a clean close).
+fn tcp_poll_frames(sock: usize, recv_buf: &mut Vec<u8>) -> (Vec<Vec<u8>>, bool, i32) {
     let mut frames = Vec::new();
     if sock == 0 || sock == INVALID_SOCKET {
-        return (frames, false);
+        return (frames, false, 0);
     }
     let mut tmp = [0u8; 0x4000];
     let mut alive = true;
+    let mut sock_err = 0;
     loop {
         let n = unsafe { recv(sock as SOCKET, tmp.as_mut_ptr(), tmp.len() as i32, 0) };
         if n > 0 {
@@ -84,6 +162,7 @@ fn tcp_poll_frames(sock: usize, recv_buf: &mut Vec<u8>) -> (Vec<Vec<u8>>, bool) 
             let err = unsafe { WSAGetLastError() };
             if err != WSAEWOULDBLOCK {
                 alive = false;
+                sock_err = err;
             }
             break;
         }
@@ -103,7 +182,7 @@ fn tcp_poll_frames(sock: usize, recv_buf: &mut Vec<u8>) -> (Vec<Vec<u8>>, bool) 
         recv_buf.drain(..4 + msg_len);
         frames.push(payload);
     }
-    (frames, alive)
+    (frames, alive, sock_err)
 }
 
 /// Send an already-wrapped packet to a specific guest slot `pid` on Host (handles Steam & TCP).
@@ -133,12 +212,31 @@ pub unsafe fn host_send_raw_to_peer(pid: u8, wrapped: &[u8]) {
 
 /// Broadcast an already-wrapped packet from Host to all active guests except optional `exclude_pid`.
 pub unsafe fn host_broadcast_raw(wrapped: &[u8], exclude_pid: Option<u8>) {
+    unsafe { host_send_where(wrapped, |p| Some(p.player_id) != exclude_pid) };
+}
+
+/// Host: send a vanilla message to the right guests. While a battle runs, lockstep traffic goes only
+/// to battle members, so a player who joined mid-battle never sees commands for a battle they are
+/// not in (B9). `exclude_pid` = the original sender of a relayed message.
+pub unsafe fn host_send_vanilla(kind: u8, wrapped: &[u8], exclude_pid: Option<u8>) {
+    let members_only = is_battle_traffic(kind)
+        && unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0
+        && state::lock().battle_active;
+    unsafe {
+        host_send_where(wrapped, |p| {
+            Some(p.player_id) != exclude_pid && (!members_only || p.battle_member)
+        })
+    };
+}
+
+/// Send an already-wrapped packet to every active guest for which `pred` holds.
+pub unsafe fn host_send_where(wrapped: &[u8], pred: impl Fn(&PeerSlot) -> bool) {
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
     let targets: Vec<(u8, u64, usize)> = {
         let st = state::lock();
         st.peers[1..]
             .iter()
-            .filter(|p| p.active && Some(p.player_id) != exclude_pid)
+            .filter(|p| p.active && pred(p))
             .map(|p| (p.player_id, p.steam_id, p.tcp_socket))
             .collect()
     };
@@ -182,6 +280,9 @@ pub unsafe fn guest_send_raw_to_host(wrapped: &[u8]) {
 /// Send `AssignSlot`, `RosterUpdate`, and cached `Hello`/`Where`/`Rules`/`Plan` to a newly joined guest.
 unsafe fn host_onboard_new_guest(pid: u8) {
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) != 0 };
+    if in_battle {
+        mod_log!("Guest slot {pid} joined during a battle: spectator until the next battle starts.");
+    }
     let (assign_pkt, roster_pkt, cached_hello, cached_where, cached_rules, cached_plan, existing_loadouts) = {
         let mut st = state::lock();
         st.peers[0].active = true;
@@ -193,14 +294,13 @@ unsafe fn host_onboard_new_guest(pid: u8) {
                 local_name
             };
         }
-        st.peers[pid as usize].joined_mid_battle = in_battle;
         let assign = AssignSlotMsg::from_config(pid, &st.session_config).encode();
         let roster = encode_roster(&st.build_roster());
         st.peers[pid as usize].sent_initial_sync = true;
         let mut loadouts = Vec::new();
         for p in &st.peers {
-            if p.active && p.player_id != pid && p.stock.initialized {
-                loadouts.push((p.player_id, p.stock.loadout));
+            if p.active && p.player_id != pid && p.loadout_known {
+                loadouts.push((p.player_id, p.loadout));
             }
         }
         (
@@ -284,6 +384,21 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     let msg_kind = payload[0];
 
+    // The local battle hash: `sub_140422cf0` sends it right after computing it ([1..9] tick,
+    // [9..17] hash, the layout the receiver reads at 0x14033e4c9). Check it against every remote player.
+    if msg_kind == vanilla_msg::HASH && payload.len() >= 17 {
+        let tick = i64::from_le_bytes(payload[1..9].try_into().unwrap());
+        let hash = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+        lockstep::record_local_hash(tick, hash);
+    }
+    // Retry / Continue starts a new round: nobody is ready for it yet (T2-07).
+    if msg_kind == vanilla_msg::RETRY_OR_CONTINUE {
+        let mut st = state::lock();
+        if st.clear_ready_all() && is_host {
+            st.roster_dirty = true;
+        }
+    }
+
     if is_host {
         // Cache key Host initialization messages for late-joining guests (Player 3, 4...).
         let target_override = {
@@ -309,19 +424,114 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
         }
 
         let wrapped = wrap_envelope(0, 0, payload);
-        if let Some(pid) = target_override {
+        if msg_kind == vanilla_msg::START_BATTLE {
+            unsafe { host_start_battle(&wrapped) };
+        } else if let Some(pid) = target_override {
             unsafe { host_send_raw_to_peer(pid, &wrapped) };
         } else {
-            unsafe { host_broadcast_raw(&wrapped, None) };
+            unsafe { host_send_vanilla(msg_kind, &wrapped, None) };
         }
     } else {
         let my_id = {
             let st = state::lock();
             st.my_player_id.max(1)
         };
+        // READY(1): the loadout this player readies with goes to the host just ahead of the READY on
+        // the same ordered stream, so the host's battle table always has it (B3).
+        if msg_kind == vanilla_msg::READY && payload.len() >= 18 && payload[17] != 0 {
+            unsafe { planning::broadcast_local_loadout() };
+        }
         let wrapped = wrap_envelope(my_id, 0, payload);
         unsafe { guest_send_raw_to_host(&wrapped) };
     }
+}
+
+/// Host: vanilla is sending START_BATTLE (`sub_140363e80` sends it before it runs the battle start
+/// itself, 0x14036420f/0x140364225). Build the battle table (host's loadout now + each ready guest's
+/// loadout from its pre-READY announcement), keep it for the local start, and send table then
+/// START_BATTLE to each battle member only. Active guests who are not ready (joined after the others
+/// readied) sit this battle out as spectators on every machine (B3, B9).
+unsafe fn host_start_battle(start_wrapped: &[u8]) {
+    let (table, targets, spectators) = {
+        let mut st = state::lock();
+        st.battle_seq = st.battle_seq.wrapping_add(1);
+        let mut host_loadout = [0u8; LOADOUT_BYTES];
+        unsafe {
+            std::ptr::copy_nonoverlapping(game::ptr_at::<u8>(rva::LOCAL_LOADOUT), host_loadout.as_mut_ptr(), LOADOUT_BYTES);
+        }
+        st.peers[0].loadout = host_loadout;
+        st.peers[0].loadout_known = true;
+        let mut entries = vec![(0u8, host_loadout)];
+        let mut targets = Vec::new();
+        let mut spectators = Vec::new();
+        for p in &st.peers[1..] {
+            if !p.active {
+                continue;
+            }
+            if !p.ready {
+                spectators.push(p.player_id);
+                continue;
+            }
+            let l = if p.loadout_known {
+                p.loadout
+            } else {
+                // A guest that never announced a loadout (older mod): vanilla's own guest mirror.
+                mod_log!("WARN: no loadout announced by player {}; using the host's guest-loadout mirror.", p.player_id);
+                let mut m = [0u8; LOADOUT_BYTES];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(game::ptr_at::<u8>(rva::GUEST_LOADOUT_MIRROR), m.as_mut_ptr(), LOADOUT_BYTES);
+                }
+                m
+            };
+            entries.push((p.player_id, l));
+            targets.push(p.player_id);
+        }
+        let table = BattleTable { battle_seq: st.battle_seq, entries };
+        st.pending_table = Some(table.clone());
+        (table, targets, spectators)
+    };
+    mod_log!(
+        "Host starting battle #{}: members {:?}, spectators {:?}.",
+        table.battle_seq,
+        table.entries.iter().map(|e| e.0).collect::<Vec<_>>(),
+        spectators
+    );
+    let table_pkt = wrap_envelope(0, 0, &table.encode());
+    for pid in targets {
+        unsafe {
+            host_send_raw_to_peer(pid, &table_pkt);
+            host_send_raw_to_peer(pid, start_wrapped);
+        }
+    }
+}
+
+/// Host: guest `pid` is gone (TCP closed, Bye, left the Steam lobby). Every frame received from them
+/// was already relayed and dispatched, so their sealed tick is final: tell everyone, with that tick,
+/// so all machines keep their slot in the lockstep until exactly that point (B8).
+/// Returns the TCP socket to close, if this call took it.
+pub unsafe fn host_handle_departure(pid: u8, reason: &str) -> Option<usize> {
+    let idx = pid as usize;
+    if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
+        return None;
+    }
+    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
+    let (sock, kept) = {
+        let mut st = state::lock();
+        if !st.peers[idx].active {
+            return None;
+        }
+        let sock = st.peers[idx].tcp_socket;
+        (sock, st.mark_departed(pid, None, in_battle))
+    };
+    if let Some(fin) = kept {
+        unsafe { lockstep::on_member_departed(pid, fin) };
+    }
+    mod_log!("Host: guest slot {pid} {reason}.");
+    unsafe {
+        host_broadcast_raw(&wrap_envelope(0, 0, &encode_player_left(pid, kept)), None);
+        host_broadcast_roster();
+    }
+    if sock != 0 && sock != INVALID_SOCKET { Some(sock) } else { None }
 }
 
 /// Poll Steam lobby membership on Host so Players 2..N are discovered & accepted automatically.
@@ -358,19 +568,15 @@ unsafe fn host_poll_steam_lobby_members() {
         }
 
         // Detect members who left the Steam lobby.
-        let mut left_pids = Vec::new();
-        for p in &mut st.peers[1..] {
-            if p.active && p.steam_id != 0 && !members.contains(&p.steam_id) {
-                left_pids.push(p.player_id);
-                *p = state::PeerSlot::empty(p.player_id);
-            }
-        }
+        let left_pids: Vec<u8> = st.peers[1..]
+            .iter()
+            .filter(|p| p.active && p.steam_id != 0 && !members.contains(&p.steam_id))
+            .map(|p| p.player_id)
+            .collect();
         drop(st);
         for pid in left_pids {
-            mod_log!("Steam lobby member slot {pid} left.");
             unsafe {
-                host_broadcast_raw(&wrap_envelope(0, 0, &encode_player_left(pid)), None);
-                host_broadcast_roster();
+                let _ = host_handle_departure(pid, "left the Steam lobby");
             }
         }
     }
@@ -436,6 +642,7 @@ unsafe fn host_poll_tcp_accept() {
                 std::mem::size_of::<i32>() as i32,
             );
         }
+        set_keepalive(client as usize);
 
         let allocated = {
             let mut st = state::lock();
@@ -554,29 +761,43 @@ unsafe fn process_incoming_packet(
             }
             mod_msg::PLAYER_LOADOUT => {
                 if let Some((pid, bytes)) = decode_player_loadout(&payload) {
-                    if (pid as usize) < MAX_SUPPORTED_PLAYERS && bytes.len() == game::LOADOUT_BYTES {
+                    // A guest may only announce its own loadout (the host trusts the transport id).
+                    let pid = if is_host { sender_id } else { pid };
+                    if (pid as usize) < MAX_SUPPORTED_PLAYERS && bytes.len() == LOADOUT_BYTES {
                         let mut st = state::lock();
-                        st.peers[pid as usize].stock.loadout.copy_from_slice(bytes);
-                        st.peers[pid as usize].stock.initialized = true;
-                        mod_log!("Synced battle loadout for player {pid} ({} bytes)", bytes.len());
+                        st.peers[pid as usize].loadout.copy_from_slice(bytes);
+                        st.peers[pid as usize].loadout_known = true;
+                        mod_log!("Planning loadout from player {pid} recorded.");
                     }
-                    if is_host {
-                        let relay = wrap_envelope(sender_id, 0, &payload);
-                        unsafe { host_broadcast_raw(&relay, Some(sender_id)) };
+                }
+            }
+            mod_msg::BATTLE_TABLE => {
+                if !is_host {
+                    if let Some(t) = BattleTable::decode(&payload) {
+                        mod_log!(
+                            "Battle table #{} received: members {:?}.",
+                            t.battle_seq,
+                            t.entries.iter().map(|e| e.0).collect::<Vec<_>>()
+                        );
+                        state::lock().pending_table = Some(t);
+                    } else {
+                        mod_log!("WARN: malformed battle table ignored.");
                     }
                 }
             }
             mod_msg::PLAYER_LEFT => {
-                if let Some(pid) = decode_player_left(&payload) {
-                    mod_log!("Player {pid} left the session.");
-                    let display = {
+                if let Some((pid, final_sealed)) = decode_player_left(&payload) {
+                    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
+                    let (kept, display) = {
                         let mut st = state::lock();
-                        if (pid as usize) < MAX_SUPPORTED_PLAYERS {
-                            st.peers[pid as usize] = state::PeerSlot::empty(pid);
-                        }
+                        let kept = st.mark_departed(pid, final_sealed, in_battle);
                         let entries = st.build_roster();
-                        protocol::format_roster_display(st.my_player_id, &entries)
+                        (kept, protocol::format_roster_display(st.my_player_id, &entries))
                     };
+                    mod_log!("Player {pid} left the session (final sealed tick {final_sealed:?}).");
+                    if let Some(fin) = kept {
+                        unsafe { lockstep::on_member_departed(pid, fin) };
+                    }
                     if !display.is_empty() {
                         unsafe { ui::set_hud_peer_name(&display) };
                     }
@@ -587,10 +808,11 @@ unsafe fn process_incoming_packet(
         return None;
     }
 
-    // Host relays broadcast-worthy vanilla packets from one guest to all OTHER guests!
+    // Host relays broadcast-worthy vanilla packets from one guest to all OTHER guests
+    // (lockstep traffic only to battle members while a battle runs).
     if is_host && protocol::should_host_relay_to_other_guests(kind) {
         let relay = wrap_envelope(sender_id, 0, &payload);
-        unsafe { host_broadcast_raw(&relay, Some(sender_id)) };
+        unsafe { host_send_vanilla(kind, &relay, Some(sender_id)) };
     }
 
     // Host updates guest name from Hello and sends AssignSlot/Roster if not sent yet.
@@ -681,13 +903,15 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     unsafe { poll_config_hot_reload(is_host) };
     let mut to_dispatch: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut host_departures: Vec<(u8, i32)> = Vec::new();
 
     if is_host {
         if link_kind == 2 {
             // TCP Host: accept new guests + poll all active guest sockets.
             unsafe { host_poll_tcp_accept() };
 
-            let mut disconnected = Vec::new();
+            // A guest whose socket closed is handled only after its last frames were relayed and
+            // dispatched below, so PLAYER_LEFT carries its final sealed tick (B8).
             let raw_packets: Vec<(u8, Vec<u8>)> = {
                 let mut st = state::lock();
                 let mut pkts = Vec::new();
@@ -696,26 +920,16 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                         continue;
                     }
                     let ok_send = tcp_flush_only(p.tcp_socket, &mut p.tcp_send_buf);
-                    let (frames, alive) = tcp_poll_frames(p.tcp_socket, &mut p.tcp_recv_buf);
+                    let (frames, alive, err) = tcp_poll_frames(p.tcp_socket, &mut p.tcp_recv_buf);
                     for f in frames {
                         pkts.push((p.player_id, f));
                     }
                     if !ok_send || !alive {
-                        disconnected.push((p.player_id, p.tcp_socket));
-                        *p = state::PeerSlot::empty(p.player_id);
+                        host_departures.push((p.player_id, err));
                     }
                 }
                 pkts
             };
-
-            for (pid, sock) in disconnected {
-                mod_log!("Host TCP guest slot {pid} disconnected.");
-                unsafe {
-                    let _ = closesocket(sock as SOCKET);
-                    host_broadcast_raw(&wrap_envelope(0, 0, &encode_player_left(pid)), None);
-                    host_broadcast_roster();
-                }
-            }
 
             for (pid, pkt) in raw_packets {
                 if let Some(item) = unsafe { process_incoming_packet(true, pid, pkt) } {
@@ -746,7 +960,10 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
         let link_state = unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) };
         if link_kind == 2 && link_state == 2 {
             let sock = unsafe { *game::ptr_at::<usize>(rva::LINK_TCP_PEER) };
-            let (frames, alive) = {
+            if GUEST_KEEPALIVE_SOCK.swap(sock, Ordering::Relaxed) != sock {
+                set_keepalive(sock);
+            }
+            let (frames, alive, recv_err) = {
                 let mut st = state::lock();
                 // Drain any bytes vanilla queued in LINK_TCP_SEND_BUF before our hooks finished installing (e.g. CLI --coop-join Hello).
                 let van_send = unsafe { &mut *game::ptr_at::<game::OdinDynArray<u8>>(rva::LINK_TCP_SEND_BUF) };
@@ -756,12 +973,14 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
                     van_send.len = 0;
                 }
                 let ok_send = tcp_flush_only(sock, &mut st.peers[0].tcp_send_buf);
-                let (frames, ok_recv) = tcp_poll_frames(sock, &mut st.peers[0].tcp_recv_buf);
-                (frames, ok_send && ok_recv)
+                let (frames, ok_recv, recv_err) = tcp_poll_frames(sock, &mut st.peers[0].tcp_recv_buf);
+                (frames, ok_send && ok_recv, recv_err)
             };
             if !alive {
-                let err = unsafe { WSAGetLastError() };
-                if err == WSAECONNRESET || err == 0 {
+                let err = if recv_err != 0 { recv_err } else { unsafe { WSAGetLastError() } };
+                // Clean close, reset, or a keepalive timeout on a silent drop: the host is gone.
+                if matches!(err, 0 | WSAECONNRESET | WSAECONNABORTED | WSAETIMEDOUT | WSAENETRESET) {
+                    mod_log!("Guest: connection to host lost (socket error {err}).");
                     unsafe {
                         *game::ptr_at::<u8>(rva::LINK_STATE) = 3;
                     }
@@ -791,6 +1010,20 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
             unsafe {
                 planning::dispatch_vanilla_msg(sender_id, &mut payload, ctx);
             }
+        }
+    }
+
+    // Host: guests whose TCP connection ended, now that their last frames went through.
+    for (pid, err) in host_departures {
+        let reason = format!("disconnected (socket error {err})");
+        if let Some(sock) = unsafe { host_handle_departure(pid, &reason) } {
+            unsafe { close_socket(sock) };
+        }
+    }
+    if is_host {
+        let dirty = std::mem::replace(&mut state::lock().roster_dirty, false);
+        if dirty {
+            unsafe { host_broadcast_roster() };
         }
     }
 

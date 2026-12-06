@@ -1,15 +1,17 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::config::{ModConfig, MAX_SUPPORTED_PLAYERS};
-use crate::game::PlayerStockSnapshot;
-use crate::protocol::RosterEntry;
+use crate::game::{PlayerStockSnapshot, LOADOUT_BYTES};
+use crate::hashbook::HashBook;
+use crate::protocol::{BattleTable, RosterEntry};
 
 #[derive(Debug, Clone)]
 pub struct PeerSlot {
     pub player_id: u8,
+    /// Connected (network-level). A player who left mid-battle is inactive but may still be a
+    /// battle member until the battle ends (see `left_final`).
     pub active: bool,
     pub is_modded: bool,
     pub name: String,
@@ -19,6 +21,8 @@ pub struct PeerSlot {
     pub tcp_send_buf: Vec<u8>,
     pub ready: bool,
     pub sealed_tick: i64,
+    /// Latest "current tick" this player reported in a SEAL (bytes 9..17), for the speed governor.
+    pub them_at: i64,
     pub expected_seq: i32,
     pub menu_paused: bool,
     pub menu_unpaused_tick: i64,
@@ -26,11 +30,19 @@ pub struct PeerSlot {
     pub cursor_active: bool,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    /// Battle stock (loadout + cooldowns) of a *remote* player; set only from the battle table at
+    /// battle start, then changed only by that player's own commands and cooldown ticks.
     pub stock: PlayerStockSnapshot,
+    /// Latest planning loadout announced by this player (PLAYER_LOADOUT, sent before every READY).
+    pub loadout: [u8; LOADOUT_BYTES],
+    pub loadout_known: bool,
     pub sent_initial_sync: bool,
-    /// True if this peer connected while a battle was already running; excluded from current battle lockstep
-    /// until the next battle/retry starts so mid-battle joins never stall active players.
-    pub joined_mid_battle: bool,
+    /// In the current battle's lockstep (listed in the battle table). Players who join during a
+    /// battle are spectators until the next battle on every machine.
+    pub battle_member: bool,
+    /// Set when a battle member left mid-battle: the last tick they sealed. Their slot keeps its
+    /// stock and stays in the lockstep minimum until every machine has their seals up to this tick.
+    pub left_final: Option<i64>,
 }
 
 impl PeerSlot {
@@ -46,6 +58,7 @@ impl PeerSlot {
             tcp_send_buf: Vec::new(),
             ready: false,
             sealed_tick: -1,
+            them_at: -1,
             expected_seq: 0,
             menu_paused: false,
             menu_unpaused_tick: -1,
@@ -54,9 +67,22 @@ impl PeerSlot {
             cursor_x: 0.0,
             cursor_y: 0.0,
             stock: PlayerStockSnapshot::default(),
+            loadout: [0u8; LOADOUT_BYTES],
+            loadout_known: false,
             sent_initial_sync: false,
-            joined_mid_battle: false,
+            battle_member: false,
+            left_final: None,
         }
+    }
+
+    /// A member who left mid-battle and whose final seals have all arrived: no longer limits anyone.
+    pub fn finished_leaving(&self) -> bool {
+        matches!(self.left_final, Some(f) if self.sealed_tick >= f)
+    }
+
+    /// Kept only so the current battle stays deterministic; must not be reused for a new player.
+    pub fn is_battle_ghost(&self) -> bool {
+        !self.active && self.battle_member && self.left_final.is_some()
     }
 }
 
@@ -100,8 +126,22 @@ pub struct ModState {
     pub active_swapped_player: Option<u8>,
     pub in_tick_cooldowns_swap: bool,
 
-    /// Map of `(tick, player_id) -> state_hash` for multi-player desync verification.
-    pub remote_hashes: HashMap<(i64, u8), u64>,
+    /// Battle table received (guest) or built (host) for the next battle start; consumed at the start.
+    pub pending_table: Option<BattleTable>,
+    /// Host: serial of the last battle table sent.
+    pub battle_seq: u32,
+    /// True from the battle-start stock setup until vanilla's lockstep reset in the same start path.
+    pub battle_start_in_progress: bool,
+    /// True while a battle set up from a table (or the fallback) is running on this machine.
+    pub battle_active: bool,
+    /// Remote player whose hashes are also fed to vanilla's single-partner checker.
+    pub hash_primary: Option<u8>,
+    /// Per-tick hash cross-check against every remote battle member.
+    pub hash_book: HashBook,
+    /// Players already reported as desynced this battle (bit per player id).
+    pub desync_reported: u8,
+    /// Host: roster changed inside a game hook; broadcast it on the next network poll.
+    pub roster_dirty: bool,
 
     /// Persistent UTF-8 buffer for formatted HUD roster string (`Ryla, Alex (3P)`),
     /// paired with saved original `peer_name` Odin slice so `coop_leave` frees Odin's own memory cleanly.
@@ -133,7 +173,14 @@ impl ModState {
             send_target_override: None,
             active_swapped_player: None,
             in_tick_cooldowns_swap: false,
-            remote_hashes: HashMap::new(),
+            pending_table: None,
+            battle_seq: 0,
+            battle_start_in_progress: false,
+            battle_active: false,
+            hash_primary: None,
+            hash_book: HashBook::default(),
+            desync_reported: 0,
+            roster_dirty: false,
             roster_display_buf: Vec::new(),
             saved_vanilla_peer_name: None,
         }
@@ -155,26 +202,81 @@ impl ModState {
         self.send_target_override = None;
         self.active_swapped_player = None;
         self.in_tick_cooldowns_swap = false;
-        self.remote_hashes.clear();
+        self.pending_table = None;
+        self.battle_start_in_progress = false;
+        self.battle_active = false;
+        self.hash_primary = None;
+        self.hash_book.clear();
+        self.desync_reported = 0;
+        self.roster_dirty = false;
     }
 
-    pub fn reset_battle(&mut self) {
+    /// Mirror of vanilla's lockstep reset (`sub_1400685e0`), run on every machine right after it.
+    ///
+    /// `starting` = the reset inside the battle-start path (after the battle table was applied):
+    /// keep the new battle membership. Otherwise (battle end, leave): the battle is over, so drop
+    /// membership and any slots kept only for a player who left mid-battle.
+    pub fn reset_battle(&mut self, starting: bool) {
         for p in &mut self.peers {
             p.sealed_tick = -1;
+            p.them_at = -1;
             p.expected_seq = 0;
             p.menu_paused = false;
             p.menu_unpaused_tick = -1;
-            p.joined_mid_battle = false;
+            if !starting {
+                if p.is_battle_ghost() {
+                    let id = p.player_id;
+                    *p = PeerSlot::empty(id);
+                }
+                p.battle_member = false;
+                p.left_final = None;
+            }
+        }
+        if !starting {
+            self.battle_active = false;
+            self.hash_primary = None;
         }
         self.active_swapped_player = None;
         self.in_tick_cooldowns_swap = false;
-        self.remote_hashes.clear();
+        self.hash_book.clear();
+        self.desync_reported = 0;
+    }
+
+    /// Clear every READY flag (vanilla clears its own at battle start, stage reset and retry).
+    /// Returns whether anything changed.
+    pub fn clear_ready_all(&mut self) -> bool {
+        let mut changed = false;
+        for p in &mut self.peers {
+            if p.ready {
+                p.ready = false;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Total active player count (including local player), at least 2 when in active co-op.
     pub fn active_player_count(&self) -> usize {
         let count = self.peers.iter().filter(|p| p.active).count();
         count.max(2)
+    }
+
+    /// Battle members in player-id order.
+    pub fn battle_members(&self) -> Vec<u8> {
+        self.peers.iter().filter(|p| p.battle_member).map(|p| p.player_id).collect()
+    }
+
+    /// Battle members other than this machine's player that still run cooldown ticks and commands.
+    pub fn remote_members(&self) -> ([u8; MAX_SUPPORTED_PLAYERS], usize) {
+        let mut out = [0u8; MAX_SUPPORTED_PLAYERS];
+        let mut n = 0;
+        for p in &self.peers {
+            if p.battle_member && p.player_id != self.my_player_id {
+                out[n] = p.player_id;
+                n += 1;
+            }
+        }
+        (out, n)
     }
 
     /// Find existing slot by SteamID, or allocate the lowest free guest slot `1..max_players`.
@@ -186,7 +288,7 @@ impl ModState {
             }
         }
         for i in 1..limit {
-            if !self.peers[i].active {
+            if !self.peers[i].active && !self.peers[i].is_battle_ghost() {
                 self.peers[i] = PeerSlot::empty(i as u8);
                 self.peers[i].active = true;
                 self.peers[i].steam_id = steam_id;
@@ -200,7 +302,7 @@ impl ModState {
     pub fn alloc_tcp_guest(&mut self, sock: usize) -> Option<u8> {
         let limit = self.session_config.max_players.min(MAX_SUPPORTED_PLAYERS);
         for i in 1..limit {
-            if !self.peers[i].active {
+            if !self.peers[i].active && !self.peers[i].is_battle_ghost() {
                 self.peers[i] = PeerSlot::empty(i as u8);
                 self.peers[i].active = true;
                 self.peers[i].tcp_socket = sock;
@@ -208,6 +310,34 @@ impl ModState {
             }
         }
         None
+    }
+
+    /// A player left. During a battle a member's slot is kept (stock, seals) until the battle ends,
+    /// so every machine treats the leave at the same lockstep point; otherwise the slot is emptied.
+    /// `final_sealed` = the host's last seal tick from them (None = use what this machine has).
+    /// Returns the final tick used when the slot was kept.
+    pub fn mark_departed(&mut self, pid: u8, final_sealed: Option<i64>, in_battle: bool) -> Option<i64> {
+        let idx = pid as usize;
+        if idx >= MAX_SUPPORTED_PLAYERS {
+            return None;
+        }
+        let keep = in_battle && self.battle_active && self.peers[idx].battle_member;
+        if !keep {
+            self.peers[idx] = PeerSlot::empty(pid);
+            return None;
+        }
+        let p = &mut self.peers[idx];
+        let fin = final_sealed.unwrap_or(p.sealed_tick);
+        p.left_final = Some(fin);
+        p.active = false;
+        p.ready = false;
+        p.menu_paused = false;
+        p.tcp_socket = 0;
+        p.steam_id = 0;
+        p.tcp_recv_buf.clear();
+        p.tcp_send_buf.clear();
+        p.cursor_active = false;
+        Some(fin)
     }
 
     /// Build roster list for `ROSTER_UPDATE`.
@@ -231,19 +361,23 @@ impl ModState {
             .collect()
     }
 
-    /// Minimum `sealed_tick` across all active *remote* peers participating in the current battle.
-    pub fn min_remote_sealed_tick(&self) -> i64 {
-        let mut min_t = i64::MAX;
-        let mut any = false;
-        for p in &self.peers {
-            if p.active && !p.joined_mid_battle && p.player_id != self.my_player_id {
-                any = true;
-                if p.sealed_tick < min_t {
-                    min_t = p.sealed_tick;
-                }
-            }
-        }
-        if any { min_t } else { -1 }
+    /// Minimum `sealed_tick` across the remote battle members that still limit this machine.
+    /// `None` = nobody limits it (every other member left and all their seals arrived).
+    pub fn min_remote_sealed_tick(&self) -> Option<i64> {
+        self.peers
+            .iter()
+            .filter(|p| p.battle_member && p.player_id != self.my_player_id && !p.finished_leaving())
+            .map(|p| p.sealed_tick)
+            .min()
+    }
+
+    /// Slowest remote member's reported current tick (for vanilla's catch-up speed, `sub_140427b80`).
+    pub fn min_remote_them_at(&self) -> Option<i64> {
+        self.peers
+            .iter()
+            .filter(|p| p.battle_member && p.player_id != self.my_player_id && p.left_final.is_none())
+            .map(|p| p.them_at)
+            .min()
     }
 
     /// Check if ALL active guests (slots `1..N-1`) are ready.
@@ -273,4 +407,77 @@ pub fn lock() -> std::sync::MutexGuard<'static, ModState> {
         .expect("ModState not initialized")
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(my_id: u8, members: &[u8]) -> ModState {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.my_player_id = my_id;
+        st.battle_active = true;
+        for &m in members {
+            st.peers[m as usize].active = true;
+            st.peers[m as usize].battle_member = true;
+        }
+        st
+    }
+
+    #[test]
+    fn min_sealed_over_members_only() {
+        let mut st = state(1, &[0, 1, 2]);
+        st.peers[0].sealed_tick = 40;
+        st.peers[1].sealed_tick = 5; // local, ignored
+        st.peers[2].sealed_tick = 30;
+        st.peers[3].active = true; // joined mid-battle: spectator, ignored
+        st.peers[3].sealed_tick = -1;
+        assert_eq!(st.min_remote_sealed_tick(), Some(30));
+    }
+
+    #[test]
+    fn leaver_limits_until_final_seal_then_drops_out() {
+        let mut st = state(0, &[0, 1, 2]);
+        st.peers[1].sealed_tick = 50;
+        st.peers[2].sealed_tick = 20;
+        assert_eq!(st.mark_departed(2, Some(26), true), Some(26));
+        assert!(!st.peers[2].active && st.peers[2].battle_member);
+        assert_eq!(st.min_remote_sealed_tick(), Some(20)); // still waiting for seals up to 26
+        st.peers[2].sealed_tick = 26;
+        assert_eq!(st.min_remote_sealed_tick(), Some(50));
+        assert_eq!(st.alloc_tcp_guest(99), Some(3)); // the kept slot is not reused mid-battle
+        st.reset_battle(false); // battle end
+        assert!(!st.peers[2].battle_member && st.peers[2].left_final.is_none());
+        assert_eq!(st.alloc_tcp_guest(100), Some(2));
+    }
+
+    #[test]
+    fn everyone_else_left_means_no_limit() {
+        let mut st = state(0, &[0, 1]);
+        st.peers[1].sealed_tick = 12;
+        st.mark_departed(1, Some(12), true);
+        assert_eq!(st.min_remote_sealed_tick(), None);
+    }
+
+    #[test]
+    fn leave_outside_battle_empties_slot() {
+        let mut st = state(0, &[0, 1]);
+        st.battle_active = false;
+        assert_eq!(st.mark_departed(1, Some(3), false), None);
+        assert!(!st.peers[1].battle_member);
+    }
+
+    #[test]
+    fn start_reset_keeps_members_and_clears_counters() {
+        let mut st = state(2, &[0, 1, 2]);
+        st.peers[1].sealed_tick = 900;
+        st.peers[1].expected_seq = 77;
+        st.peers[1].ready = true;
+        st.reset_battle(true);
+        assert_eq!(st.peers[1].sealed_tick, -1);
+        assert_eq!(st.peers[1].expected_seq, 0);
+        assert!(st.peers[1].battle_member);
+        assert!(st.clear_ready_all());
+        assert!(!st.clear_ready_all());
+    }
 }

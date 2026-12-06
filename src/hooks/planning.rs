@@ -8,27 +8,31 @@ use minhook::MinHook;
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
 use crate::game::{self, rva, OdinSlice, PlayerStockSnapshot};
-use crate::hooks::transport;
+use crate::hooks::{lockstep, transport};
 use crate::mod_log;
-use crate::protocol::{encode_player_left, encode_player_loadout, vanilla_msg, wrap_envelope};
+use crate::protocol::{encode_player_loadout, vanilla_msg, wrap_envelope};
 use crate::state;
 
 type FnCalcStageMoney = unsafe extern "C" fn(f32, f32, *mut c_void) -> f32;
 type FnCoopHandleMsg = unsafe extern "C" fn(*const OdinSlice<u8>, *mut c_void);
+type FnStageReset = unsafe extern "C" fn(*mut c_void);
 
 static ORIG_CALC_STAGE_MONEY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_COOP_HANDLE_MSG: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STAGE_RESET: AtomicUsize = AtomicUsize::new(0);
 
-/// Broadcast our local battle loadout (`0x98` bytes at `0x723510`) to all peers
-/// so every player's battle stock (`PlayerStock[0..N-1]`) stays in sync.
+/// Announce our current planning loadout (`0x98` bytes at `0x723510`). Guests send it right before
+/// every READY (see `transport::detour_link_send`), so the host's battle table always holds the
+/// loadout each guest readied with (B3). Battle stocks are never set from this message.
 pub unsafe fn broadcast_local_loadout() {
     let local = unsafe { PlayerStockSnapshot::capture_local() };
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
     let my_id = {
         let mut st = state::lock();
-        let id = if is_host { 0 } else { st.my_player_id.max(1) };
+        let id = lockstep::local_player_id(&st);
         if (id as usize) < MAX_SUPPORTED_PLAYERS {
-            st.peers[id as usize].stock = local;
+            st.peers[id as usize].loadout = local.loadout;
+            st.peers[id as usize].loadout_known = true;
         }
         id
     };
@@ -111,16 +115,11 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
                     mod_log!(
                         "Host received Ready={ready_flag} from player {sender_id} (all_guests_ready={all_ready})"
                     );
-                    unsafe {
-                        broadcast_local_loadout();
-                        transport::host_broadcast_roster();
-                    }
+                    unsafe { transport::host_broadcast_roster() };
                     if ready_flag && !all_ready {
-                        // Still waiting on other guests to press READY — do not trip vanilla's `peer_ready = 1` yet!
+                        // Still waiting on other guests to press READY: do not trip vanilla's `peer_ready = 1` yet!
                         return;
                     }
-                } else if ready_flag {
-                    unsafe { broadcast_local_loadout() };
                 }
             }
         }
@@ -128,56 +127,61 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
         vanilla_msg::SEAL => {
             if payload.len() >= 17 {
                 let tick = i64::from_le_bytes(payload[1..9].try_into().unwrap());
-                let min_sealed = {
+                let them_at = i64::from_le_bytes(payload[9..17].try_into().unwrap());
+                let (min_sealed, min_them) = {
                     let mut st = state::lock();
                     if (sender_id as usize) < MAX_SUPPORTED_PLAYERS {
                         let p = &mut st.peers[sender_id as usize];
                         if tick > p.sealed_tick {
                             p.sealed_tick = tick;
                         }
+                        if them_at > p.them_at {
+                            p.them_at = them_at;
+                        }
                     }
-                    st.min_remote_sealed_tick()
+                    (st.min_remote_sealed_tick(), st.min_remote_them_at())
                 };
-                // Feed the minimum remote sealed tick across all peers into vanilla so `dat_140733ec8` stays accurate!
-                if min_sealed >= 0 {
-                    payload[1..9].copy_from_slice(&min_sealed.to_le_bytes());
-                } else {
-                    return;
+                // Feed the minimum over all remote battle members into vanilla (it keeps a running max of
+                // both fields: 0x733ec8 sealed, 0x733ed0 remote tick for the catch-up speed sub_140427b80).
+                match min_sealed {
+                    Some(m) if m >= 0 => payload[1..9].copy_from_slice(&m.to_le_bytes()),
+                    _ => return,
+                }
+                if let Some(t) = min_them {
+                    payload[9..17].copy_from_slice(&t.to_le_bytes());
                 }
             }
         }
 
         vanilla_msg::BYE => {
             if is_host {
+                // Every frame from this guest before the BYE was relayed and dispatched already, so
+                // its sealed tick is final (B8).
+                let close_sock = unsafe { transport::host_handle_departure(sender_id, "sent Bye") };
                 let remaining = {
-                    let mut st = state::lock();
-                    if (sender_id as usize) < MAX_SUPPORTED_PLAYERS {
-                        st.peers[sender_id as usize] = state::PeerSlot::empty(sender_id);
-                    }
+                    let st = state::lock();
                     st.peers[1..].iter().filter(|p| p.active).count()
                 };
+                if let Some(sock) = close_sock {
+                    unsafe { transport::close_socket(sock) };
+                }
                 mod_log!("Host received Bye from player {sender_id}; {remaining} guest(s) still connected.");
                 if remaining > 0 {
                     // Keep the session alive for the remaining players!
-                    unsafe {
-                        transport::host_broadcast_raw(
-                            &wrap_envelope(0, 0, &encode_player_left(sender_id)),
-                            None,
-                        );
-                        transport::host_broadcast_roster();
-                    }
                     return;
                 }
             }
         }
 
         vanilla_msg::START_BATTLE => {
-            {
-                let mut st = state::lock();
-                st.reset_battle();
+            mod_log!("Battle starting (START_BATTLE received).");
+        }
+
+        vanilla_msg::RETRY_OR_CONTINUE => {
+            let mut st = state::lock();
+            if st.clear_ready_all() && is_host {
+                st.roster_dirty = true;
             }
-            unsafe { broadcast_local_loadout() };
-            mod_log!("Battle starting — multi-player lockstep counters reset and loadout synced.");
         }
 
         vanilla_msg::CURSOR => {
@@ -207,12 +211,27 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
                             p.menu_unpaused_tick = tick;
                         }
                     }
-                    let my_id = st.my_player_id;
+                    let my_id = lockstep::local_player_id(&st);
                     st.peers
                         .iter()
                         .any(|p| p.active && p.player_id != my_id && p.menu_paused)
                 };
                 if any_remote_paused {
+                    // Vanilla keeps one shared slot for "the remote side" (1 - COOP_SIDE, B6). Another
+                    // remote player is still in the menu, so keep the freeze, but still raise the slot's
+                    // unpause tick (what vanilla's MENU_OFF does at 0x14033e87f): this player's own pause
+                    // command, if not yet run, must not freeze anyone after they closed the menu.
+                    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
+                    if in_battle {
+                        let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) } as usize;
+                        let slot = if side == 0 { 1 } else { 0 };
+                        unsafe {
+                            let unp = game::ptr_at::<i64>(rva::COOP_MENU_UNPAUSED + slot * 8);
+                            if *unp < tick {
+                                *unp = tick;
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -273,7 +292,23 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
     }
 }
 
-/// Detour for `sub_14033e2e0` (`coop_handle_msg`) — catches any direct/loopback invocations.
+/// Detour for `sub_140398670` (co-op planning/stage reset): vanilla clears both of its ready bytes
+/// here (0x140398685); clear the per-guest READY flags too, so a READY from an earlier round never
+/// starts the next battle (T2-07).
+unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
+    let orig: FnStageReset = unsafe { std::mem::transmute(ORIG_STAGE_RESET.load(Ordering::Relaxed)) };
+    unsafe { orig(ctx) };
+    let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
+    let mut st = state::lock();
+    if st.clear_ready_all() {
+        if is_host {
+            st.roster_dirty = true;
+        }
+        mod_log!("Stage reset: READY flags cleared.");
+    }
+}
+
+/// Detour for `sub_14033e2e0` (`coop_handle_msg`): catches any direct/loopback invocations.
 unsafe extern "C" fn detour_coop_handle_msg(slice: *const OdinSlice<u8>, ctx: *mut c_void) {
     let orig_addr = ORIG_COOP_HANDLE_MSG.load(Ordering::Acquire);
     if orig_addr == 0 {
@@ -302,5 +337,12 @@ pub unsafe fn install() -> Result<usize, String> {
     };
     ORIG_COOP_HANDLE_MSG.store(orig_msg as usize, Ordering::SeqCst);
 
-    Ok(2)
+    let t_reset = unsafe { game::ptr_at::<c_void>(rva::FN_STAGE_RESET) };
+    let orig_reset = unsafe {
+        MinHook::create_hook(t_reset, detour_stage_reset as *mut c_void)
+            .map_err(|e| format!("stage_reset hook: {e:?}"))?
+    };
+    ORIG_STAGE_RESET.store(orig_reset as usize, Ordering::SeqCst);
+
+    Ok(3)
 }
