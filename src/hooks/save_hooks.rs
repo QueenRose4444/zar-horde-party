@@ -29,7 +29,7 @@ use crate::game::{self, rva};
 use crate::hooks::{lockstep, plan_host, planning, steam_lobby, transport};
 use crate::mod_log;
 use crate::paths;
-use crate::plan::{self, GROUP, ORPHAN};
+use crate::plan::{self, GROUP};
 use crate::protocol::{self, wrap_envelope, CashReport};
 use crate::state::{self, ModState};
 
@@ -347,24 +347,26 @@ unsafe extern "C" fn detour_coop_snapshot(mode: u8, ctx: *mut c_void) -> usize {
         _ => rva::PARTNER_CARRY_SET,
     };
     // D-24: temporarily include any host-upgraded/moved away builds tracked in `st.owners` that
-    // vanilla dropped from `OWNED_LINES` — ONLY lines on `LAST_BOARD` now (none if empty).
-    let extra_owned: Vec<String> = {
+    // vanilla dropped from `OWNED_LINES` (live `LAST_BOARD` lines in planning, or `board_tracked`
+    // lines at mode-0/mode-1/mid-battle saves where battle start cleared `LAST_BOARD`).
+    let (owned_now, board_live, extra_owned) = {
         let owned_now = unsafe { game::read_string_list(rva::OWNED_LINES) };
         let board_live = plan::board_lines_of_text(&unsafe { read_last_board_str() });
         let st = state::lock();
-        st.owners.snapshot_extra_owned(&owned_now, &board_live)
+        let extra = st.owners.snapshot_extra_owned(&owned_now, &board_live);
+        (owned_now, board_live, extra)
     };
     let saved = unsafe { rd::<u8>(gate) };
     unsafe { wr::<u8>(gate, 1) };
     let r = unsafe { plan_host::with_extra_owned_lines(&extra_owned, || orig(mode, ctx)) };
     unsafe { wr::<u8>(gate, saved) };
-    unsafe { record_snapshot(mode, phase, &extra_owned) };
+    unsafe { record_snapshot(mode, phase, &owned_now, &board_live) };
     r
 }
 
 /// After vanilla's snapshot: the team's money into the vanilla fields, and the per-slot record
 /// for Hook B.
-unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
+unsafe fn record_snapshot(mode: u8, phase: i64, owned_now: &[String], board_live: &[String]) {
     let kind = if mode == 2 && unsafe { rd::<u8>(rva::PROG_RESUME_BOARD) } != 0 { ResumeKind::Board } else { ResumeKind::Start };
     let stem = paths::progress_stem(&unsafe { game::progress_key() });
     // P keeps the stage 0-based; the file (and the record, once Hook B reads it) counts from 1.
@@ -372,17 +374,10 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
     let host_cash = f64::from(unsafe { rd::<f32>(rva::PROG_COOP_HOST_CASH) });
     let host_carry = f64::from(unsafe { rd::<f32>(rva::PROG_RESUME_MONEY) });
     let vanilla_board_money = f64::from(unsafe { rd::<f32>(rva::PROG_BOARD_MONEY) });
-    let mut owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    for l in extra_owned {
-        if !owned.contains(l) {
-            owned.push(l.clone());
-        }
-    }
-    let board_live = plan::board_lines_of_text(&unsafe { read_last_board_str() });
     let sid = my_sid();
     let t = if mode == 2 { raw_terms() } else { terms() };
     let mut warns = Vec::new();
-    let (book, fair, n, cfg_snap) = {
+    let (book, fair, n, cfg_snap, guest_build_total) = {
         let mut st = state::lock();
         ensure_session(&mut st, sid, None);
         let n = st.money_n.unwrap_or_else(|| st.active_player_count()) as u32;
@@ -416,9 +411,20 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
                 _ => j.id.into_iter().collect(),
             }
         };
-        // F17: intersect saved lines with live board/owned lines so leaked lines from a prior
-        // stage are never written into the sidecar.
-        let is_live_line = |l: &String| owned.contains(l) || board_live.contains(l);
+        let active_guests: Vec<u8> = guests
+            .iter()
+            .copied()
+            .filter(|&g| !st.has_pending_save_join(g) && session.slot_of(g).is_some())
+            .collect();
+        let parked_slots: Vec<u8> = session.parked.keys().copied().collect();
+        let snap_lines = coop_save::partition_snapshot_lines(
+            &st.owners,
+            owned_now,
+            board_live,
+            &active_guests,
+            &parked_slots,
+        );
+        let guest_build_total = snap_lines.total_guest_builds();
         let mut slots = Vec::new();
         let hj = host_joiner(&st, sid);
         slots.push(LiveSlot {
@@ -431,10 +437,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
             granted: kind == ResumeKind::Board,
             lines: Vec::new(),
         });
-        for &g in &guests {
-            if st.has_pending_save_join(g) {
-                continue;
-            }
+        for &g in &active_guests {
             let Some(slot) = session.slot_of(g) else { continue };
             let member = st.peers[g as usize % MAX_SUPPORTED_PLAYERS].battle_member;
             // Mode 0 (results CONTINUE) runs after `sub_14035b7d0` already incremented CAMPAIGN_STAGE,
@@ -456,7 +459,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
                 warns.push(format!("WARN: player {g}'s money is not known at this save; recorded as 0."));
             }
             let j = guest_joiner(&st, g, steam, false);
-            let lines: Vec<String> = st.owners.lines_of(g).into_iter().filter(|l| is_live_line(l)).collect();
+            let lines = snap_lines.active.get(&g).cloned().unwrap_or_default();
             slots.push(LiveSlot {
                 slot,
                 ids: ids_of(slot, &j),
@@ -481,12 +484,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
                 }
                 _ => 0.0,
             };
-            let lines: Vec<String> = st
-                .owners
-                .lines_of(plan::parked_owner(slot))
-                .into_iter()
-                .filter(|l| is_live_line(l))
-                .collect();
+            let lines = snap_lines.parked.get(&slot).cloned().unwrap_or_default();
             slots.push(LiveSlot {
                 slot,
                 ids: rec.map(|r| r.ids.clone()).unwrap_or_default(),
@@ -498,10 +496,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
                 lines,
             });
         }
-        let mut group: Vec<String> = st.owners.lines_of(GROUP).into_iter().filter(|l| is_live_line(l)).collect();
-        group.extend(st.owners.lines_of(ORPHAN).into_iter().filter(|l| is_live_line(l)));
-        group.extend(owned.iter().filter(|l| st.owners.get(l).is_none()).cloned());
-        let book = coop_save::build_save_book(&stem, stage, kind, n, slots, group, now_secs());
+        let book = coop_save::build_save_book(&stem, stage, kind, n, slots, snap_lines.group, now_secs());
         // F1 + missed item (c) + F21: mode 0 is the results-screen CONTINUE stage advance. Clear
         // previous-stage carry/restore/start_cash right AFTER reading them for this save, and
         // record the already-incremented `CAMPAIGN_STAGE` so `on_stage_advance_check` does not
@@ -510,7 +505,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
             clear_for_stage_advance(&mut st);
             LAST_STAGE.store(unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) }, Ordering::SeqCst);
         }
-        (book, fair, n, cfg_snap)
+        (book, fair, n, cfg_snap, guest_build_total)
     };
     for w in warns {
         mod_log!("{w}");
@@ -549,7 +544,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
         f.carry,
         unsafe { rd::<f32>(rva::PROG_COOP_GMONEY) },
         unsafe { rd::<f32>(rva::PROG_COOP_HOST_CASH) },
-        owned.len(),
+        guest_build_total,
         unsafe { rd::<f32>(rva::PROG_BOARD_MONEY) },
         unsafe { rd::<f32>(rva::PROG_RESUME_MONEY) },
         book.total_cash_and_carry()
@@ -1341,9 +1336,11 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
         st.colors_dirty = true;
         st.away_names_sent = None;
     }
-    // F8: resend Plans to every guest whenever build ownership changed, and refresh partner index (D-24).
+    // F8: resend Plans to every guest whenever build ownership changed, sync real OWNED_LINES
+    // (B2b), and refresh partner index (D-24).
     if owners_changed {
         unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+        plan_host::mark_owned_lines_dirty();
         plan_host::mark_partner_index_dirty();
     }
     for l in log {
@@ -1439,9 +1436,23 @@ pub unsafe fn on_battle_start(members: &[u8]) {
 
 /// Host: a CASH_REPORT from guest `pid`.
 pub fn on_cash_report(pid: u8, r: CashReport) {
-    let mut st = state::lock();
-    if let Some(p) = st.peers.get_mut(pid as usize) {
-        p.cash_report = Some((r, transport::now_ms()));
+    let recorded = {
+        let mut st = state::lock();
+        if let Some(p) = st.peers.get_mut(pid as usize) {
+            p.cash_report = Some((r, transport::now_ms()));
+            true
+        } else {
+            false
+        }
+    };
+    if recorded && crate::logger::verbose() {
+        mod_log!(
+            "CASH_REPORT <- player {pid}: stage {}, money {:.2} (battle_start {:.2}, carry {:.2}).",
+            r.stage,
+            r.money,
+            r.battle_start,
+            r.carry
+        );
     }
 }
 
@@ -1512,6 +1523,15 @@ pub unsafe fn guest_cash_report_tick() {
     };
     let pkt = wrap_envelope(my_id, 0, &protocol::encode_cash_report(&r));
     unsafe { transport::guest_send_raw_to_host(&pkt) };
+    if crate::logger::verbose() {
+        mod_log!(
+            "CASH_REPORT -> host: stage {}, money {:.2} (battle_start {:.2}, carry {:.2}).",
+            r.stage,
+            r.money,
+            r.battle_start,
+            r.carry
+        );
+    }
 }
 
 /// Guest: the host moved this player's planning cash (its save slot changed hands).

@@ -894,6 +894,76 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
 
 // ---------------------------------------------------------------- save
 
+/// Partitioned guest-side build lines for a co-op save snapshot (`detour_coop_snapshot` +
+/// `record_snapshot`).
+///
+/// Build-line invariant: as multisets,
+/// `active.values().flatten() + parked.values().flatten() + group == owned_now + extra_owned`.
+/// Every live line that vanilla writes into `.progress`'s `coop_guest` block lands in its owner's
+/// slot (or `group` if shared/unassigned), so no build can fall out of every slot — including at
+/// stage-start (mode 0) saves when `LAST_BOARD` was cleared by battle start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotLines {
+    /// Non-host lines missing from `owned_now` that must be presented to vanilla's
+    /// `sub_1403c5880` via `with_extra_owned_lines` so `.progress` includes them too.
+    pub extra_owned: Vec<String>,
+    /// Per active guest session `pid` -> sorted build lines.
+    pub active: BTreeMap<u8, Vec<String>>,
+    /// Per parked save `slot` -> sorted build lines.
+    pub parked: BTreeMap<u8, Vec<String>>,
+    /// Shared/unowned/unassigned guest build lines.
+    pub group: Vec<String>,
+}
+
+impl SnapshotLines {
+    /// Total guest build lines written to `.progress` and partitioned across slots + `group`.
+    pub fn total_guest_builds(&self) -> usize {
+        self.active.values().map(Vec::len).sum::<usize>()
+            + self.parked.values().map(Vec::len).sum::<usize>()
+            + self.group.len()
+    }
+}
+
+/// Partition every guest build line for a co-op snapshot across `active_guests`, `parked_slots`,
+/// and `group`, guaranteeing the build-line invariant across all snapshot modes (0, 1, 2).
+pub fn partition_snapshot_lines(
+    owners: &crate::plan::OwnerBook,
+    owned_now: &[String],
+    board_live: &[String],
+    active_guests: &[u8],
+    parked_slots: &[u8],
+) -> SnapshotLines {
+    let extra_owned = owners.snapshot_extra_owned(owned_now, board_live);
+    let mut all_owned: Vec<String> = Vec::with_capacity(owned_now.len() + extra_owned.len());
+    all_owned.extend(owned_now.iter().cloned());
+    for l in &extra_owned {
+        if !owned_now.iter().any(|x| x == l) {
+            all_owned.push(l.clone());
+        }
+    }
+    let mut active: BTreeMap<u8, Vec<String>> = BTreeMap::new();
+    let mut parked: BTreeMap<u8, Vec<String>> = BTreeMap::new();
+    let mut group: Vec<String> = Vec::new();
+    for l in all_owned {
+        match owners.get(&l) {
+            Some(o) if active_guests.contains(&o) => active.entry(o).or_default().push(l),
+            Some(o) if crate::plan::parked_slot(o).is_some_and(|slot| parked_slots.contains(&slot)) => {
+                let slot = crate::plan::parked_slot(o).unwrap();
+                parked.entry(slot).or_default().push(l);
+            }
+            _ => group.push(l),
+        }
+    }
+    for v in active.values_mut() {
+        v.sort();
+    }
+    for v in parked.values_mut() {
+        v.sort();
+    }
+    group.sort();
+    SnapshotLines { extra_owned, active, parked, group }
+}
+
 /// One slot's live state for the record written beside a save.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveSlot {
@@ -1557,5 +1627,68 @@ mod tests {
         // ... but never with plan_key_mismatch, and never after an in-session stage advance (B1).
         assert!(!guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 0, true, Some(1000)));
         assert!(!guest_cash_report_ready(Some(1), 2, Some(1), 0, 99_000, 0, false, Some(1000)));
+    }
+
+    #[test]
+    fn partition_snapshot_lines_keeps_mode0_upgraded_away_and_returned_builds_and_invariant() {
+        use crate::plan::{parked_owner, OwnerBook, ORPHAN};
+
+        let mut owners = OwnerBook::default();
+        let p2_line = "p garrison = 14019.649 9889.729 1".to_string();
+        let p3_line = "p garrison = 13598.103 9890.472 1".to_string();
+        let p4_untouched = "p garrison = 13707.162 9996.553 1".to_string();
+        let p4_old = "p garrison = 14247.405 9787.923 1".to_string();
+        let p4_lv3 = "p garrison = 14247.405 9787.923 3".to_string();
+        let p5_stale_untracked = "p garrison = 99999.000 99999.000 1".to_string();
+        let unknown_owned = "p turret = 11111.000 22222.000 1".to_string();
+        let orphan_owned = "p turret = 33333.000 44444.000 1".to_string();
+
+        owners.set(&p2_line, 1);
+        owners.set(&p3_line, 2);
+        owners.set(&p4_untouched, parked_owner(3));
+        owners.set(&p4_old, parked_owner(3));
+        owners.set(&p5_stale_untracked, parked_owner(4));
+        owners.set(&orphan_owned, ORPHAN);
+
+        // Host upgrades P4's away garrison Lv1 -> Lv3; vanilla drops it from OWNED_LINES,
+        // leaving `p4_lv3` board_tracked in `owners`.
+        let board_before = vec![p2_line.clone(), p3_line.clone(), p4_untouched.clone(), p4_old.clone()];
+        let board_after = vec![p2_line.clone(), p3_line.clone(), p4_untouched.clone(), p4_lv3.clone()];
+        let owned_before = vec![p2_line.clone(), p3_line.clone(), p4_untouched.clone(), p4_old.clone(), unknown_owned.clone(), orphan_owned.clone()];
+        let owned_after = vec![p2_line.clone(), p3_line.clone(), p4_untouched.clone(), unknown_owned.clone(), orphan_owned.clone()];
+        let hc = owners.apply_host_change(&owned_before, &owned_after, &board_before, &board_after, &[], true, true);
+        assert_eq!(hc.parked_updated, vec![(p4_old, p4_lv3.clone(), parked_owner(3))]);
+        assert!(owners.is_board_tracked(&p4_lv3));
+
+        // 1) Mode-0 save (`board_live` is empty because battle start cleared LAST_BOARD) with P4
+        //    still parked (or holding a deferred mid-battle join):
+        //    `p4_lv3` MUST be in `extra_owned` AND in `parked[3]`, stale untracked `p5` omitted,
+        //    and `unknown_owned` + `orphan_owned` placed in `group`.
+        let snap_away = partition_snapshot_lines(&owners, &owned_after, &[], &[1, 2], &[3, 4]);
+        assert_eq!(snap_away.extra_owned, vec![p4_lv3.clone()]);
+        assert_eq!(snap_away.active.get(&1), Some(&vec![p2_line.clone()]));
+        assert_eq!(snap_away.active.get(&2), Some(&vec![p3_line.clone()]));
+        assert_eq!(snap_away.parked.get(&3), Some(&vec![p4_untouched.clone(), p4_lv3.clone()]));
+        assert_eq!(snap_away.parked.get(&4), None);
+        assert_eq!(snap_away.group, vec![unknown_owned.clone(), orphan_owned.clone()]);
+        assert_eq!(snap_away.total_guest_builds(), owned_after.len() + snap_away.extra_owned.len());
+
+        // 2) Same mode-0 save after P4 already rejoined as active guest 3 (`board_tracked` still set):
+        //    `p4_lv3` lands in `active[3]` and `extra_owned`, never lost from every slot.
+        assert_eq!(owners.reassign(parked_owner(3), 3), 2);
+        let snap_returned = partition_snapshot_lines(&owners, &owned_after, &[], &[1, 2, 3], &[4]);
+        assert_eq!(snap_returned.extra_owned, vec![p4_lv3.clone()]);
+        assert_eq!(snap_returned.active.get(&3), Some(&vec![p4_untouched.clone(), p4_lv3.clone()]));
+        assert_eq!(snap_returned.total_guest_builds(), owned_after.len() + snap_returned.extra_owned.len());
+
+        // 3) Once real OWNED_LINES has been synced (includes `p4_lv3`), `extra_owned` is empty
+        //    and mode-0 save still writes both builds to active guest 3 with strict invariant.
+        let mut owned_synced = owned_after.clone();
+        owned_synced.push(p4_lv3.clone());
+        owners.clear_board_tracked_in(&owned_synced);
+        let snap_synced = partition_snapshot_lines(&owners, &owned_synced, &[], &[1, 2, 3], &[4]);
+        assert!(snap_synced.extra_owned.is_empty());
+        assert_eq!(snap_synced.active.get(&3), Some(&vec![p4_untouched, p4_lv3]));
+        assert_eq!(snap_synced.total_guest_builds(), owned_synced.len());
     }
 }

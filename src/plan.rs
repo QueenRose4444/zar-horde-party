@@ -402,6 +402,48 @@ impl OwnerBook {
         self.board_tracked.contains(line)
     }
 
+    /// Number of lines currently tracked against `LAST_BOARD` independently of `OWNED_LINES`.
+    pub fn board_tracked_len(&self) -> usize {
+        self.board_tracked.len()
+    }
+
+    /// Clear `board_tracked` for every line that is now present in vanilla's real `OWNED_LINES`.
+    pub fn clear_board_tracked_in(&mut self, owned: &[String]) {
+        self.board_tracked.retain(|l| !owned.iter().any(|x| x == l));
+    }
+
+    /// Compute the full list to pass to vanilla's `sub_1403b9fa0` when syncing real `OWNED_LINES`
+    /// (`0x7341a8`) with `self`: returns `Some((desired, added))` when at least one non-host line
+    /// in `self` is live on `board_live` and missing from `owned_now`; returns `None` when
+    /// `board_live` is empty or nothing is missing.
+    pub fn desired_vanilla_owned_lines(
+        &self,
+        owned_now: &[String],
+        board_live: &[String],
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        if board_live.is_empty() {
+            return None;
+        }
+        let mut added: Vec<String> = self
+            .map
+            .iter()
+            .filter(|&(l, &o)| {
+                o != HOST
+                    && !owned_now.iter().any(|x| x == l)
+                    && board_live.iter().any(|b| b == l)
+            })
+            .map(|(l, _)| l.clone())
+            .collect();
+        if added.is_empty() {
+            return None;
+        }
+        added.sort();
+        let mut desired = Vec::with_capacity(owned_now.len() + added.len());
+        desired.extend(owned_now.iter().cloned());
+        desired.extend(added.iter().cloned());
+        Some((desired, added))
+    }
+
     /// Remove `board_tracked` entries that are no longer on `board` or in `owned`.
     /// Returns `true` if any entry was removed.
     pub fn prune_to_board(&mut self, owned: &[String], board: &[String]) -> bool {
@@ -451,20 +493,25 @@ impl OwnerBook {
     }
 
     /// Extra lines in the owner book to include when vanilla builds a co-op snapshot
-    /// (`detour_coop_snapshot`): only lines present on `board_live` right now and missing from
-    /// `owned_now`. When `board_live` is empty (`LAST_BOARD` unreadable/empty), returns none so
-    /// stale entries can never be written into `.progress`.
+    /// (`detour_coop_snapshot`):
+    /// - When `board_live` is non-empty (planning mode 2): any non-host line present on
+    ///   `board_live` right now and missing from `owned_now`.
+    /// - When `board_live` is empty (mode 0 stage-start save, mode 1 results-menu save, or
+    ///   mid-battle mode 2 save — vanilla's `sub_140398670` clears `LAST_BOARD` at battle start
+    ///   while keeping `OWNED_LINES` intact): any non-host `board_tracked` line missing from
+    ///   `owned_now` (untracked stale entries are still omitted).
     pub fn snapshot_extra_owned(&self, owned_now: &[String], board_live: &[String]) -> Vec<String> {
-        if board_live.is_empty() {
-            return Vec::new();
-        }
         let mut extra: Vec<String> = self
             .map
             .iter()
             .filter(|&(l, &o)| {
                 o != HOST
                     && !owned_now.iter().any(|x| x == l)
-                    && board_live.iter().any(|b| b == l)
+                    && if board_live.is_empty() {
+                        self.board_tracked.contains(l)
+                    } else {
+                        board_live.iter().any(|b| b == l)
+                    }
             })
             .map(|(l, _)| l.clone())
             .collect();
@@ -614,10 +661,18 @@ impl OwnerBook {
             .collect();
         parked_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        if !host_controls_parked || parked_entries.is_empty() || (board_before.is_empty() && board_after.is_empty()) {
+        if !host_controls_parked || parked_entries.is_empty() || board_before.is_empty() {
             let removed = self.apply_change(owned_before, owned_after, HOST);
-            if !board_after.is_empty() && !self.board_tracked.is_empty() {
-                self.prune_to_board(owned_after, board_after);
+            if !board_after.is_empty() {
+                if board_before.is_empty() {
+                    // Initial board sync after battle/stage load (`LAST_BOARD` was empty): prune
+                    // entries that did not survive onto the new board without pairing them against
+                    // host builds or treating battle losses as host sales.
+                    self.board_tracked.retain(|l| owned_after.contains(l) || board_after.contains(l));
+                    self.map.retain(|l, _| owned_after.contains(l) || board_after.contains(l));
+                } else if !self.board_tracked.is_empty() {
+                    self.prune_to_board(owned_after, board_after);
+                }
             }
             let mut out = HostChange {
                 board_changed: board_before != board_after || owned_before != owned_after,
@@ -625,7 +680,9 @@ impl OwnerBook {
             };
             for (l, o) in removed {
                 if let Some(po) = o.filter(|v| parked_slot(*v).is_some()) {
-                    out.parked_removed.push((l, po));
+                    if !board_before.is_empty() || !host_controls_parked {
+                        out.parked_removed.push((l, po));
+                    }
                 } else {
                     out.owned_removed.push((l, o));
                 }
@@ -1657,6 +1714,17 @@ pub fn frame_offset(host_n: Option<usize>, guest_n: Option<usize>, cash_for: &dy
         (Some(h), Some(g)) if h != g => cash_for(h) - cash_for(g),
         _ => 0.0,
     }
+}
+
+/// Sum the per-builder unit-value deltas that vanilla's `sub_1403ed700` counts: excludes parked
+/// builders while `hide_parked` is true (planning under `host_controls`), because `sub_1403c7fb0`
+/// fast-exits on `PARTNER_INDEX` before reading `OWNED_LINES`.
+pub fn reprice_counted_total(deltas: &[(u8, f32)], hide_parked: bool) -> f32 {
+    deltas
+        .iter()
+        .filter(|(k, _)| !(hide_parked && parked_slot(*k).is_some()))
+        .map(|x| x.1)
+        .sum()
 }
 
 /// Which of a guest's planning values a money move changes.
@@ -2730,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_extra_owned_adds_only_live_board_lines_and_none_when_empty() {
+    fn snapshot_extra_owned_adds_only_live_board_lines_and_board_tracked_when_empty() {
         let mut owners = OwnerBook::default();
         let live_extra = "p garrison = 13707.162 9996.553 2".to_string();
         let stale_parked = "p garrison = 99999.000 99999.000 1".to_string();
@@ -2739,11 +2807,140 @@ mod tests {
         owners.set(&stale_parked, parked_owner(4));
         owners.set(&already_owned, 1);
 
-        // When LAST_BOARD reads empty, add NONE (stale parked lines must not enter `.progress`).
+        // When LAST_BOARD reads empty, untracked stale lines must NOT enter `.progress`.
         assert!(owners.snapshot_extra_owned(&[already_owned.clone()], &[]).is_empty());
 
         // When LAST_BOARD is populated, add ONLY live lines missing from OWNED_LINES.
         let board = vec![live_extra.clone(), already_owned.clone()];
-        assert_eq!(owners.snapshot_extra_owned(&[already_owned], &board), vec![live_extra]);
+        assert_eq!(owners.snapshot_extra_owned(&[already_owned.clone()], &board), vec![live_extra.clone()]);
+
+        // Host upgrades a parked build -> `lv3` is `board_tracked` (absent from OWNED_LINES).
+        let lv3 = "p garrison = 13707.162 9996.553 3".to_string();
+        let hc = owners.apply_host_change(
+            &[already_owned.clone()],
+            &[already_owned.clone()],
+            &[live_extra.clone(), already_owned.clone()],
+            &[lv3.clone(), already_owned.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(hc.parked_updated, vec![(live_extra, lv3.clone(), parked_owner(3))]);
+        assert!(owners.is_board_tracked(&lv3));
+
+        // Mode-0 / mode-1 / mid-battle save (`LAST_BOARD` empty): `board_tracked` line IS included
+        // while untracked `stale_parked` stays omitted — both while away and after owner rejoins.
+        assert_eq!(owners.snapshot_extra_owned(&[already_owned.clone()], &[]), vec![lv3.clone()]);
+        assert_eq!(owners.reassign(parked_owner(3), 3), 1);
+        assert_eq!(owners.snapshot_extra_owned(&[already_owned], &[]), vec![lv3]);
+    }
+
+    #[test]
+    fn desired_vanilla_owned_lines_syncs_upgraded_away_build_for_returning_owner() {
+        let mut owners = OwnerBook::default();
+        let g1 = ZB.to_string();
+        let lv1 = "p garrison = 14247.405 9787.923 1".to_string();
+        let lv2 = "p garrison = 14247.405 9787.923 2".to_string();
+        let lv3 = "p garrison = 14247.405 9787.923 3".to_string();
+        owners.set(&g1, 1);
+        owners.set(&lv1, parked_owner(3));
+
+        // Upgrade 1 (Lv1 -> Lv2): vanilla drops lv1 from OWNED_LINES.
+        let hc1 = owners.apply_host_change(
+            &[g1.clone(), lv1.clone()],
+            &[g1.clone()],
+            &[g1.clone(), lv1.clone()],
+            &[g1.clone(), lv2.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(hc1.parked_updated, vec![(lv1, lv2.clone(), parked_owner(3))]);
+        assert_eq!(owners.board_tracked_len(), 1);
+
+        // Empty board_live -> cannot sync yet.
+        assert_eq!(owners.desired_vanilla_owned_lines(&[g1.clone()], &[]), None);
+
+        // Live board present -> desired list appends `lv2` to real OWNED_LINES.
+        let (desired1, added1) = owners
+            .desired_vanilla_owned_lines(&[g1.clone()], &[g1.clone(), lv2.clone()])
+            .expect("should sync lv2");
+        assert_eq!(added1, vec![lv2.clone()]);
+        assert_eq!(desired1, vec![g1.clone(), lv2.clone()]);
+
+        // After vanilla's `sub_1403b9fa0` puts `lv2` into real OWNED_LINES, clear board_tracked.
+        owners.clear_board_tracked_in(&desired1);
+        assert_eq!(owners.board_tracked_len(), 0);
+        assert_eq!(owners.desired_vanilla_owned_lines(&desired1, &[g1.clone(), lv2.clone()]), None);
+
+        // While P4 is still away in planning (`hide_parked = true`), `lv2` is in real OWNED_LINES
+        // yet hidden from partner index / touch guard so the host can upgrade it again to Lv3.
+        let (keep_away, extra_away) = owners.effective_vanilla_owned_lines(&desired1, &[g1.clone(), lv2.clone()], true);
+        assert_eq!(keep_away, vec![true, false]);
+        assert!(extra_away.is_empty());
+
+        // Upgrade 2 (Lv2 -> Lv3): synced into real OWNED_LINES too.
+        let hc2 = owners.apply_host_change(
+            &desired1,
+            &[g1.clone()],
+            &[g1.clone(), lv2.clone()],
+            &[g1.clone(), lv3.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(hc2.parked_updated, vec![(lv2, lv3.clone(), parked_owner(3))]);
+        let (desired2, added2) = owners
+            .desired_vanilla_owned_lines(&[g1.clone()], &[g1.clone(), lv3.clone()])
+            .expect("should sync lv3");
+        assert_eq!(added2, vec![lv3.clone()]);
+        assert_eq!(desired2, vec![g1.clone(), lv3.clone()]);
+        owners.clear_board_tracked_in(&desired2);
+        assert_eq!(owners.board_tracked_len(), 0);
+
+        // P4 rejoins as player 3: `lv3` is ALREADY in real OWNED_LINES (`desired2`),
+        // unhidden in planning (`keep = [true, true]`), and P4's refund edit is accepted (`Plain`).
+        assert_eq!(owners.reassign(parked_owner(3), 3), 1);
+        let (keep_back, extra_back) = owners.effective_vanilla_owned_lines(&desired2, &[g1.clone(), lv3.clone()], true);
+        assert_eq!(keep_back, vec![true, true]);
+        assert!(extra_back.is_empty());
+        let edit_text = format!("money = {}\n- {lv3}\n", money_to_text(4800.0));
+        let info = parse_edit_text(&edit_text);
+        let dec = decide_edit(2, 3, &info, &edit_text, &owners, SaleBase::default(), false, &[1, 3]);
+        assert_eq!(dec, EditDecision::Plain);
+    }
+
+    #[test]
+    fn reprice_counted_total_excludes_hidden_parked_builders() {
+        let deltas = vec![(1u8, 120.0f32), (2u8, -20.0f32), (parked_owner(3), 450.0f32)];
+        assert!((reprice_counted_total(&deltas, true) - 100.0).abs() < 1e-6);
+        assert!((reprice_counted_total(&deltas, false) - 550.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_host_change_empty_board_before_prunes_battle_losses_without_spurious_split() {
+        let mut owners = OwnerBook::default();
+        let survived = "p garrison = 14247.405 9787.923 3".to_string();
+        let destroyed = "p garrison = 13707.162 9996.553 1".to_string();
+        let host_g = "p garrison = 12000.000 9000.000 1".to_string();
+        owners.set(&survived, parked_owner(3));
+        owners.set(&destroyed, parked_owner(3));
+
+        // First planning tick after battle (`LAST_BOARD` was empty -> `board_before = []`):
+        // `destroyed` did not survive onto `board_after`, while `host_g` is an unrelated host build.
+        let hc = owners.apply_host_change(
+            &[survived.clone()],
+            &[survived.clone()],
+            &[],
+            &[survived.clone(), host_g.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(hc.parked_removed.is_empty(), "battle loss must not trigger host refund split");
+        assert!(hc.parked_updated.is_empty(), "battle loss must not pair onto host build");
+        assert_eq!(owners.get(&survived), Some(parked_owner(3)));
+        assert_eq!(owners.get(&destroyed), None);
+        assert_eq!(owners.get(&host_g), None);
     }
 }

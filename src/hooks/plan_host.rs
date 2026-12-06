@@ -12,7 +12,7 @@
 //! Every function here runs on the game's main thread (inside hooked game functions).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 
@@ -31,6 +31,8 @@ type FnShareCheck = unsafe extern "C" fn(u8, *mut c_void);
 type FnSettingsHash = unsafe extern "C" fn() -> u64;
 type FnRepriceCalc = unsafe extern "C" fn(u8, *mut c_void) -> f32;
 type FnOwnUnitsValue = unsafe extern "C" fn(*mut c_void) -> f64;
+type FnSyncOwnedLines =
+    unsafe extern "C" fn(*const OdinSlice<OdinSlice<u8>>, *const OdinSlice<u8>, *mut c_void);
 
 static ORIG_COOP_TICK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCAL_TICK: AtomicUsize = AtomicUsize::new(0);
@@ -45,6 +47,10 @@ static PARTNER_INDEX_RAW: AtomicBool = AtomicBool::new(false);
 /// Set whenever the set of parked builds, reassigned lines, or `absent_builds` changes so the next
 /// coop/local tick (or board resume) rebuilds vanilla's partner index with the updated view.
 static PARTNER_INDEX_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Set whenever `st.owners` may hold live non-host lines missing from vanilla's real `OWNED_LINES`
+/// (`0x7341a8`, e.g. after a D-24 host upgrade/move of an away build or a slot reclaim/rejoin) so
+/// `sync_owned_lines_if_needed` pushes them back into real `OWNED_LINES` via `sub_1403b9fa0`.
+static OWNED_LINES_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Set while `detour_host_start` is preparing and starting a battle so `detour_partner_index`
 /// keeps all away builds as partner units (matching v0.1.2 battle state and hash).
 static PARTNER_INDEX_FOR_BATTLE: AtomicBool = AtomicBool::new(false);
@@ -56,10 +62,15 @@ pub fn mark_partner_index_dirty() {
     PARTNER_INDEX_DIRTY.store(true, Ordering::SeqCst);
 }
 
+pub fn mark_owned_lines_dirty() {
+    OWNED_LINES_DIRTY.store(true, Ordering::SeqCst);
+}
+
 /// Reset module-level partner-index flags when leaving a co-op session.
 pub fn reset_session() {
     PARTNER_INDEX_RAW.store(false, Ordering::SeqCst);
     PARTNER_INDEX_DIRTY.store(false, Ordering::SeqCst);
+    OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
     PARTNER_INDEX_FOR_BATTLE.store(false, Ordering::SeqCst);
     LAST_COOP_TICK_PLANNING.store(false, Ordering::SeqCst);
 }
@@ -97,6 +108,104 @@ pub unsafe fn rebuild_partner_index_if_needed(ctx: *mut c_void) {
     if PARTNER_INDEX_DIRTY.swap(false, Ordering::SeqCst) {
         unsafe { rebuild_partner_index(ctx) };
     }
+}
+
+/// Host (B2b / D-24): if `st.owners` tracks any live non-host build line that vanilla dropped from
+/// real `OWNED_LINES` (`0x7341a8`, e.g. a host-upgraded/moved away build), push it back into real
+/// `OWNED_LINES` via vanilla's own `sub_1403b9fa0` (`FN_SYNC_OWNED_LINES`). That makes the line
+/// genuinely owned in vanilla's host edit-apply (`sub_1403991b0`, which checks only `OWNED_LINES`)
+/// and in all snapshot modes (`sub_1403c5880`), while `detour_partner_index` (tail-called by
+/// `sub_1403b9fa0`) continues to hide parked lines during planning under `host_controls`.
+///
+/// Must be called on the main thread with no `state::lock()` held.
+pub unsafe fn sync_owned_lines_if_needed(ctx: *mut c_void) {
+    if ctx.is_null() || !is_host() || !in_coop() || state::vanilla_session() || !in_planning_now() {
+        return;
+    }
+    if !OWNED_LINES_DIRTY.load(Ordering::SeqCst) {
+        return;
+    }
+    let last_board = unsafe { *game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
+    if last_board.data.is_null() || last_board.len <= 0 || last_board.len > 0x100_0000 {
+        // `LAST_BOARD` not populated yet (e.g. first frame after battle/stage load): keep
+        // `OWNED_LINES_DIRTY` set so we sync as soon as `LAST_BOARD` is written.
+        return;
+    }
+    let board_text = String::from_utf8_lossy(unsafe { last_board.as_slice() }).into_owned();
+    let board_live = plan::board_lines_of_text(&board_text);
+    if board_live.is_empty() {
+        return;
+    }
+    let owned_now = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let desired = {
+        let st = state::lock();
+        st.owners.desired_vanilla_owned_lines(&owned_now, &board_live)
+    };
+    let Some((desired, added)) = desired else {
+        OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
+        state::lock().owners.clear_board_tracked_in(&owned_now);
+        return;
+    };
+    // Vanilla's sync keeps only lines it finds on LAST_BOARD: if any line owned now is not on the
+    // board yet (stale board, a zone whose text differs), calling it would silently drop that line
+    // from the real OWNED_LINES. Wait (flag stays set) until the board shows every owned line.
+    if let Some(missing) = owned_now.iter().find(|o| !board_live.iter().any(|b| b == *o)) {
+        static LAST_WAIT_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = crate::hooks::transport::now_ms();
+        if now.saturating_sub(LAST_WAIT_LOG.swap(now, Ordering::Relaxed)) > 5_000 {
+            mod_log!("D-24: OWNED_LINES sync waits: owned line not on the board yet: {missing}");
+        }
+        return;
+    }
+    OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
+    let slices: Vec<OdinSlice<u8>> = desired
+        .iter()
+        .map(|s| OdinSlice { data: s.as_ptr() as *mut u8, len: s.len() as isize })
+        .collect();
+    let list_slice = OdinSlice {
+        data: slices.as_ptr() as *mut OdinSlice<u8>,
+        len: slices.len() as isize,
+    };
+    let sync_fn: FnSyncOwnedLines =
+        unsafe { std::mem::transmute(game::base() + rva::FN_SYNC_OWNED_LINES) };
+    // Lock is NOT held: `sub_1403b9fa0` tail-calls `FN_PARTNER_INDEX` (`detour_partner_index`).
+    unsafe { sync_fn(&list_slice, &last_board, ctx) };
+    drop(slices);
+    let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    if let Some(lost) = owned_now.iter().find(|o| !after.iter().any(|a| a == *o)) {
+        mod_log!("WARN: D-24: OWNED_LINES sync dropped an owned line: {lost}");
+    }
+    let new_in_after: Vec<String> = after
+        .iter()
+        .filter(|a| !owned_now.iter().any(|o| o == *a))
+        .cloned()
+        .collect();
+    let remaining_tracked = {
+        let mut st = state::lock();
+        st.owners.clear_board_tracked_in(&after);
+        // If a guest edit batch is open while a host-upgraded away line was synced back into real
+        // `OWNED_LINES`, add it to `b.before` so `finish_batch` does not attribute it to the batch.
+        if let Some(b) = st.plan_batch.as_mut() {
+            for l in &new_in_after {
+                if !b.before.contains(l) {
+                    b.before.push(l.clone());
+                }
+            }
+        }
+        st.owners.board_tracked_len()
+    };
+    // `sub_1403b9fa0` already tail-called `detour_partner_index(ctx)`.
+    PARTNER_INDEX_DIRTY.store(false, Ordering::SeqCst);
+    mod_log!(
+        "D-24: synced {}/{} line(s) into vanilla OWNED_LINES ({} -> {}); board_tracked remaining: {}.",
+        new_in_after.len(),
+        added.len(),
+        owned_now.len(),
+        after.len(),
+        remaining_tracked
+    );
+    // Keep per-builder reprice baseline aligned with the updated real `OWNED_LINES`.
+    unsafe { rebase_unit_values(ctx) };
 }
 
 /// True when the host should leave away (parked) builds out of its partner index / touch guard:
@@ -805,6 +914,9 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
         );
         unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
         mark_partner_index_dirty();
+        mark_owned_lines_dirty();
+    } else if hc.board_changed && st.owners.has_board_tracked() {
+        mark_owned_lines_dirty();
     }
     if let Some(old) = st.plan_batch.as_ref().map(|b| b.before.clone()) {
         let base = plan::batch_base_after_host_tick(&old, &host_before, &host_after, &st.owners);
@@ -1052,7 +1164,10 @@ unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
     // (review finding 8), else the next split is measured from an old base and fails its check.
     let deltas = unsafe { rebase_unit_values(ctx) };
     if charge != 0 && r != 0.0 {
-        let total: f32 = deltas.as_ref().map_or(0.0, |d| d.iter().map(|x| x.1).sum());
+        let hide_parked = host_controls_parked_in_planning();
+        let total: f32 = deltas
+            .as_ref()
+            .map_or(0.0, |d| plan::reprice_counted_total(d, hide_parked));
         if crate::logger::verbose() {
             mod_log!("Reprice {r} after a host edit; by builder {deltas:?} (sum {total}).");
         }
@@ -1073,7 +1188,8 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     }
     let already_outer = state::lock().host_tick_snap.is_some();
     if !already_outer {
-        // Apply any pending partner-index update (rejoin, leave, battle return) before this tick.
+        // Apply any pending real OWNED_LINES sync and partner-index update before this tick.
+        unsafe { sync_owned_lines_if_needed(ctx) };
         unsafe { rebuild_partner_index_if_needed(ctx) };
     }
     let outer = {
@@ -1100,6 +1216,7 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
             unsafe { finish_host_tick(&mut st, snap, None) };
         }
         drop(st);
+        unsafe { sync_owned_lines_if_needed(ctx) };
         unsafe { rebuild_partner_index_if_needed(ctx) };
     }
 }
@@ -1260,7 +1377,11 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
     // after host_start returned) puts them back as partner units, as in v0.1.2.
     if planning_now != was_planning {
         mark_partner_index_dirty();
+        if planning_now && state::lock().owners.has_board_tracked() {
+            mark_owned_lines_dirty();
+        }
     }
+    unsafe { sync_owned_lines_if_needed(ctx) };
     unsafe { rebuild_partner_index_if_needed(ctx) };
     unsafe { note_pending_flag() };
     let fed = {
@@ -1440,6 +1561,10 @@ unsafe extern "C" fn detour_host_start(ctx: *mut c_void) {
             wr::<u64>(rva::COOP_PEER_SETTINGS, hash);
         }
     }
+    if state::lock().owners.has_board_tracked() {
+        mark_owned_lines_dirty();
+    }
+    unsafe { sync_owned_lines_if_needed(ctx) };
     let needs_battle_index = {
         let st = state::lock();
         st.owners.has_parked() || st.owners.has_board_tracked()

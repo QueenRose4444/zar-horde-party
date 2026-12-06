@@ -210,6 +210,11 @@ pub mod rva {
     /// `sub_140358880(ctx) -> f64`: value of this machine's own units (in co-op: units not matched
     /// by the partner unit index, `sub_1403c7fb0`).
     pub const FN_OWN_UNITS_VALUE: usize = 0x358880;
+    /// `sub_1403b9fa0(lines *[]string, board *string, ctx)`: rebuilds vanilla's real guest-owned
+    /// list (`OWNED_LINES`, `0x7341a8`) by freeing its old Odin-allocated strings, matching `lines`
+    /// against `board` (`sub_1403f0900` + `sub_1403ff060`), cloning each match with the context main
+    /// allocator, and tail-calling `FN_PARTNER_INDEX` (`0x1403bcc80`). Input slices are read-only.
+    pub const FN_SYNC_OWNED_LINES: usize = 0x3b9fa0;
     /// `sub_1403bcc80(ctx)`: rebuilds the partner unit index (0x7341d0, 12-byte entries) and the
     /// partner zone/wall lists (0x7341f8, 0x734220) from the owned list 0x7341a8/0x7341b0.
     pub const FN_PARTNER_INDEX: usize = 0x3bcc80;
@@ -839,6 +844,14 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "own_units_value",
         rva: rva::FN_OWN_UNITS_VALUE,
         prologue: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x66, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x89, 0xCE],
+    },
+    HookSpec {
+        name: "sync_owned_lines (called only)",
+        rva: rva::FN_SYNC_OWNED_LINES,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8,
+            0x01, 0x00, 0x00,
+        ],
     },
     HookSpec {
         name: "partner_index",
