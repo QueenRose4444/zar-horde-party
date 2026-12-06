@@ -79,6 +79,7 @@ pub fn reset_session() {
     ADJUST_SERIAL.store(0, Ordering::SeqCst);
     WHERE_CHECKED.store(0, Ordering::SeqCst);
     LAST_STAGE.store(-1, Ordering::SeqCst);
+    *PLANNING_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1448,10 +1449,11 @@ pub fn on_cash_report(pid: u8, r: CashReport) {
 
 /// Guest: when planning was first seen on the current stage (None outside planning). Feeds the
 /// cash-report fallback for a stage whose `stage_cash` call this session never saw.
+static PLANNING_SEEN: Mutex<Option<(i64, u64)>> = Mutex::new(None);
+
 fn planning_since(cur_stage: i64, battle_phase: i64, now: u64) -> Option<u64> {
-    static SEEN: Mutex<Option<(i64, u64)>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if battle_phase != 0 {
+    let mut seen = PLANNING_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if battle_phase != 0 || cur_stage < 0 {
         *seen = None;
         return None;
     }
@@ -1468,10 +1470,13 @@ fn planning_since(cur_stage: i64, battle_phase: i64, now: u64) -> Option<u64> {
 /// it only from this guest's edits, and a save needs it).
 pub unsafe fn guest_cash_report_tick() {
     if state::vanilla_session() || !in_stage() {
+        *PLANNING_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     let cur_stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     let battle_phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
+    // Kept current every tick (before any early return), outside the state lock.
+    let planning_at = planning_since(cur_stage, battle_phase, transport::now_ms());
     let plan_key_mismatch = unsafe { rd::<u8>(rva::PLAN_KEY_MISMATCH) != 0 };
     let r = unsafe {
         CashReport {
@@ -1498,7 +1503,7 @@ pub unsafe fn guest_cash_report_tick() {
             now,
             battle_phase,
             plan_key_mismatch,
-            planning_since(cur_stage, battle_phase, now),
+            planning_at,
         ) {
             return;
         }

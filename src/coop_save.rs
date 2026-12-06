@@ -268,8 +268,12 @@ pub fn guest_cash_report_ready(
         return false;
     }
     if stage_cash_stage != Some(cur_stage) {
-        return planning_since_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) >= GUEST_STAGE_CASH_MISSING_MS);
+        // Only for the session's first report (the stage money existed before the session began);
+        // after an in-session stage advance (B1) the guest always waits for its own stage_cash.
+        return last_reported_stage.is_none()
+            && !plan_key_mismatch
+            && planning_since_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= GUEST_STAGE_CASH_MISSING_MS);
     }
     let elapsed = now_ms.saturating_sub(stage_cash_at_ms);
     if elapsed < GUEST_STAGE_SETTLE_MS {
@@ -1550,5 +1554,8 @@ mod tests {
         assert!(!guest_cash_report_ready(None, 2, None, 0, 9000, 0, false, Some(1000)));
         assert!(guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 0, false, Some(1000)));
         assert!(!guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 1, false, Some(1000)));
+        // ... but never with plan_key_mismatch, and never after an in-session stage advance (B1).
+        assert!(!guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 0, true, Some(1000)));
+        assert!(!guest_cash_report_ready(Some(1), 2, Some(1), 0, 99_000, 0, false, Some(1000)));
     }
 }
