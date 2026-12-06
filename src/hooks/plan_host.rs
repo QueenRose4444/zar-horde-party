@@ -12,7 +12,7 @@
 //! Every function here runs on the game's main thread (inside hooked game functions).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use minhook::MinHook;
 
@@ -125,6 +125,11 @@ pub unsafe fn sync_owned_lines_if_needed(ctx: *mut c_void) {
     if !OWNED_LINES_DIRTY.load(Ordering::SeqCst) {
         return;
     }
+    if state::lock().owners.is_empty() {
+        // Nothing to sync: never spin on an empty book.
+        OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
+        return;
+    }
     let last_board = unsafe { *game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD) };
     if last_board.data.is_null() || last_board.len <= 0 || last_board.len > 0x100_0000 {
         // `LAST_BOARD` not populated yet (e.g. first frame after battle/stage load): keep
@@ -146,18 +151,25 @@ pub unsafe fn sync_owned_lines_if_needed(ctx: *mut c_void) {
         state::lock().owners.clear_board_tracked_in(&owned_now);
         return;
     };
-    // Vanilla's sync keeps only lines it finds on LAST_BOARD: if any line owned now is not on the
-    // board yet (stale board, a zone whose text differs), calling it would silently drop that line
-    // from the real OWNED_LINES. Wait (flag stays set) until the board shows every owned line.
-    if let Some(missing) = owned_now.iter().find(|o| !board_live.iter().any(|b| b == *o)) {
-        static LAST_WAIT_LOG: AtomicU64 = AtomicU64::new(0);
-        let now = crate::hooks::transport::now_ms();
-        if now.saturating_sub(LAST_WAIT_LOG.swap(now, Ordering::Relaxed)) > 5_000 {
-            mod_log!("D-24: OWNED_LINES sync waits: owned line not on the board yet: {missing}");
-        }
+    // This attempt is used up either way: a later board change, rejoin or battle start marks the
+    // flag again (no per-tick spin).
+    OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
+    // Vanilla's sync keeps only lines it finds verbatim on LAST_BOARD: if any line owned now is
+    // not on the raw board text (stale board, zone drift), calling it would silently drop that
+    // line from the real OWNED_LINES. Skip this attempt and say so.
+    let raw_board: Vec<&str> = board_text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let missing: Vec<&String> = owned_now
+        .iter()
+        .filter(|o| !raw_board.iter().any(|b| *b == o.trim_end_matches('\r')))
+        .collect();
+    if !missing.is_empty() {
+        mod_log!(
+            "D-24: OWNED_LINES sync skipped: {} owned line(s) not on the board text (first: {}).",
+            missing.len(),
+            missing[0]
+        );
         return;
     }
-    OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
     let slices: Vec<OdinSlice<u8>> = desired
         .iter()
         .map(|s| OdinSlice { data: s.as_ptr() as *mut u8, len: s.len() as isize })
@@ -172,8 +184,9 @@ pub unsafe fn sync_owned_lines_if_needed(ctx: *mut c_void) {
     unsafe { sync_fn(&list_slice, &last_board, ctx) };
     drop(slices);
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    if let Some(lost) = owned_now.iter().find(|o| !after.iter().any(|a| a == *o)) {
-        mod_log!("WARN: D-24: OWNED_LINES sync dropped an owned line: {lost}");
+    let lost: Vec<&String> = owned_now.iter().filter(|o| !after.iter().any(|a| a == *o)).collect();
+    if !lost.is_empty() {
+        mod_log!("WARN: D-24: OWNED_LINES sync dropped {} owned line(s): {:?}", lost.len(), lost);
     }
     let new_in_after: Vec<String> = after
         .iter()
@@ -1188,8 +1201,9 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     }
     let already_outer = state::lock().host_tick_snap.is_some();
     if !already_outer {
-        // Apply any pending real OWNED_LINES sync and partner-index update before this tick.
-        unsafe { sync_owned_lines_if_needed(ctx) };
+        // Partner-index update before this tick. The real OWNED_LINES sync runs only after
+        // orig (below): before it, it would rebase reprice values against an edited world and
+        // drop a 3P+ reprice charge (Gemini review of a0a7c3e).
         unsafe { rebuild_partner_index_if_needed(ctx) };
     }
     let outer = {
