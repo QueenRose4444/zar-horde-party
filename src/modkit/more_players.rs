@@ -40,6 +40,23 @@ pub fn settings() -> Vec<SettingDef> {
     ]
 }
 
+/// The co-op save rows (their own page, "CO-OP SAVES": the More Players page is full). Ranges and
+/// values are what `ModConfig::parse` accepts in `[saves]`.
+pub fn saves_settings() -> Vec<SettingDef> {
+    vec![
+        row("saves", "player_ids", "Match players by ID", Kind::Choice(parse_choices("on=ON|off=OFF (JOIN ORDER)")), "on"),
+        row("saves", "unknown_players", "New player in a saved game", Kind::Choice(parse_choices("take_over=TAKES A FREE SLOT|fresh=STARTS FRESH")), "take_over"),
+        row(
+            "saves",
+            "absent_builds",
+            "Builds of absent players",
+            Kind::Choice(parse_choices("keep=KEEP FOR THEM|give_host=HOST'S (NOT YET)|refund_to_team=MONEY TO TEAM")),
+            "keep",
+        ),
+        row("saves", "start_save_solo", "Stage-start save without mod", Kind::Choice(parse_choices("vanilla_2p=HOST'S OWN|fair=WHOLE TEAM")), "vanilla_2p"),
+    ]
+}
+
 /// `auto=AUTO (SLOT)|blue=BLUE|...`: the slot's own colour, then the palette.
 fn my_color_choices() -> String {
     let mut spec = String::from("auto=AUTO (SLOT)");
@@ -65,8 +82,13 @@ pub fn swatch(value: &str) -> Option<Rgb> {
 
 /// The values of `settings()` for a config, as the ini spells them.
 pub fn values(cfg: &ModConfig) -> Vec<String> {
-    settings()
-        .iter()
+    values_for(&settings(), cfg)
+}
+
+/// The values of any of our rows (`settings()` or `saves_settings()`) for a config.
+pub fn values_for(defs: &[SettingDef], cfg: &ModConfig) -> Vec<String> {
+    let saves = crate::config::saves_values(cfg);
+    defs.iter()
         .map(|d| match d.key.as_str() {
             "max_players" => cfg.max_players.to_string(),
             "ownership_mode" => match cfg.ownership_mode {
@@ -95,6 +117,7 @@ pub fn values(cfg: &ModConfig) -> Vec<String> {
             }
             .into(),
             "mine" => cfg.my_color_value().into(),
+            k if d.section == "saves" => saves.iter().find(|(key, _)| *key == k).map_or_else(|| d.default.clone(), |(_, v)| (*v).to_string()),
             _ => d.default.clone(),
         })
         .collect()
@@ -136,9 +159,39 @@ pub fn entry() -> ModEntry {
     }
 }
 
+/// The CO-OP SAVES page: the same ini and the same host-controlled sync as More Players.
+pub fn saves_entry() -> ModEntry {
+    ModEntry {
+        name: "Co-op Saves".into(),
+        name_upper: "CO-OP SAVES".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "Per-player co-op saves (part of More Players)".into(),
+        file: "winhttp.dll".into(),
+        status: Status::Builtin,
+        settings: saves_settings(),
+        backend: Backend::MorePlayers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_rows_step_and_parse_back() {
+        let defs = saves_settings();
+        let d = ModConfig::default();
+        let v = values_for(&defs, &d);
+        assert_eq!(v, vec!["on", "take_over", "keep", "vanilla_2p"]);
+        let mut text = DEFAULT_CONFIG_INI.to_string();
+        for (def, val) in defs.iter().zip(&v) {
+            assert_eq!(&def.effective(Some(val)), val, "{}", def.key);
+            text = crate::ini_edit::set(&text, &def.section, &def.key, &def.step(val, 1).unwrap());
+        }
+        let c = ModConfig::parse(&text);
+        assert_eq!(values_for(&defs, &c), vec!["off", "fresh", "give_host", "fair"]);
+        assert!(!c.player_ids);
+    }
 
     #[test]
     fn values_match_rows_and_parse_back() {

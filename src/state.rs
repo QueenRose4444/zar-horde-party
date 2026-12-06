@@ -138,6 +138,12 @@ pub struct PeerSlot {
     /// Set when a battle member left mid-battle: the last tick they sealed. Their slot keeps its
     /// stock and stays in the lockstep minimum until every machine has their seals up to this tick.
     pub left_final: Option<i64>,
+    /// Host: the player ID this guest stated in its MOD_HELLO (direct TCP; over Steam the
+    /// transport's `steam_id` is used instead and a stated one is ignored).
+    pub player_key: Option<u128>,
+    /// Host: this guest's last CASH_REPORT and when it came (GetTickCount64 ms): its own money,
+    /// which the host otherwise knows only from its edits.
+    pub cash_report: Option<(crate::protocol::CashReport, u64)>,
 }
 
 impl PeerSlot {
@@ -175,6 +181,8 @@ impl PeerSlot {
             sent_initial_sync: false,
             battle_member: false,
             left_final: None,
+            player_key: None,
+            cash_report: None,
         }
     }
 
@@ -318,6 +326,12 @@ pub struct ModState {
     /// Host (Steam): guests that left or were dropped but may still be listed in the lobby for a
     /// while. They are not re-added until they have left the lobby (T4-5/T4-6).
     pub departed_sids: Vec<u64>,
+
+    /// Host: who holds which slot of the co-op save, and the slots of players who are away
+    /// (`coop_save`). None until a continue loads one or the first save or join needs one.
+    pub saves: Option<crate::coop_save::SaveSession>,
+    /// Guest: the last CASH_REPORT sent to the host (so it is sent only on a change).
+    pub cash_report_sent: Option<crate::protocol::CashReport>,
 }
 
 /// The session is plain vanilla 2-player co-op with an unmodded (or other-version) game: every hook
@@ -394,6 +408,8 @@ impl ModState {
             logged_share_skip: false,
             host_modded: None,
             departed_sids: Vec::new(),
+            saves: None,
+            cash_report_sent: None,
         }
     }
 
@@ -427,6 +443,8 @@ impl ModState {
         self.money_live = false;
         self.host_modded = None;
         self.departed_sids.clear();
+        self.saves = None;
+        self.cash_report_sent = None;
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
         // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
         self.roster_display_buf = Vec::new();
@@ -767,6 +785,11 @@ impl ModState {
 
     /// The name shown for player `pid` (`plan::ORPHAN`: a player who left).
     pub fn name_of(&self, pid: u8) -> String {
+        if let Some(slot) = crate::plan::parked_slot(pid)
+            && let Some(name) = self.saves.as_ref().and_then(|s| s.slot_name(slot))
+        {
+            return format!("{name} (away)");
+        }
         let name = self.peers.get(pid as usize).map(|p| p.name.as_str()).unwrap_or("");
         crate::players::display_name(pid, name)
     }

@@ -132,13 +132,22 @@ unsafe fn make_resident(st: &mut ModState, pid: u8) {
 }
 
 /// Save the resident's values and leave vanilla's partner slots neutral (nothing owed, no cash).
-unsafe fn evict_resident(st: &mut ModState) {
+pub(crate) unsafe fn evict_resident(st: &mut ModState) {
     if let Some(r) = st.plan_resident.take() {
         let mut s = std::mem::take(&mut st.planners[r as usize]);
         unsafe { live_into(&mut s) };
         st.planners[r as usize] = s;
     }
     unsafe { slot_into_live(&PlannerSlot::default()) };
+}
+
+/// A guest's planning cash as the host knows it from its edits (live if resident), if known.
+pub(crate) unsafe fn known_cash(st: &ModState, pid: u8) -> Option<f32> {
+    if pid == 0 || pid as usize >= st.planners.len() {
+        return None;
+    }
+    let s = unsafe { current_slot(st, pid) };
+    s.cash_known.then_some(s.cash)
 }
 
 /// A guest's current values (live if resident).
@@ -455,6 +464,11 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
             }
         }
         let slot = &mut st.planners[sender as usize];
+        if b.fed > 0 && b.last.money.is_some() && slot.restore_cash.take().is_some() {
+            // Vanilla clears its restored gmoney flag on the first guest edit with money
+            // (0x14039bdf5); this guest's own restore cash is done the same way.
+            mod_log!("Co-op save: player {sender} has its restored cash; its Plans stop carrying gmoney.");
+        }
         slot.add_refused(&refused);
         // The guest undoes a refused edit after it may have sent later ones (review finding 7c).
         let bal = plan::balance_after_batch(&b.edit_bases, b.last, &refused);
@@ -854,6 +868,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
     }
     unsafe { planning::money_rescale_tick(ctx) };
     if !is_host() {
+        unsafe { crate::hooks::save_hooks::guest_cash_report_tick() };
         unsafe { orig(dt, ctx) };
         return;
     }

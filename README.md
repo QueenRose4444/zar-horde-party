@@ -17,9 +17,10 @@ A drop-in, non-destructive native `winhttp.dll` mod for **Zombies Aren't Real** 
 - **Settings > MODS page** in the game's own settings screen (see below): change the mod's settings in game; they are saved and applied at once.
 - **Live Hot-Reload**: editing the ini while the game runs also works (~1 s); in co-op the host sends the new settings to every guest.
 - **Mod loader**: loads `mods/*.dll` and Ultimate ASI Loader style `scripts/*.asi` plugins, so other mods that would also ship as `winhttp.dll` can be used beside this one (see below).
-- **Drop-In & Save Safe**:
-  - Leaves `zombies-arent-real.exe`, `steam_api64.dll`, `config.ini`, and `steam_cloud/` saves completely untouched.
-  - Delete `winhttp.dll` at any time to return immediately to 100% vanilla and continue the exact same saves solo or with fewer players.
+- **Per-player co-op saves** (since v0.1.3): each player's builds and money are kept beside the game's save, so a co-op campaign can be continued with the same players in any join order, with fewer, more or different players, or without the mod (see [Co-op saves](#co-op-saves)).
+- **Drop-In**:
+  - Leaves `zombies-arent-real.exe`, `steam_api64.dll` and `config.ini` untouched. The game's own campaign save (`steam_cloud/progress/*.progress`) is still written by the game, in its own format; when the host saves a co-op game the mod fills in the team's money there (see [Co-op saves](#co-op-saves)), so a game without the mod can still continue it.
+  - Delete `winhttp.dll` to return to the vanilla game. A save made in a 3+ player game then continues solo or as a vanilla 2-player game: all guest builds go to the one vanilla guest, and the game's own money limits apply (see [Without the mod](#without-the-mod)).
   - Mid-session guest disconnects do not kick remaining players; players joining mid-battle wait cleanly for the next stage/retry without stalling lockstep.
 - **Build check**: the mod only patches the game build it was made for; after a game update it switches itself off (the game runs normally) until the mod is updated.
 
@@ -78,6 +79,50 @@ Everything here is for show: none of it goes into the battle simulation, its com
 - **Main menu**: with three or more players the co-op button says `3P  CONNECTED` (the game cuts the names to 16 letters there, which made the button run over QUIT in a small window).
 - Notices: when a player without the mod joins, the host's notice fits a small window: *CO-OP: Player 2 has no More Players: 2P game.* The game shows these on the menus' status line, not during planning.
 - Network: three mod messages (`PLAYER_COLORS`, `CURSORS`, `OWNER_MAP`); an older version of the mod ignores them. Since v0.1.2 `PLAYER_COLORS` from the host carries the colour each player shows as, and `OWNER_MAP` lists the host's own builds too (the game writes a stage's new builds as `p ...` lines for everyone, the host's included).
+
+## Co-op saves
+The game itself saves a co-op campaign for two players: the host, and one partner whose builds and money are kept as one block. With three or more players that block mixed every guest together. Since v0.1.3 the host's mod also writes a record of who is who.
+
+**Where.** `mods/saves/progress/<campaign>.coop.ini` beside the game's own `steam_cloud/progress/<campaign>.progress` (only the host writes or reads it). It lists each player's slot: their IDs, name, colour, money (`cash`, and `carry` for money carried from the last won stage) and their builds. It also holds a fingerprint of the game's save, so a record that no longer matches it (the save was played on without the mod, or replaced) is not used.
+
+**Player IDs.** Players are matched to their own builds and money by ID, not by the order they join in:
+- over Steam: the player's Steam ID, taken from the connection (an ID a player states is ignored);
+- over direct IP (`--coop-host` / `--coop-join`): a random 128-bit ID made on first launch, kept in `[identity] player_id` and sent when joining. Delete that line to become a new player.
+
+A player who takes over a slot keeps the slot's old IDs and adds their own (written at the next save), so the next continue finds them by either.
+
+**Continuing a co-op save.** The host decides when CONTINUE is pressed, for everyone in the lobby then:
+- **A known player** gets their own builds and money back, whatever order they join in.
+- **A player whose ID is not in the save** (`unknown_players`): `take_over` (default) gives them the builds and money of a saved player who is not here (the lowest slot first) and tells everyone (*Sam took over Player 3's builds*); `fresh` starts them with the normal stage money for the player count.
+- **Two players with one ID** (a copied ini): the first in join order keeps the slot; the other counts as unknown.
+- **Saved players who are not here** (`absent_builds`): with `keep` (default) their builds stay on the map, locked (still fighting, shown as *Owned by Player 4 (away)*; nobody can sell them) and their money waits for them. With `refund_to_team` their money is shared equally among the players here (their builds stay locked).
+- **Player count changed:** a mid-planning save's money is moved to the new count the same way as when a player joins or leaves while planning (`money_rescale`); a stage-start save gives everyone this stage's money for the new count on top of their own carried money.
+
+**Joining after CONTINUE.** A saved player who joins later gets their builds and money back at once. A new ID that joins later takes over an absent slot only provisionally: if the slot's owner arrives before the next battle starts, the owner gets it back (with the money it holds then) and the newcomer moves to another free slot or starts fresh (*Player 4 is back and has their builds again; Sam moved on*). At battle start every provisional takeover becomes final. A player who leaves while planning keeps their slot: their builds stay locked and their money waits for them.
+
+**Saved without a record.** A save with no matching record (made by an older version, or played on without the mod) is still continued: the guest builds are shared by all guests (any guest can change them; shown as *Owned by the guests (shared)*) and the saved guest money is split equally among the guests here.
+
+**Checks.** Each step of a continue (assignment, takeover, absent players, refunds) is checked: no build may appear or vanish and no money may be created. A player whose step fails starts fresh instead, the host is told, and the log says why. The log (`debug_log`) has one `ASSIGN` line per player, `ABSENT` / `RESTORE` / `RECLAIM` / `CONFIRM` lines, and `INVARIANT FAIL` when a check fails.
+
+### Without the mod
+When the mod saves, it also writes the team's money into the game's own fields, so removing the mod never creates money:
+- a mid-planning save gives the one vanilla guest all guests' money and builds; a solo continue's money is the team's savings without the extra players' stage grants;
+- a results-screen (stage-start) save keeps every guest's leftover as the vanilla guest's carried money. `start_save_solo` chooses the host's carried money: `vanilla_2p` (default) its own leftover, so a solo continue loses the guests' leftovers; `fair` the whole team's, so a vanilla 2-player host then starts with more than its own share.
+
+The game limits a player's planning money per stage (measured: $20,406.86 at Miami stage 4). With the mod removed, money above that limit is lost: a solo player or the one vanilla guest holding a big team's money is cut to it. In the same test the host kept its own $12,280.90 and the guest's $37,254.30 became $20,406.86.
+
+### Settings (`[saves]`, the host's count; on the MODS page under CO-OP SAVES)
+| Setting | Values (default first) |
+|---|---|
+| `player_ids` | `on` (match by ID) / `off` (match by join order) |
+| `unknown_players` | `take_over` / `fresh` |
+| `absent_builds` | `keep` / `refund_to_team` / `give_host` (not done yet in v0.1.3: works like `keep`) |
+| `start_save_solo` | `vanilla_2p` / `fair` |
+
+### Limits
+- The record stays on the host's PC: Steam Cloud does not sync `mods/`, and a new host continues without it (shared builds, money split).
+- After the last stage of a campaign there is no save to continue, so a takeover confirmed in that battle is not written.
+- Over direct IP the names are the ones each game sends (often *Player N*); the slots are still matched by ID.
 
 ## Mod loader
 At startup, after its own hooks, `winhttp.dll` loads:

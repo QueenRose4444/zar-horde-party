@@ -71,6 +71,13 @@ unsafe extern "C" fn detour_partner_carry() -> f32 {
     out
 }
 
+/// The carried savings vanilla's WHERE builder puts in (`FN_PARTNER_CARRY`, through the detour
+/// above). Takes the state lock: call it without holding it.
+pub unsafe fn partner_carry_now() -> f32 {
+    let f: FnPartnerCarry = unsafe { std::mem::transmute(game::base() + rva::FN_PARTNER_CARRY) };
+    unsafe { f() }
+}
+
 /// Announce our current planning loadout (`0x98` bytes at `0x723510`). Guests send it right before
 /// every READY (see `transport::detour_link_send`), so the host's battle table always holds the
 /// loadout each guest readied with (B3). Battle stocks are never set from this message.
@@ -176,6 +183,10 @@ unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
     let out = r + adj;
     if crate::logger::verbose() {
         mod_log!("Stage cash ({n} players): vanilla {r} -> {out} (grant share {grant:.3}, carry {a1_mod}).");
+    }
+    if side == 0 {
+        // One player's stage money per count, for the co-op save's rescales (this stage's).
+        unsafe { crate::hooks::save_hooks::refresh_stage_terms(ctx) };
     }
     out
 }

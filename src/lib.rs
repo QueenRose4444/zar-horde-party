@@ -2,6 +2,7 @@ pub mod build_check;
 pub mod charges;
 pub mod config;
 pub mod coop_book;
+pub mod coop_save;
 pub mod early_init;
 pub mod game;
 pub mod hashbook;
@@ -123,6 +124,7 @@ unsafe fn start_mod() {
     let cfg_allow_unknown = cfg.allow_unknown_build;
     state::init(cfg, game_dir.clone());
     modkit::registry::add(modkit::more_players::entry());
+    modkit::registry::add(modkit::more_players::saves_entry());
 
     unsafe { install_more_players(&exe_path(), cfg_allow_unknown, t0) };
 

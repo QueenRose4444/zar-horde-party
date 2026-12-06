@@ -18,6 +18,9 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Host slot index (0 = host, 1..=7 = guests).
 pub const HOST_SLOT: u8 = 0;
 
+/// Highest slot number a sidecar may hold (8 players: host 0 and guests 1..=7).
+pub const MAX_SLOT: u8 = 7;
+
 /// Relative tolerance used by [`check_invariant`] for team cash conservation.
 const CASH_REL_TOL: f64 = 1e-6;
 
@@ -141,7 +144,13 @@ pub struct CoopBook {
     pub stage: u32,
     pub resume_kind: ResumeKind,
     pub fingerprint: u64,
+    /// Player count the planning cash in this book was granted (or last rescaled) for, so a
+    /// continue with another count can rescale it (`0` = not recorded).
+    pub money_players: u32,
     pub slots: Vec<SlotRecord>,
+    /// Builds of the shared guest group (a save continued without its per-player record, option
+    /// B): every guest may edit them and a sale refunds the seller. Written `group_line = ..`.
+    pub group_lines: Vec<String>,
 }
 
 impl CoopBook {
@@ -168,6 +177,10 @@ pub fn to_ini(book: &CoopBook) -> String {
     let _ = writeln!(out, "stage = {}", book.stage);
     let _ = writeln!(out, "resume_kind = {}", book.resume_kind.as_str());
     let _ = writeln!(out, "fingerprint = 0x{:016x}", book.fingerprint);
+    let _ = writeln!(out, "money_players = {}", book.money_players);
+    for line in &book.group_lines {
+        let _ = writeln!(out, "group_line = {line}");
+    }
 
     for slot in &book.slots {
         out.push('\n');
@@ -273,6 +286,8 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
     let mut stage: Option<u32> = None;
     let mut resume_kind: Option<ResumeKind> = None;
     let mut fingerprint: Option<u64> = None;
+    let mut money_players: u32 = 0;
+    let mut group_lines: Vec<String> = Vec::new();
 
     let mut slots: Vec<SlotRecord> = Vec::new();
     let mut seen_slots: BTreeSet<u8> = BTreeSet::new();
@@ -296,6 +311,12 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
                     .trim()
                     .parse::<u8>()
                     .map_err(|e| format!("line {}: invalid slot header [{header}]: {e}", line_no + 1))?;
+                if slot_num > MAX_SLOT {
+                    return Err(format!(
+                        "line {}: slot {slot_num} out of range (0..={MAX_SLOT})",
+                        line_no + 1
+                    ));
+                }
                 if !seen_slots.insert(slot_num) {
                     return Err(format!("line {}: duplicate [slot {slot_num}] section", line_no + 1));
                 }
@@ -347,6 +368,13 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
                             .map_err(|e| format!("line {}: {e}", line_no + 1))?,
                     );
                 }
+                "money_players" => {
+                    money_players = raw_v
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|e| format!("line {}: invalid money_players: {e}", line_no + 1))?;
+                }
+                "group_line" => group_lines.push(verbatim.to_string()),
                 _ => {} // Unknown keys are ignored for forward compatibility.
             },
             Section::Slot(b) => match key.as_str() {
@@ -402,7 +430,7 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
     let fingerprint =
         fingerprint.ok_or_else(|| "[book] missing required key 'fingerprint'".to_string())?;
 
-    Ok(CoopBook { campaign_key, stage, resume_kind, fingerprint, slots })
+    Ok(CoopBook { campaign_key, stage, resume_kind, fingerprint, money_players, slots, group_lines })
 }
 
 /// Read and parse a sidecar file from disk (`Ok(None)` when the file does not exist).
@@ -829,10 +857,21 @@ pub fn reclaim(
 
 /// Battle start: every provisional takeover becomes final.
 pub fn confirm(assignment: &Assignment) -> Assignment {
+    confirm_where(assignment, |_| true)
+}
+
+/// Battle start with spectators: only the provisional takeovers of the battle's `members`
+/// (session slots) become final; a player who sits the battle out can still be reclaimed.
+pub fn confirm_members(assignment: &Assignment, members: &[u8]) -> Assignment {
+    confirm_where(assignment, |s| members.contains(&s))
+}
+
+fn confirm_where(assignment: &Assignment, keep: impl Fn(u8) -> bool) -> Assignment {
     let mut out = assignment.clone();
     for (session_slot, outcome) in &mut out.per_joiner {
         if let Outcome::TakeOver { original, provisional } = outcome
             && *provisional
+            && keep(*session_slot)
         {
             *provisional = false;
             out.log.push(format!(
@@ -843,7 +882,9 @@ pub fn confirm(assignment: &Assignment) -> Assignment {
     out
 }
 
-/// Update `book` for the next save after a confirmed assignment, returning `(updated_book, log)`.
+/// Update `book` for the next save after a confirmed assignment, returning
+/// `(updated_book, log, fresh_added_cash)`; `fresh_added_cash` is the sum of the cash of every
+/// fresh slot actually created, so a caller can run [`check_invariant`] with it directly.
 ///
 /// This function is idempotent: calling it again with the same assignment produces an identical
 /// book:
@@ -856,9 +897,10 @@ pub fn confirm(assignment: &Assignment) -> Assignment {
 ///   `book full: <name> not recorded` is logged.
 /// - A `Fresh` joiner with no ID cannot be matched across sessions and is not added to the book
 ///   (logged and skipped), keeping repeated calls idempotent.
-pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Vec<String>) {
+pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Vec<String>, f64) {
     let mut out = book.clone();
     let mut log = Vec::new();
+    let mut fresh_added = 0.0;
     for (idx, &(session_slot, outcome)) in assignment.per_joiner.iter().enumerate() {
         let joiner = assignment
             .joiners
@@ -896,7 +938,7 @@ pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Ve
                     continue;
                 }
                 let Some(next_slot) =
-                    (1u8..=7).find(|n| !out.slots.iter().any(|s| s.slot == *n))
+                    (1u8..=MAX_SLOT).find(|n| !out.slots.iter().any(|s| s.slot == *n))
                 else {
                     log.push(format!("book full: {name} not recorded"));
                     continue;
@@ -912,6 +954,7 @@ pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Ve
                     loadout: Vec::new(),
                     lines: Vec::new(),
                 });
+                fresh_added += cash;
                 log.push(format!(
                     "RECORD fresh slot={next_slot} id={} name={name} cash={cash:.2}",
                     id.to_text()
@@ -919,7 +962,7 @@ pub fn record_aliases(book: &CoopBook, assignment: &Assignment) -> (CoopBook, Ve
             }
         }
     }
-    (out, log)
+    (out, log, fresh_added)
 }
 
 fn line_multiset<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
@@ -973,13 +1016,18 @@ pub fn check_invariant_with_refunds(
     }
 
     let before_lines = line_multiset(
-        before.slots.iter().flat_map(|s| s.lines.iter().map(String::as_str)),
+        before
+            .slots
+            .iter()
+            .flat_map(|s| s.lines.iter().map(String::as_str))
+            .chain(before.group_lines.iter().map(String::as_str)),
     );
     let after_lines = line_multiset(
         after
             .slots
             .iter()
             .flat_map(|s| s.lines.iter().map(String::as_str))
+            .chain(after.group_lines.iter().map(String::as_str))
             .chain(refunded_lines.iter().map(String::as_str)),
     );
 
@@ -1207,6 +1255,8 @@ mod tests {
             stage: 2,
             resume_kind: ResumeKind::Board,
             fingerprint: fingerprint(2, &lines, 6327.9, 1367.5),
+            money_players: 4,
+            group_lines: Vec::new(),
             slots: vec![
                 SlotRecord {
                     slot: 0,
@@ -1333,6 +1383,21 @@ mod tests {
         // Duplicate slot section refused.
         let dup = format!("{text}\n[slot 0]\nname = x\ncolor = 1 2 3\nlast_seen = 0\ncash = 0.0\ncarry = 0.0\n");
         assert!(from_ini(&dup).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn ini_rejects_slots_above_7_and_reads_money_players_as_optional() {
+        let text = to_ini(&sample_4p_book());
+        let slot = |n: u32| format!("{text}\n[slot {n}]\nname = x\ncolor = 1 2 3\nlast_seen = 0\ncash = 0.0\ncarry = 0.0\n");
+        // Slot 7 (the eighth player) is the highest a sidecar may hold.
+        assert_eq!(from_ini(&slot(7)).unwrap().slots.len(), 5);
+        for bad in [8, 9, 200, 255] {
+            assert!(from_ini(&slot(bad)).unwrap_err().contains("out of range"), "slot {bad}");
+        }
+        // A sidecar written without money_players reads as 0 (not recorded).
+        let without = text.replace("money_players = 4\n", "");
+        assert_eq!(from_ini(&without).unwrap().money_players, 0);
+        assert!(from_ini(&text.replace("money_players = 4", "money_players = x")).is_err());
     }
 
     #[test]
@@ -1658,7 +1723,9 @@ mod tests {
         );
 
         // Before confirm, provisional takeover must not write an alias yet.
-        let (before_confirm, _) = record_aliases(&book, &a);
+        let (before_confirm, _, added0) = record_aliases(&book, &a);
+        // The provisional takeover adds nothing; Newbie's fresh slot is created at once.
+        assert_eq!(added0, cfg.fresh_cash);
         assert!(!before_confirm.slot(3).unwrap().ids.contains(&STEAM_SAM));
         assert!(check_invariant(&book, &before_confirm, cfg.fresh_cash).is_ok());
 
@@ -1668,7 +1735,8 @@ mod tests {
             confirmed.per_joiner[3],
             (3, Outcome::TakeOver { original: 3, provisional: false })
         );
-        let (updated, log) = record_aliases(&book, &confirmed);
+        let (updated, log, added) = record_aliases(&book, &confirmed);
+        assert_eq!(added, cfg.fresh_cash);
         assert_eq!(updated.slot(3).unwrap().ids, vec![LOCAL_P4, STEAM_SAM]);
         assert_eq!(updated.slot(1).unwrap().ids, vec![STEAM_P2]); // Known unchanged
         let fresh_slot = updated.slot(4).expect("fresh slot 4 created");
@@ -1688,7 +1756,8 @@ mod tests {
             log: Vec::new(),
             joiners: vec![joiner(3, Some(STEAM_SAM), "Sam", false)],
         };
-        let (twice, _) = record_aliases(&updated, &a_takeover_only);
+        let (twice, _, added_twice) = record_aliases(&updated, &a_takeover_only);
+        assert_eq!(added_twice, 0.0);
         assert_eq!(twice.slot(3).unwrap().ids, vec![LOCAL_P4, STEAM_SAM]);
         assert!(check_invariant(&updated, &twice, 0.0).is_ok());
     }
@@ -1711,7 +1780,10 @@ mod tests {
         );
         let confirmed = confirm(&a);
 
-        let (first, log1) = record_aliases(&book, &confirmed);
+        let (first, log1, added1) = record_aliases(&book, &confirmed);
+        // Only Newbie's slot was created (Anon has no id): its cash is the cash added.
+        assert_eq!(added1, cfg.fresh_cash);
+        assert!(check_invariant(&book, &first, added1).is_ok());
         assert_eq!(first.slot(3).unwrap().ids, vec![LOCAL_P4, STEAM_SAM]);
         assert_eq!(first.slots.len(), 5);
         assert_eq!(first.slot(4).unwrap().ids, vec![STEAM_NEW]);
@@ -1719,7 +1791,8 @@ mod tests {
         assert!(check_invariant(&book, &first, cfg.fresh_cash).is_ok());
 
         // Second call on the same assignment changes nothing and holds the invariant.
-        let (second, _log2) = record_aliases(&first, &confirmed);
+        let (second, _log2, added2) = record_aliases(&first, &confirmed);
+        assert_eq!(added2, 0.0);
         assert_eq!(second, first);
         assert!(check_invariant(&first, &second, 0.0).is_ok());
     }
@@ -1750,7 +1823,8 @@ mod tests {
             joiners: vec![extra_joiner],
         };
 
-        let (after, log) = record_aliases(&book, &assignment);
+        let (after, log, added) = record_aliases(&book, &assignment);
+        assert_eq!(added, 0.0);
         assert_eq!(after, book);
         assert!(after.slots.iter().all(|s| s.slot <= 7));
         assert!(
@@ -1962,6 +2036,8 @@ mod tests {
             stage: 2,
             resume_kind: ResumeKind::Start,
             fingerprint: 0,
+            money_players: 2,
+            group_lines: Vec::new(),
             slots: vec![
                 SlotRecord {
                     slot: 0,
@@ -1992,5 +2068,43 @@ mod tests {
         assert!((p.gmoney - 0.0).abs() < 1e-9);
         assert!((p.guest_carry - 1154.0).abs() < 1e-9);
         assert!((p.board_money_solo - 2194.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_lines_roundtrip_and_count_in_the_invariant() {
+        let mut book = sample_4p_book();
+        book.group_lines = vec!["p wall = 1 2 3 4".to_string(), "p garrison = 9 9 1".to_string()];
+        let back = from_ini(&to_ini(&book)).unwrap();
+        assert_eq!(back, book);
+        // Moving a group line into a slot keeps the multiset; dropping one breaks it.
+        let mut moved = book.clone();
+        let l = moved.group_lines.pop().unwrap();
+        moved.slots[1].lines.push(l);
+        assert!(check_invariant(&book, &moved, 0.0).is_ok());
+        let mut dropped = book.clone();
+        dropped.group_lines.pop();
+        assert!(check_invariant(&book, &dropped, 0.0).is_err());
+    }
+
+    #[test]
+    fn confirm_members_leaves_spectators_provisional() {
+        let joiners = vec![
+            Joiner { session_slot: 2, id: Some(STEAM_SAM), name: "Sam".into(), provisional: true },
+            Joiner { session_slot: 3, id: Some(STEAM_NEW), name: "New".into(), provisional: true },
+        ];
+        let a = Assignment {
+            per_joiner: vec![
+                (2, Outcome::TakeOver { original: 2, provisional: true }),
+                (3, Outcome::TakeOver { original: 3, provisional: true }),
+            ],
+            absent: vec![],
+            log: vec![],
+            joiners,
+        };
+        let c = confirm_members(&a, &[0, 2]);
+        assert_eq!(c.per_joiner[0].1, Outcome::TakeOver { original: 2, provisional: false });
+        assert_eq!(c.per_joiner[1].1, Outcome::TakeOver { original: 3, provisional: true });
+        let all = confirm(&a);
+        assert!(all.per_joiner.iter().all(|(_, o)| matches!(o, Outcome::TakeOver { provisional: false, .. })));
     }
 }

@@ -1,0 +1,1065 @@
+//! Per-player co-op saves (v0.1.3), the game side. The decisions are in `coop_save` (pure); this
+//! module reads and writes the game around them (docs/handoff/research/save-hooks-v0.1.3.md):
+//!
+//! - Hook A, the co-op snapshot `sub_1403c5880` (host, right before every resume save): forces
+//!   vanilla's gate for that call so the guests' builds always go into the save (the stage-start
+//!   save had none with the mod), then writes the whole team's money into the vanilla fields, so a
+//!   game without the mod keeps it. The per-slot record waits for Hook B.
+//! - Hook B, `progress_save` `sub_1403134a0`: once the `.progress` is on disk, the record goes to
+//!   `mods/saves/<dir>/<campaign>.coop.ini` with the file's fingerprint.
+//! - The campaign start `sub_1404073b0` (and `progress_load`): a continue reads the record and
+//!   decides who gets which slot before any WHERE or Plan goes out.
+//! - Hook E, the board resume `sub_1402d2340`: after vanilla rebuilt its guest build list, every
+//!   build gets its owner (a player here, a parked slot, or the shared group), and the host's
+//!   own money is settled.
+//! - Joins, leaves and battle starts (called from `transport`): a late joiner gets its slot
+//!   (provisional until it plays a battle), a leaver's slot is parked with its money.
+//!
+//! Every hook here runs on the game's main thread; none holds the state lock across vanilla.
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::config::{MoneyRescale, StartSaveSolo, MAX_SUPPORTED_PLAYERS};
+use crate::coop_book::{self, AssignConfig, CoopBook, Joiner, Outcome, PlayerId, ResumeKind, HOST_SLOT};
+use crate::coop_save::{self, LiveSlot, SaveSession, Source};
+use crate::game::{self, rva};
+use crate::hooks::{lockstep, plan_host, planning, steam_lobby, transport};
+use crate::mod_log;
+use crate::paths;
+use crate::plan::{self, GROUP, ORPHAN};
+use crate::protocol::{self, wrap_envelope, CashReport};
+use crate::state::{self, ModState};
+
+type FnProgressSave = unsafe extern "C" fn(*mut u8, *mut c_void) -> usize;
+type FnCoopSnapshot = unsafe extern "C" fn(u8, *mut c_void) -> usize;
+type FnCtxOnly = unsafe extern "C" fn(*mut c_void) -> usize;
+type FnProgressLoad = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> usize;
+type FnCampaignStart = unsafe extern "C" fn(*mut c_void, u8, u8, u8, u8, u8, *mut c_void) -> usize;
+
+static ORIG_PROGRESS_SAVE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_COOP_SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_BOARD_RESUME: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PROGRESS_LOAD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CAMPAIGN_START: AtomicUsize = AtomicUsize::new(0);
+
+/// The record Hook A made, written by Hook B once the `.progress` is on disk.
+static PENDING_SAVE: Mutex<Option<CoopBook>> = Mutex::new(None);
+/// A continue is under way: read the save once the progress struct is loaded.
+static LOAD_PENDING: AtomicBool = AtomicBool::new(false);
+/// `progress_load` ran since the campaign start began.
+static P_LOADED: AtomicBool = AtomicBool::new(false);
+/// What Hook E still has to do after the continue's decisions.
+static PENDING_APPLY: Mutex<Option<PendingApply>> = Mutex::new(None);
+/// One player's stage money for each player count (vanilla's `calc_stage_money`), this stage.
+static TERMS: Mutex<Option<Terms>> = Mutex::new(None);
+/// Set once vanilla's stage-cash call has given this stage's terms (cleared at a campaign start).
+static STAGE_TERMS_READY: AtomicBool = AtomicBool::new(false);
+/// Serial of CASH_ADJUST messages (host) / the last one applied (guest).
+static ADJUST_SERIAL: AtomicU32 = AtomicU32::new(0);
+static WHERE_CHECKED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct Terms {
+    /// `calc_stage_money(grant share for n, 1.0)`: n = 0..=8 (0 = no grant).
+    with_carry: [f64; 9],
+}
+
+impl Terms {
+    fn stage(&self, n: u32) -> f64 {
+        self.with_carry[(n as usize).min(8)]
+    }
+    /// The grant of one player for n players (the carry and the fixed part cancel).
+    fn grant(&self, n: u32) -> f64 {
+        self.stage(n) - self.with_carry[0]
+    }
+    /// A new player's stage money for n players: the grant alone (no carried savings).
+    /// Not `calc_stage_money(share, 0.0)`: that is relative to the host's own carry (measured
+    /// at Miami stage 4 with the host carrying 8183.40: -4085.50 where a new player gets 4097.50).
+    fn fresh(&self, n: u32) -> f64 {
+        self.grant(n)
+    }
+}
+
+struct PendingApply {
+    source: Source,
+    kind: ResumeKind,
+    saved_lines: Vec<(u8, Vec<String>)>,
+    refund_share: f64,
+    takeovers: Vec<(u8, u8)>,
+    failed: Vec<u8>,
+    book_n: u32,
+    n_now: u32,
+    host_carry: Option<f64>,
+    /// The rescale put in the guests' restore cash at the load (provisional: see Hook E).
+    rescale: f64,
+}
+
+unsafe fn rd<T: Copy>(r: usize) -> T {
+    unsafe { *game::ptr_at::<T>(r) }
+}
+
+unsafe fn wr<T>(r: usize, v: T) {
+    unsafe { *game::ptr_at::<T>(r) = v }
+}
+
+/// The co-op host of a modded session.
+pub(crate) fn is_host_coop() -> bool {
+    let host = unsafe { rd::<u8>(rva::COOP_PHASE) == 2 && rd::<u8>(rva::COOP_SIDE) == 0 };
+    host && !state::vanilla_session()
+}
+
+fn link_is_steam() -> bool {
+    unsafe { rd::<u8>(rva::LINK_KIND) == 3 }
+}
+
+fn in_stage() -> bool {
+    crate::players::is_stage_state(unsafe { rd::<i64>(rva::GAME_STATE) })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn rgb(c: crate::config::Rgb) -> [u8; 3] {
+    [c.r, c.g, c.b]
+}
+
+// ---------------------------------------------------------------- players and IDs
+
+fn host_joiner(st: &ModState, my_sid: u64) -> Joiner {
+    let id = if my_sid != 0 { Some(PlayerId::Steam(my_sid)) } else { st.local_config.player_id.map(PlayerId::Local) };
+    Joiner { session_slot: 0, id, name: st.name_of(0), provisional: false }
+}
+
+/// A guest's ID: its Steam ID over Steam (the transport proves it; a stated one is ignored), else
+/// the ID its MOD_HELLO stated.
+fn guest_joiner(st: &ModState, pid: u8, steam: bool, provisional: bool) -> Joiner {
+    let p = &st.peers[pid as usize % MAX_SUPPORTED_PLAYERS];
+    let id = if steam {
+        (p.steam_id != 0).then_some(PlayerId::Steam(p.steam_id))
+    } else {
+        p.player_key.map(PlayerId::Local)
+    };
+    Joiner { session_slot: pid, id, name: st.name_of(pid), provisional }
+}
+
+fn my_sid() -> u64 {
+    if link_is_steam() { unsafe { steam_lobby::my_steam_id() } } else { 0 }
+}
+
+fn assign_cfg(cfg: &crate::config::ModConfig, fresh_cash: f64) -> AssignConfig {
+    AssignConfig { player_ids: cfg.player_ids, unknown: cfg.unknown_players, fresh_cash }
+}
+
+/// The session's slots, made from the players here when there is none yet (a new campaign).
+/// `except`: a player joining now, who goes through `on_guest_joined` instead.
+fn ensure_session(st: &mut ModState, sid: u64, except: Option<u8>) {
+    if st.saves.is_some() {
+        return;
+    }
+    let steam = sid != 0;
+    let stem = paths::progress_stem(&unsafe { game::progress_key() });
+    let host = host_joiner(st, sid);
+    let mut s = SaveSession::new(&stem, &host, assign_cfg(&st.session_config, 0.0));
+    for g in st.active_guests() {
+        if Some(g) == except {
+            continue;
+        }
+        let j = guest_joiner(st, g, steam, false);
+        s.add_slot(g, &j, g);
+    }
+    mod_log!("Co-op save slots started for {stem}: {:?}.", s.holder);
+    st.saves = Some(s);
+}
+
+/// A guest's planning cash as the host knows it: from its edits, else its own last report, else
+/// the cash a save gave it back.
+unsafe fn guest_cash(st: &ModState, pid: u8) -> Option<f32> {
+    let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) } as u32;
+    unsafe { plan_host::known_cash(st, pid) }
+        .or_else(|| st.peers[pid as usize % MAX_SUPPORTED_PLAYERS].cash_report.filter(|(r, _)| r.stage == stage).map(|(r, _)| r.money))
+        .or(st.planners[pid as usize % MAX_SUPPORTED_PLAYERS].restore_cash)
+}
+
+/// A guest's money at its last battle start (its leftover once the battle is won).
+fn guest_start_cash(st: &ModState, pid: u8) -> Option<f32> {
+    let i = pid as usize % MAX_SUPPORTED_PLAYERS;
+    st.planners[i].start_cash.or_else(|| st.peers[i].cash_report.map(|(r, _)| r.battle_start))
+}
+
+// ---------------------------------------------------------------- stage money
+
+/// Work out one player's stage money for every count, for this stage (vanilla's own
+/// `calc_stage_money`, not the detour, so no lock is taken inside).
+pub unsafe fn refresh_terms(ctx: *mut c_void) {
+    let cfg = state::lock().session_config.clone();
+    let calc = |g: f32, c: f32| f64::from(unsafe { planning::orig_calc_stage_money(g, c, ctx) });
+    let mut t = Terms { with_carry: [0.0; 9] };
+    t.with_carry[0] = calc(0.0, 1.0);
+    for n in 1..=8usize {
+        t.with_carry[n] = calc(cfg.per_player_grant_share(n), 1.0);
+    }
+    *TERMS.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+}
+
+/// The same from vanilla's own stage-cash call (side 0): the terms of the stage being played.
+/// At a continue's campaign start the stage is not set up yet, so terms worked out there are not
+/// this stage's (measured: a 4 -> 3 player rescale of +41.67 there, +273.17 from here).
+pub unsafe fn refresh_stage_terms(ctx: *mut c_void) {
+    unsafe { refresh_terms(ctx) };
+    STAGE_TERMS_READY.store(true, Ordering::SeqCst);
+}
+
+fn terms() -> Option<Terms> {
+    *TERMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- Hook A: the snapshot
+
+unsafe extern "C" fn detour_coop_snapshot(mode: u8, ctx: *mut c_void) -> usize {
+    let orig: FnCoopSnapshot = unsafe { std::mem::transmute(ORIG_COOP_SNAPSHOT.load(Ordering::Relaxed)) };
+    if !is_host_coop() {
+        return unsafe { orig(mode, ctx) };
+    }
+    unsafe { refresh_terms(ctx) };
+    let phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
+    // The flag vanilla checks first for this mode (save-hooks-v0.1.3.md 1.4); with the mod it is
+    // often clear (START carries each guest's own gmoney), which left the guests out of the save.
+    let gate = match mode {
+        1 => rva::GUEST_GMONEY_VALID,
+        2 if phase == 0 => rva::GUEST_CASH_KNOWN,
+        2 => rva::GUEST_GMONEY_VALID,
+        _ => rva::PARTNER_CARRY_SET,
+    };
+    let saved = unsafe { rd::<u8>(gate) };
+    unsafe { wr::<u8>(gate, 1) };
+    let r = unsafe { orig(mode, ctx) };
+    unsafe { wr::<u8>(gate, saved) };
+    unsafe { record_snapshot(mode, phase) };
+    r
+}
+
+/// After vanilla's snapshot: the team's money into the vanilla fields, and the per-slot record
+/// for Hook B.
+unsafe fn record_snapshot(mode: u8, phase: i64) {
+    let kind = if mode == 2 && unsafe { rd::<u8>(rva::PROG_RESUME_BOARD) } != 0 { ResumeKind::Board } else { ResumeKind::Start };
+    let stem = paths::progress_stem(&unsafe { game::progress_key() });
+    // P keeps the stage 0-based; the file (and the record, once Hook B reads it) counts from 1.
+    let stage = u32::try_from(unsafe { rd::<i64>(rva::PROG_RESUME_STAGE) }).unwrap_or(0).saturating_add(1);
+    let host_cash = f64::from(unsafe { rd::<f32>(rva::PROG_COOP_HOST_CASH) });
+    let host_carry = f64::from(unsafe { rd::<f32>(rva::PROG_RESUME_MONEY) });
+    let vanilla_board_money = f64::from(unsafe { rd::<f32>(rva::PROG_BOARD_MONEY) });
+    let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let sid = my_sid();
+    let t = terms();
+    let mut warns = Vec::new();
+    let (book, fair, n) = {
+        let mut st = state::lock();
+        ensure_session(&mut st, sid, None);
+        let n = st.money_n.unwrap_or_else(|| st.active_player_count()) as u32;
+        let fair = st.session_config.start_save_solo == StartSaveSolo::Fair;
+        let guests = st.active_guests();
+        let steam = sid != 0;
+        // Players without a slot yet (should not happen) get one now.
+        for &g in &guests {
+            if st.saves.as_ref().is_some_and(|s| s.slot_of(g).is_none()) {
+                let j = guest_joiner(&st, g, steam, false);
+                if let Some(s) = st.saves.as_mut() {
+                    s.add_slot(g, &j, g);
+                }
+            }
+        }
+        if kind == ResumeKind::Start {
+            if let Some(s) = st.saves.as_mut() {
+                s.parked_to_carry();
+            }
+        }
+        let Some(session) = st.saves.clone() else { return };
+        let ids_of = |slot: u8, j: &Joiner| -> Vec<PlayerId> {
+            match session.book.slot(slot) {
+                Some(r) if !r.ids.is_empty() => r.ids.clone(),
+                _ => j.id.into_iter().collect(),
+            }
+        };
+        let mut slots = Vec::new();
+        let hj = host_joiner(&st, sid);
+        slots.push(LiveSlot {
+            slot: HOST_SLOT,
+            ids: ids_of(HOST_SLOT, &hj),
+            name: st.name_of(0),
+            color: rgb(st.color_of(0)),
+            cash: if kind == ResumeKind::Board { host_cash } else { 0.0 },
+            carry: if kind == ResumeKind::Start { host_carry } else { 0.0 },
+            lines: Vec::new(),
+        });
+        for &g in &guests {
+            let Some(slot) = session.slot_of(g) else { continue };
+            let (cash, carry) = match kind {
+                ResumeKind::Board if phase == 0 => (unsafe { guest_cash(&st, g) }, None),
+                ResumeKind::Board => (guest_start_cash(&st, g).or(unsafe { guest_cash(&st, g) }), None),
+                ResumeKind::Start => (Some(0.0), guest_start_cash(&st, g)),
+            };
+            if (kind == ResumeKind::Board && cash.is_none()) || (kind == ResumeKind::Start && carry.is_none()) {
+                warns.push(format!("WARN: player {g}'s money is not known at this save; recorded as 0."));
+            }
+            let j = guest_joiner(&st, g, steam, false);
+            slots.push(LiveSlot {
+                slot,
+                ids: ids_of(slot, &j),
+                name: st.name_of(g),
+                color: rgb(st.color_of(g)),
+                cash: f64::from(cash.unwrap_or(0.0)),
+                carry: f64::from(carry.unwrap_or(0.0)),
+                lines: st.owners.lines_of(g),
+            });
+        }
+        for (&slot, p) in &session.parked {
+            let rec = session.book.slot(slot);
+            // Parked cash is for the count when its player left: move it to this save's count.
+            let from = if p.money_n == 0 { session.book.money_players } else { p.money_n };
+            let d = match (kind, t) {
+                (ResumeKind::Board, Some(t)) if p.cash != 0.0 && from != 0 && from != n => t.stage(n) - t.stage(from),
+                _ => 0.0,
+            };
+            slots.push(LiveSlot {
+                slot,
+                ids: rec.map(|r| r.ids.clone()).unwrap_or_default(),
+                name: rec.map(|r| r.name.clone()).unwrap_or_default(),
+                color: rec.map_or([0, 0, 0], |r| r.color),
+                cash: if p.cash != 0.0 { p.cash + d } else { 0.0 },
+                carry: p.carry,
+                lines: st.owners.lines_of(plan::parked_owner(slot)),
+            });
+        }
+        let mut group = st.owners.lines_of(GROUP);
+        group.extend(st.owners.lines_of(ORPHAN));
+        group.extend(owned.iter().filter(|l| st.owners.get(l).is_none()).cloned());
+        let book = coop_save::build_save_book(&stem, stage, kind, n, slots, group, now_secs());
+        (book, fair, n)
+    };
+    for w in warns {
+        mod_log!("{w}");
+    }
+    let grant = t.map_or(0.0, |t| t.grant(n));
+    let f = coop_save::vanilla_fields(&book, vanilla_board_money, grant, fair);
+    unsafe {
+        wr::<u8>(rva::PROG_COOP_PRESENT, 1);
+        wr::<f32>(rva::PROG_COOP_CARRY, f.carry);
+        if mode == 2 {
+            wr::<f32>(rva::PROG_COOP_GMONEY, f.gmoney);
+        }
+        if let Some(b) = f.board_money.filter(|_| kind == ResumeKind::Board) {
+            wr::<f32>(rva::PROG_BOARD_MONEY, b);
+        }
+        if let Some(m) = f.resume_money.filter(|_| kind == ResumeKind::Start) {
+            wr::<f32>(rva::PROG_RESUME_MONEY, m);
+        }
+    }
+    mod_log!(
+        "SAVE mode {mode} ({}, stage {stage}, {n} players): coop_guest = {} {:.3} {:.3} {:.3}, {} guest builds; board_money {:.3}; resume_money {:.3}; team money {:.2}.",
+        book.resume_kind.as_str(),
+        unsafe { rd::<u8>(rva::PROG_COOP_PLAYED) },
+        f.carry,
+        unsafe { rd::<f32>(rva::PROG_COOP_GMONEY) },
+        unsafe { rd::<f32>(rva::PROG_COOP_HOST_CASH) },
+        owned.len(),
+        unsafe { rd::<f32>(rva::PROG_BOARD_MONEY) },
+        unsafe { rd::<f32>(rva::PROG_RESUME_MONEY) },
+        book.total_cash_and_carry()
+    );
+    for s in &book.slots {
+        mod_log!(
+            "SAVE slot {} {} ids [{}]: cash {:.2}, carry {:.2}, {} builds.",
+            s.slot,
+            s.name,
+            s.ids.iter().map(|i| i.to_text()).collect::<Vec<_>>().join(", "),
+            s.cash,
+            s.carry,
+            s.lines.len()
+        );
+    }
+    *PENDING_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(book);
+}
+
+// ---------------------------------------------------------------- Hook B: progress_save
+
+unsafe extern "C" fn detour_progress_save(p: *mut u8, ctx: *mut c_void) -> usize {
+    let orig: FnProgressSave = unsafe { std::mem::transmute(ORIG_PROGRESS_SAVE.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(p, ctx) };
+    if p as usize != game::base() + rva::PROGRESS {
+        return r;
+    }
+    let Some(mut book) = PENDING_SAVE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return r };
+    let key = unsafe { game::progress_key() };
+    if key.is_empty() {
+        return r;
+    }
+    let dir = paths::progress_dir_for(&unsafe { game::progress_dir_flags() });
+    let game_dir = state::lock().game_dir.clone();
+    let path = paths::progress_file_path(&game_dir, dir, &key);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            mod_log!("WARN: co-op save record not written: could not read {} ({e}).", path.display());
+            return r;
+        }
+    };
+    let pt = coop_save::parse_progress(&text);
+    book.fingerprint = coop_save::progress_fingerprint(&pt);
+    if let Some(s) = pt.resume_stage {
+        book.stage = s;
+    }
+    let side = paths::coop_sidecar_path(&game_dir, dir, &key);
+    if let Some(parent) = side.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match coop_book::save_file(&side, &book) {
+        Ok(()) => mod_log!(
+            "Co-op save record written: {} (stage {}, {}, {} slots, {} shared builds, fingerprint {:016x}).",
+            side.display(),
+            book.stage,
+            book.resume_kind.as_str(),
+            book.slots.len(),
+            book.group_lines.len(),
+            book.fingerprint
+        ),
+        Err(e) => mod_log!("WARN: co-op save record not written to {}: {e}", side.display()),
+    }
+    r
+}
+
+// ---------------------------------------------------------------- continue
+
+unsafe extern "C" fn detour_campaign_start(entry: *mut c_void, a2: u8, resume: u8, a4: u8, a5: u8, a6: u8, ctx: *mut c_void) -> usize {
+    let orig: FnCampaignStart = unsafe { std::mem::transmute(ORIG_CAMPAIGN_START.load(Ordering::Relaxed)) };
+    let host = is_host_coop();
+    if host {
+        // A new campaign or a continue: the slots of the one before are done (its record is on
+        // disk), and nobody's restore cash is due any more.
+        let mut st = state::lock();
+        st.saves = None;
+        for p in st.planners.iter_mut() {
+            p.restore_cash = None;
+        }
+        drop(st);
+        *PENDING_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PENDING_APPLY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        P_LOADED.store(false, Ordering::SeqCst);
+        STAGE_TERMS_READY.store(false, Ordering::SeqCst);
+        LOAD_PENDING.store(resume != 0 && a2 == 0, Ordering::SeqCst);
+    }
+    let r = unsafe { orig(entry, a2, resume, a4, a5, a6, ctx) };
+    if host {
+        if unsafe { rd::<u8>(rva::BOARD_RESUME_PENDING) } != 0 {
+            P_LOADED.store(true, Ordering::SeqCst);
+            unsafe { load_if_pending(ctx, "campaign start") };
+        } else {
+            // No resume point: a new campaign, whose slots are made as players come.
+            LOAD_PENDING.store(false, Ordering::SeqCst);
+        }
+    }
+    r
+}
+
+unsafe extern "C" fn detour_progress_load(a: *mut c_void, b: *mut c_void, c: *mut c_void, d: *mut c_void) -> usize {
+    let orig: FnProgressLoad = unsafe { std::mem::transmute(ORIG_PROGRESS_LOAD.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(a, b, c, d) };
+    if a as usize == game::base() + rva::PROGRESS {
+        P_LOADED.store(true, Ordering::SeqCst);
+    }
+    r
+}
+
+/// Host: a continue's save is loaded: decide who gets which slot, before any WHERE or Plan for it
+/// goes out (called at the campaign start, and from those sends if they come first).
+pub unsafe fn load_if_pending(ctx: *mut c_void, why: &str) {
+    if !LOAD_PENDING.load(Ordering::SeqCst) || !P_LOADED.load(Ordering::SeqCst) || !is_host_coop() {
+        return;
+    }
+    LOAD_PENDING.store(false, Ordering::SeqCst);
+    unsafe { refresh_terms(ctx) };
+    let key = unsafe { game::progress_key() };
+    let stem = paths::progress_stem(&key);
+    let dir = paths::progress_dir_for(&unsafe { game::progress_dir_flags() });
+    let (game_dir, cfg) = {
+        let st = state::lock();
+        (st.game_dir.clone(), st.session_config.clone())
+    };
+    let ppath = paths::progress_file_path(&game_dir, dir, &key);
+    let text = match std::fs::read_to_string(&ppath) {
+        Ok(t) => t,
+        Err(e) => {
+            mod_log!("WARN: co-op continue: could not read {} ({e}); nothing restored per player.", ppath.display());
+            return;
+        }
+    };
+    let p = coop_save::parse_progress(&text);
+    let spath = paths::coop_sidecar_path(&game_dir, dir, &key);
+    let sidecar = match coop_book::load_file(&spath) {
+        Ok(b) => b,
+        Err(e) => {
+            mod_log!("WARN: co-op save record {} could not be read ({e}); treated as missing.", spath.display());
+            None
+        }
+    };
+    let host_carry = sidecar.as_ref().and_then(|b| b.slot(HOST_SLOT)).map(|s| s.carry + s.cash);
+    let book_n = sidecar.as_ref().map_or(0, |b| b.money_players);
+    let sid = my_sid();
+    // Only this stage's terms count; before vanilla's stage-cash call they are not known yet, and
+    // Hook E sets the rescale again (the first Plan with the guests' gmoney goes out after it).
+    let t = if STAGE_TERMS_READY.load(Ordering::SeqCst) { terms() } else { None };
+    let plan = {
+        let mut st = state::lock();
+        let steam = sid != 0;
+        let mut joiners = vec![host_joiner(&st, sid)];
+        for g in st.active_guests() {
+            joiners.push(guest_joiner(&st, g, steam, false));
+        }
+        let n_now = st.active_player_count() as u32;
+        let rescale = match (t, cfg.money_rescale) {
+            (Some(t), MoneyRescale::Recompute) if book_n > 0 && book_n != n_now => t.stage(n_now) - t.stage(book_n),
+            _ => 0.0,
+        };
+        let input = coop_save::LoadInput {
+            stem: &stem,
+            progress: &p,
+            sidecar,
+            joiners,
+            cfg: assign_cfg(&cfg, t.map_or(0.0, |t| t.fresh(n_now))),
+            absent_mode: cfg.absent_builds,
+            n_now,
+            rescale,
+        };
+        let plan = coop_save::plan_load(input);
+        unsafe { plan_host::evict_resident(&mut st) };
+        for (pid, r) in &plan.restore {
+            let s = &mut st.planners[*pid as usize % MAX_SUPPORTED_PLAYERS];
+            s.restore_cash = r.gmoney.map(|g| g as f32);
+            s.cash_known = false;
+            s.sale_base = None;
+        }
+        st.saves = Some(plan.session.clone());
+        let rescale_note = match (plan.session.source, plan.session.book.resume_kind) {
+            (Source::Group | Source::New, _) => "no rescale (no per-player record)".to_string(),
+            (_, ResumeKind::Start) => "no rescale (stage-start save: each player gets this stage's money)".to_string(),
+            (_, ResumeKind::Board) if t.is_none() && book_n > 0 && book_n != n_now => "rescale set at the board resume".to_string(),
+            (_, ResumeKind::Board) => format!("rescale {rescale:+.2} each"),
+        };
+        mod_log!(
+            "Co-op continue of {stem} ({why}): {:?} record, {} save, {} players here (record for {book_n}), {rescale_note}. Record: {}",
+            plan.session.source,
+            plan.session.book.resume_kind.as_str(),
+            n_now,
+            spath.display()
+        );
+        *PENDING_APPLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingApply {
+            source: plan.session.source,
+            kind: plan.session.book.resume_kind,
+            saved_lines: plan.saved_lines.clone(),
+            refund_share: plan.refund_share,
+            takeovers: plan.takeovers.clone(),
+            failed: plan.failed.clone(),
+            book_n,
+            n_now,
+            host_carry,
+            rescale,
+        });
+        plan
+    };
+    for l in &plan.log {
+        mod_log!("{l}");
+    }
+}
+
+/// Hook E: the board resume. Vanilla has rebuilt its guest build list and set the money.
+unsafe extern "C" fn detour_board_resume(ctx: *mut c_void) -> usize {
+    let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_BOARD_RESUME.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(ctx) };
+    if is_host_coop() {
+        unsafe { load_if_pending(ctx, "board resume") };
+        unsafe { apply_after_resume() };
+    }
+    r
+}
+
+unsafe fn apply_after_resume() {
+    let Some(a) = PENDING_APPLY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    let (keys, missing) = coop_save::match_lines(&a.saved_lines, &owned);
+    let mut tell_all = Vec::new();
+    let mut tell_host = Vec::new();
+    {
+        let mut st = state::lock();
+        let Some(session) = st.saves.clone() else { return };
+        st.owners.clear();
+        let mut count: BTreeMap<u8, usize> = BTreeMap::new();
+        for (line, key) in owned.iter().zip(&keys) {
+            let owner = match *key {
+                Some(slot) if slot != GROUP => match session.holder.get(&slot) {
+                    Some(&pid) if pid != 0 => pid,
+                    Some(_) => GROUP,
+                    None => plan::parked_owner(slot),
+                },
+                _ => GROUP,
+            };
+            st.owners.set(line, owner);
+            *count.entry(owner).or_insert(0) += 1;
+        }
+        mod_log!(
+            "OWNERS after the continue: {} guest builds: {}; {} saved builds not found in the game{}.",
+            owned.len(),
+            count.iter().map(|(o, n)| format!("{} x{n}", st.name_of(*o))).collect::<Vec<_>>().join(", "),
+            missing.len(),
+            if missing.is_empty() { String::new() } else { format!(" ({:?})", missing) }
+        );
+        if session.source == Source::Group && !owned.is_empty() {
+            tell_all.push(coop_save::group_notice());
+        }
+        // The host's own money: its refund_to_team share, and with `fair` its own carry only.
+        unsafe {
+            if a.refund_share != 0.0 {
+                let m = rd::<f32>(rva::LOCAL_MONEY);
+                wr::<f32>(rva::LOCAL_MONEY, m + a.refund_share as f32);
+                mod_log!("Host gets {:.2} of the absent players' money (refund_to_team): cash {m} -> {}.", a.refund_share, m + a.refund_share as f32);
+            }
+            let resume_money = f64::from(rd::<f32>(rva::PROG_RESUME_MONEY));
+            if a.kind == ResumeKind::Start
+                && a.source == Source::Sidecar
+                && let Some(hc) = a.host_carry
+                && (hc - resume_money).abs() > 0.005
+            {
+                // `start_save_solo = fair` put the whole team's leftover in resume_money; in
+                // co-op the host carries only its own.
+                let d = (hc - resume_money) as f32;
+                let m = rd::<f32>(rva::LOCAL_MONEY);
+                wr::<f32>(rva::LOCAL_MONEY, m + d);
+                wr::<f32>(rva::CARRY_SAVINGS, hc as f32);
+                mod_log!("Host's carried savings set to its own {hc:.2} (the save held {resume_money:.2}): cash {m} -> {}.", m + d);
+            }
+        }
+        if a.kind == ResumeKind::Board
+            && a.source == Source::Sidecar
+            && a.book_n > 0
+            && a.book_n != a.n_now
+            && st.session_config.money_rescale == MoneyRescale::Recompute
+        {
+            // The host's cash is for the save's count: the coop tick rescales it (and only it:
+            // the guests' restore cash is for this count already, and not "known" until their
+            // first edit, so `guests_cash_moved` leaves it alone).
+            st.money_n = Some(a.book_n as usize);
+            st.money_live = true;
+            st.stage_cash_n = None;
+            mod_log!("RESCALE: the host's cash is for {} players, {} are here: rescaled by the coop tick.", a.book_n, a.n_now);
+            // The guests' restore cash: the rescale with this stage's terms (vanilla's stage-cash
+            // call has run by now; the load may have come before it).
+            match terms().filter(|_| STAGE_TERMS_READY.load(Ordering::SeqCst)) {
+                Some(t) => {
+                    let now = t.stage(a.n_now) - t.stage(a.book_n);
+                    let d = now - a.rescale;
+                    let mut moved = Vec::new();
+                    if d.abs() > 0.005 {
+                        for &pid in session.holder.values().filter(|p| **p != 0) {
+                            let s = &mut st.planners[pid as usize % MAX_SUPPORTED_PLAYERS];
+                            if let Some(c) = s.restore_cash {
+                                s.restore_cash = Some(c + d as f32);
+                                moved.push(format!("{pid}: {c:.2} -> {:.2}", c + d as f32));
+                            }
+                        }
+                    }
+                    mod_log!(
+                        "RESCALE guests: {:+.2} each for {} -> {} players this stage (at the load {:+.2}){}.",
+                        now,
+                        a.book_n,
+                        a.n_now,
+                        a.rescale,
+                        if moved.is_empty() { String::new() } else { format!("; restore cash {}", moved.join(", ")) }
+                    );
+                }
+                None => mod_log!("WARN: RESCALE guests: this stage's money is not known yet; the guests keep the saved cash unscaled."),
+            }
+        }
+        for (pid, slot) in &a.takeovers {
+            tell_all.push(coop_save::takeover_notice(&st.name_of(*pid), &session.slot_label(*slot)));
+        }
+        if !a.failed.is_empty() {
+            if let Some(s) = st.saves.as_mut()
+                && !s.fail_told
+            {
+                s.fail_told = true;
+                for pid in &a.failed {
+                    tell_host.push(coop_save::invariant_notice(&st.name_of(*pid)));
+                }
+            }
+        }
+    }
+    // Every guest gets a Plan with its own gmoney now.
+    unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+    for t in tell_host {
+        transport::queue_tell(t);
+    }
+    for t in tell_all {
+        notify_all(&t);
+    }
+}
+
+// ---------------------------------------------------------------- WHERE
+
+/// Where WHERE's carried savings sit: `[0]` 0x10, u32, u32 L + L bytes, u32, u8, u32, then the
+/// f32 (save-hooks-v0.1.3.md 3.4), so at `18 + L`.
+pub fn where_carry_offset(p: &[u8]) -> Option<usize> {
+    if p.first() != Some(&protocol::vanilla_msg::WHERE) || p.len() < 9 {
+        return None;
+    }
+    let l = u32::from_le_bytes(p[5..9].try_into().ok()?) as usize;
+    let off = 18usize.checked_add(l)?;
+    (p.len() >= off + 4).then_some(off)
+}
+
+/// WHERE with the carried savings `c`.
+pub fn where_with_carry(p: &[u8], c: f32) -> Option<Vec<u8>> {
+    let off = where_carry_offset(p)?;
+    let mut v = p.to_vec();
+    v[off..off + 4].copy_from_slice(&c.to_le_bytes());
+    Some(v)
+}
+
+/// Host: vanilla's WHERE for guest `pid` (a late joiner gets the cached one): its own carried
+/// savings when a continued save gave it some.
+pub fn where_for(pid: u8, payload: &[u8]) -> Vec<u8> {
+    let want = state::lock().saves.as_ref().and_then(|s| s.where_carry.get(pid as usize).copied().flatten());
+    want.and_then(|c| where_with_carry(payload, c)).unwrap_or_else(|| payload.to_vec())
+}
+
+/// Host: vanilla is sending WHERE. When a continued save gave the guests their own carried
+/// savings, send each its own (vanilla's one value is every guest's together). True = sent.
+pub unsafe fn host_send_where_per_guest(payload: &[u8]) -> bool {
+    let per = state::lock().saves.as_ref().is_some_and(|s| s.where_carry.iter().any(|c| c.is_some()));
+    if !per {
+        return false;
+    }
+    let Some(off) = where_carry_offset(payload) else {
+        if WHERE_CHECKED.swap(1, Ordering::Relaxed) == 0 {
+            mod_log!("WARN: WHERE ({} bytes) has no carried savings where expected: sent unchanged.", payload.len());
+        }
+        return false;
+    };
+    let vanilla = f32::from_le_bytes(payload[off..off + 4].try_into().unwrap_or([0; 4]));
+    let expect = unsafe { planning::partner_carry_now() };
+    if (vanilla - expect).abs() > 0.01 {
+        if WHERE_CHECKED.swap(1, Ordering::Relaxed) == 0 {
+            mod_log!("WARN: WHERE byte {off} holds {vanilla}, not the carried savings {expect}: sent unchanged.");
+        }
+        return false;
+    }
+    if WHERE_CHECKED.swap(2, Ordering::Relaxed) != 2 {
+        mod_log!("WHERE carried savings found at byte {off} (= 18 + key length): {vanilla}.");
+    }
+    let targets: Vec<(u8, Option<f32>)> = {
+        let st = state::lock();
+        let w = st.saves.as_ref().map(|s| s.where_carry).unwrap_or([None; MAX_SUPPORTED_PLAYERS]);
+        st.peers[1..].iter().filter(|p| p.active && p.gets_vanilla).map(|p| (p.player_id, w[p.player_id as usize % MAX_SUPPORTED_PLAYERS])).collect()
+    };
+    for (pid, c) in targets {
+        let bytes = c.and_then(|c| where_with_carry(payload, c)).unwrap_or_else(|| payload.to_vec());
+        if crate::logger::verbose() {
+            mod_log!("WHERE -> player {pid}: carried savings {:?} (vanilla {vanilla}).", c);
+        }
+        unsafe { transport::host_send_raw_to_peer(pid, &bytes) };
+    }
+    true
+}
+
+// ---------------------------------------------------------------- joins, leaves, battles
+
+fn notify_all(text: &str) {
+    transport::queue_tell(text.to_string());
+    let pkt = wrap_envelope(0, 0, &protocol::encode_notice(text));
+    unsafe { transport::host_broadcast_raw(&pkt, None) };
+}
+
+/// Host: guest `pid` just joined (its Hello). In a campaign with save slots it gets its own slot
+/// back, takes over a free one (provisional until it plays a battle), or starts fresh.
+pub unsafe fn on_guest_joined(pid: u8) {
+    if !is_host_coop() || pid == 0 || pid as usize >= MAX_SUPPORTED_PLAYERS {
+        return;
+    }
+    let sid = my_sid();
+    let steam = sid != 0;
+    let t = terms();
+    let mut notices = Vec::new();
+    let mut adjust: Option<(u8, f32)> = None;
+    let mut log = Vec::new();
+    {
+        let mut st = state::lock();
+        if st.saves.is_none() && !in_stage() {
+            // In the lobby: the continue (or the first save) gives everyone a slot.
+            return;
+        }
+        ensure_session(&mut st, sid, Some(pid));
+        if st.saves.as_ref().is_some_and(|s| s.slot_of(pid).is_some()) {
+            return;
+        }
+        let joiner = guest_joiner(&st, pid, steam, true);
+        let n_new = st.active_player_count() as u32;
+        let n_old = st.money_n.map_or(n_new.saturating_sub(1).max(1), |n| n as u32);
+        let Some(s) = st.saves.clone() else { return };
+        let after = coop_book::reclaim(&s.book, &s.assignment, &joiner, &s.cfg);
+        log.extend(after.log[s.assignment.log.len().min(after.log.len())..].iter().cloned());
+        let Some(&(_, outcome)) = after.per_joiner.last() else { return };
+        // A provisional holder this join displaced.
+        let displaced = s
+            .assignment
+            .per_joiner
+            .iter()
+            .zip(after.per_joiner.iter())
+            .find(|(b, a)| b.0 == a.0 && b.1 != a.1)
+            .map(|(_, a)| *a);
+        let book_n = s.book.money_players;
+        let loaded = s.loaded_kind.is_some();
+        let mut s = s;
+        match outcome {
+            Outcome::Known { original } | Outcome::TakeOver { original, .. } => {
+                if let Some((dpid, dnew)) = displaced {
+                    // The real owner is back: the provisional holder's slot (its builds and the
+                    // money it has now) goes to them, and the holder moves on.
+                    let Some(c_d) = (unsafe { guest_cash(&st, dpid) }) else {
+                        log.push(format!(
+                            "RECLAIM deferred: player {dpid}'s cash is not known yet; player {pid} starts fresh instead."
+                        ));
+                        s.add_slot(pid, &Joiner { provisional: false, ..joiner }, pid);
+                        s.where_carry[pid as usize] = loaded.then_some(0.0);
+                        st.saves = Some(s);
+                        drop(st);
+                        for l in log {
+                            mod_log!("{l}");
+                        }
+                        return;
+                    };
+                    let moved = st.owners.reassign(dpid, pid);
+                    let d_join = t.map_or(0.0, |t| t.stage(n_new) - t.stage(n_old));
+                    st.planners[pid as usize].restore_cash = Some((f64::from(c_d) + d_join) as f32);
+                    s.where_carry[pid as usize] = s.where_carry[dpid as usize];
+                    s.holder.insert(original, pid);
+                    // Where the displaced player goes now.
+                    let new_cash = match dnew {
+                        Outcome::TakeOver { original: s2, .. } | Outcome::Known { original: s2 } => {
+                            st.owners.reassign(plan::parked_owner(s2), dpid);
+                            s.holder.insert(s2, dpid);
+                            let p = s.parked.remove(&s2).unwrap_or(coop_save::Parked { cash: 0.0, carry: 0.0, money_n: 0 });
+                            match (p.cash == 0.0 && p.carry > 0.0, t) {
+                                (true, Some(t)) => t.fresh(n_old) + p.carry,
+                                (false, Some(t)) => coop_save::parked_restore(&p, book_n, n_old, &|n| t.stage(n)).gmoney.unwrap_or(p.cash),
+                                (_, None) => p.cash + p.carry,
+                            }
+                        }
+                        Outcome::Fresh { .. } => {
+                            let dj = guest_joiner(&st, dpid, steam, false);
+                            if let Some(slot) = s.add_slot(dpid, &dj, dpid) {
+                                s.holder.insert(slot, dpid);
+                            }
+                            t.map_or(0.0, |t| t.fresh(n_old))
+                        }
+                    };
+                    let delta = (new_cash - f64::from(c_d)) as f32;
+                    adjust = Some((dpid, delta));
+                    let i = dpid as usize;
+                    if st.plan_resident == Some(dpid) {
+                        unsafe { plan_host::evict_resident(&mut st) };
+                    }
+                    if st.planners[i].cash_known {
+                        st.planners[i].cash += delta;
+                    }
+                    if let Some(b) = st.planners[i].sale_base.as_mut() {
+                        *b += delta;
+                    }
+                    st.planners[i].restore_cash = None;
+                    log.push(format!(
+                        "RECLAIM session={pid} slot={original}: {moved} builds and cash {c_d:.2} from player {dpid}; player {dpid} cash {c_d:.2} -> {new_cash:.2}."
+                    ));
+                    notices.push(coop_save::reclaim_notice(&st.name_of(pid), &st.name_of(dpid)));
+                } else {
+                    let p = s.parked.remove(&original);
+                    let moved = st.owners.reassign(plan::parked_owner(original), pid);
+                    let r = match (p, t) {
+                        (Some(p), Some(t)) => coop_save::parked_restore(&p, book_n, n_new, &|n| t.stage(n)),
+                        (Some(p), None) => coop_save::GuestRestore { gmoney: Some(p.cash + p.carry), where_carry: 0.0 },
+                        (None, _) => coop_save::GuestRestore::default(),
+                    };
+                    st.planners[pid as usize].restore_cash = r.gmoney.map(|g| g as f32);
+                    st.planners[pid as usize].cash_known = false;
+                    s.where_carry[pid as usize] = Some(r.where_carry as f32);
+                    s.holder.insert(original, pid);
+                    log.push(format!(
+                        "RESTORE session={pid} slot={original}: {moved} builds, gmoney {}, carry {:.2}.",
+                        r.gmoney.map_or("own stage cash".to_string(), |g| format!("{g:.2}")),
+                        r.where_carry
+                    ));
+                    if matches!(outcome, Outcome::TakeOver { .. }) {
+                        notices.push(coop_save::takeover_notice(&st.name_of(pid), &s.slot_label(original)));
+                    }
+                }
+                s.parked.remove(&original);
+            }
+            Outcome::Fresh { .. } => {
+                s.add_slot(pid, &joiner, pid);
+                s.where_carry[pid as usize] = loaded.then_some(0.0);
+            }
+        }
+        s.assignment = after;
+        s.assignment.absent.retain(|slot| !s.holder.contains_key(slot));
+        st.saves = Some(s);
+    }
+    for l in log {
+        mod_log!("{l}");
+    }
+    if let Some((dpid, delta)) = adjust {
+        let serial = ADJUST_SERIAL.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let pkt = wrap_envelope(0, 0, &protocol::encode_cash_adjust(serial, delta));
+        unsafe { transport::host_send_raw_to_peer(dpid, &pkt) };
+        mod_log!("CASH_ADJUST #{serial} -> player {dpid}: {delta:+.2}.");
+    }
+    for n in notices {
+        notify_all(&n);
+    }
+}
+
+/// Host, under the state lock, before a leaving guest's slot is emptied: its save slot is parked
+/// with its money, and its builds stay locked under that slot (no later join can orphan them).
+pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
+    if !is_host_coop() || pid == 0 || pid as usize >= MAX_SUPPORTED_PLAYERS {
+        return;
+    }
+    if st.saves.is_none() && !in_stage() {
+        return;
+    }
+    ensure_session(st, my_sid(), None);
+    let phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
+    let cash = if phase == 0 { unsafe { guest_cash(st, pid) } } else { guest_start_cash(st, pid).or(unsafe { guest_cash(st, pid) }) };
+    let n = st.money_n.unwrap_or_else(|| st.active_player_count()) as u32;
+    let Some(slot) = st.saves.as_mut().and_then(|s| s.park(pid, f64::from(cash.unwrap_or(0.0)), 0.0, n)) else { return };
+    let moved = st.owners.reassign(pid, plan::parked_owner(slot));
+    mod_log!(
+        "PARK session={pid} slot={slot}: cash {} for {n} players, {moved} builds kept for them.",
+        cash.map_or("unknown (0)".to_string(), |c| format!("{c:.2}"))
+    );
+}
+
+/// Host, at a battle start: the provisional takeovers of the battle's members become final.
+pub unsafe fn on_battle_start(members: &[u8]) {
+    let log = {
+        let mut st = state::lock();
+        let Some(s) = st.saves.as_mut() else { return };
+        let mut m = members.to_vec();
+        m.push(0);
+        s.confirm(&m)
+    };
+    for l in log {
+        mod_log!("{l}");
+    }
+}
+
+/// Host: a CASH_REPORT from guest `pid`.
+pub fn on_cash_report(pid: u8, r: CashReport) {
+    let mut st = state::lock();
+    if let Some(p) = st.peers.get_mut(pid as usize) {
+        p.cash_report = Some((r, transport::now_ms()));
+    }
+}
+
+// ---------------------------------------------------------------- guest side
+
+/// Guest, every coop tick: tell the host its own money when it changed (the host otherwise knows
+/// it only from this guest's edits, and a save needs it).
+pub unsafe fn guest_cash_report_tick() {
+    if state::vanilla_session() {
+        return;
+    }
+    let r = unsafe {
+        CashReport {
+            stage: rd::<i64>(rva::CAMPAIGN_STAGE) as u32,
+            money: rd::<f32>(rva::LOCAL_MONEY),
+            battle_start: rd::<f32>(rva::BATTLE_START_MONEY),
+            carry: rd::<f32>(rva::CARRY_SAVINGS),
+        }
+    };
+    if !(r.money.is_finite() && r.battle_start.is_finite() && r.carry.is_finite()) {
+        return;
+    }
+    let my_id = {
+        let mut st = state::lock();
+        if st.host_modded != Some(true) || st.cash_report_sent == Some(r) {
+            return;
+        }
+        st.cash_report_sent = Some(r);
+        lockstep::local_player_id(&st)
+    };
+    let pkt = wrap_envelope(my_id, 0, &protocol::encode_cash_report(&r));
+    unsafe { transport::guest_send_raw_to_host(&pkt) };
+}
+
+/// Guest: the host moved this player's planning cash (its save slot changed hands).
+pub unsafe fn on_cash_adjust(serial: u32, delta: f32) {
+    let last = ADJUST_SERIAL.load(Ordering::SeqCst);
+    if serial != 0 && serial == last {
+        return;
+    }
+    ADJUST_SERIAL.store(serial, Ordering::SeqCst);
+    if !in_stage() || unsafe { rd::<i64>(rva::BATTLE_PHASE) } != 0 {
+        mod_log!("CASH_ADJUST #{serial} ({delta:+.2}) ignored: not planning.");
+        return;
+    }
+    let m = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
+    unsafe { wr::<f32>(rva::LOCAL_MONEY, m + delta) };
+    mod_log!("CASH_ADJUST #{serial}: my cash {m} -> {} (my save slot changed hands).", m + delta);
+}
+
+pub unsafe fn install() -> Result<usize, String> {
+    let hooks: [super::HookDef<'_>; 5] = [
+        (rva::FN_PROGRESS_SAVE, detour_progress_save as *mut c_void, &ORIG_PROGRESS_SAVE, "progress_save"),
+        (rva::FN_COOP_SNAPSHOT, detour_coop_snapshot as *mut c_void, &ORIG_COOP_SNAPSHOT, "coop_snapshot"),
+        (rva::FN_BOARD_RESUME, detour_board_resume as *mut c_void, &ORIG_BOARD_RESUME, "board_resume"),
+        (rva::FN_PROGRESS_LOAD, detour_progress_load as *mut c_void, &ORIG_PROGRESS_LOAD, "progress_load"),
+        (rva::FN_CAMPAIGN_START, detour_campaign_start as *mut c_void, &ORIG_CAMPAIGN_START, "campaign_start"),
+    ];
+    unsafe { super::create_group(&hooks) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_players_money_is_the_grant_without_the_hosts_carry() {
+        // Measured at Miami stage 4, the host carrying 8183.40: calc(0, 1) = 0 there and
+        // calc(0.625, 1) = 4097.5; a new player gets 4097.5 (calc(0.625, 0) was -4085.5).
+        let mut t = Terms { with_carry: [0.0; 9] };
+        t.with_carry[4] = 4097.5;
+        t.with_carry[5] = 3933.6;
+        assert!((t.fresh(4) - 4097.5).abs() < 1e-9);
+        assert!((t.stage(5) - t.stage(4) + 163.9).abs() < 1e-6);
+        // With a fixed part in calc(0, 1) the grant still comes out alone.
+        t.with_carry = [8183.4, 0.0, 0.0, 0.0, 12280.9, 0.0, 0.0, 0.0, 0.0];
+        assert!((t.fresh(4) - 4097.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn where_carry_sits_after_the_key() {
+        // [0] 0x10, u32, u32 L=3 + "abc", u32, u8, u32, f32 carry, more.
+        let mut p = vec![0x10, 1, 0, 0, 0, 3, 0, 0, 0, b'a', b'b', b'c', 9, 9, 9, 9, 7, 5, 5, 5, 5];
+        p.extend_from_slice(&1234.5f32.to_le_bytes());
+        p.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(where_carry_offset(&p), Some(21));
+        let q = where_with_carry(&p, 99.0).unwrap();
+        assert_eq!(f32::from_le_bytes(q[21..25].try_into().unwrap()), 99.0);
+        assert_eq!(q.len(), p.len());
+        assert_eq!(&q[..21], &p[..21]);
+        // Too short, or not a WHERE: left alone.
+        assert_eq!(where_carry_offset(&p[..22]), None);
+        let mut other = p.clone();
+        other[0] = 0x0D;
+        assert_eq!(where_carry_offset(&other), None);
+    }
+}

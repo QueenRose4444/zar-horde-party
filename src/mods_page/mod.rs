@@ -138,7 +138,7 @@ fn refresh_values(pg: &mut Page) {
                     cfg.my_color = st.local_config.my_color;
                     (cfg, st.host_modded)
                 };
-                pg.values = more_players::values(&cfg);
+                pg.values = more_players::values_for(&m.settings, &cfg);
                 // One line each (49 characters fit), so the notes end above the key hints.
                 pg.read_only = Some(if state::vanilla_session() || modded == Some(false) {
                     "The host has no More Players: vanilla 2P rules.".into()
@@ -164,13 +164,13 @@ fn refresh_values(pg: &mut Page) {
                     match crate::ini_edit::read_file(&path) {
                         Ok(text) => {
                             let cfg = text.map(|t| crate::config::ModConfig::parse(&t)).unwrap_or_default();
-                            pg.values = more_players::values(&cfg);
+                            pg.values = more_players::values_for(&m.settings, &cfg);
                             pg.summary = more_players::money_summary(&cfg);
                             pg.load_error = None;
                         }
                         Err(e) => {
                             if pg.values_for != Some(pg.selected) || pg.values.is_empty() {
-                                pg.values = more_players::values(&crate::config::ModConfig::default());
+                                pg.values = more_players::values_for(&m.settings, &crate::config::ModConfig::default());
                                 pg.summary.clear();
                             }
                             note_load_error(pg, e);

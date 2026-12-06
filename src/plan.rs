@@ -21,6 +21,31 @@ use std::collections::HashMap;
 /// Player id the owner book uses for lines whose builder left the session: nobody may edit them.
 pub const ORPHAN: u8 = 0xFF;
 
+/// Owner of the shared guest group's lines (a co-op save continued without its per-player record,
+/// option B): every guest sees them as its own (`g `), so any guest may edit them and a sale
+/// refunds the seller, as in vanilla 2P.
+pub const GROUP: u8 = 0xFD;
+
+/// Owners `PARKED_BASE + slot` (slot 0..=7 of the co-op save): the builds of a saved player who is
+/// not here. Locked for everyone like `ORPHAN`, but kept apart per slot so they go back to that
+/// player when they join again (`coop_save`). No join or leave can orphan them.
+pub const PARKED_BASE: u8 = 0xF0;
+
+/// The owner value of a parked save slot's builds.
+pub fn parked_owner(slot: u8) -> u8 {
+    PARKED_BASE + (slot & 7)
+}
+
+/// The save slot of a parked owner value (None for any other owner).
+pub fn parked_slot(owner: u8) -> Option<u8> {
+    (PARKED_BASE..PARKED_BASE + 8).contains(&owner).then(|| owner - PARKED_BASE)
+}
+
+/// A guest in the session (1..8), not the host, a parked slot, the group or nobody.
+pub fn is_guest_owner(owner: u8) -> bool {
+    (1..crate::config::MAX_SUPPORTED_PLAYERS as u8).contains(&owner)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanMsg {
     pub kind: u8,
@@ -145,8 +170,12 @@ pub struct PlannerSlot {
     pub rgift_took: f32,
     pub reprice: f32,
     pub reprice_ack: f32,
-    /// The cash this guest started the last battle with (gmoney of a restored plan).
+    /// The cash this guest started the last battle with (its leftover once the battle is won).
     pub start_cash: Option<f32>,
+    /// The cash a co-op save gave back to this guest (`coop_save`), sent as `gmoney` in its Plans
+    /// until its first edit with money is processed (vanilla clears 0x7342ec there too). Not
+    /// cleared by a stage reset: the coop tick can run one after a continue.
+    pub restore_cash: Option<f32>,
     /// Settings hash from this guest's last READY (T2-08).
     pub settings_hash: Option<u64>,
     /// The guest's cash after its last accepted edit, when nothing else is known to have changed
@@ -178,6 +207,7 @@ impl Default for PlannerSlot {
             reprice: 0.0,
             reprice_ack: 0.0,
             start_cash: None,
+            restore_cash: None,
             settings_hash: None,
             sale_base: None,
             seen_gtook: 0.0,
@@ -229,7 +259,8 @@ pub struct RecipientVals {
     pub rgift: f32,
     pub gtook: f32,
     pub reprice: f32,
-    /// Replaces a restored plan's `gmoney` (save restore / retry).
+    /// This guest's own `gmoney` (a co-op save restore). None drops vanilla's `gmoney`: after a
+    /// modded save it is the sum of every guest's cash, which no single guest may get.
     pub restore_cash: Option<f32>,
 }
 
@@ -243,7 +274,7 @@ impl RecipientVals {
             rgift: s.rgift,
             gtook: s.gtook,
             reprice: s.reprice,
-            restore_cash: s.start_cash,
+            restore_cash: s.restore_cash,
         }
     }
 }
@@ -290,6 +321,18 @@ impl OwnerBook {
         for v in self.map.values_mut() {
             if *v == pid {
                 *v = ORPHAN;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Every line of `from` becomes `to`'s (a save slot parked or taken back). Returns how many.
+    pub fn reassign(&mut self, from: u8, to: u8) -> usize {
+        let mut n = 0;
+        for v in self.map.values_mut() {
+            if *v == from {
+                *v = to;
                 n += 1;
             }
         }
@@ -390,7 +433,8 @@ fn similarity(a: &str, b: &str) -> usize {
 fn guest_line_prefix(line_p: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> &'static str {
     match owners.get(line_p) {
         Some(o) if o == recipient => "g ",
-        Some(ORPHAN) => "p ",
+        Some(GROUP) => "g ",
+        Some(o) if o == ORPHAN || parked_slot(o).is_some() => "p ",
         Some(_) if shared => "g ",
         Some(_) => "p ",
         // Unknown builder (a restored save): editable only in shared mode.
@@ -418,24 +462,21 @@ fn is_per_guest_line(line: &str) -> bool {
 }
 
 /// The host's Plan text rewritten for one guest: board ownership, then that guest's own
-/// `gmoney` (restore only), `refused`, `gift`, `rgift`, `gtook`, `reprice` in vanilla's order.
+/// `gmoney` (a save restore only), `refused`, `gift`, `rgift`, `gtook`, `reprice` in vanilla's
+/// order. `gmoney` is this guest's restore cash whether or not vanilla's Plan had one (a
+/// stage-start resume has none); vanilla's own is dropped (after a modded save it is every
+/// guest's cash together, which no single guest may get).
 pub fn rewrite_plan_text(text: &str, recipient: u8, owners: &OwnerBook, shared: bool, v: &RecipientVals) -> String {
     let mut out = String::with_capacity(text.len() + 64);
-    let mut had_gmoney = None;
     for line in text.lines() {
-        if let Some(g) = value_of(line, "gmoney") {
-            had_gmoney = Some(g.to_string());
-            continue;
-        }
         if is_per_guest_line(line) {
             continue;
         }
         out.push_str(&rewrite_board_line(line, recipient, owners, shared));
         out.push('\n');
     }
-    if let Some(g) = had_gmoney {
-        let val = v.restore_cash.map(money_to_text).unwrap_or(g);
-        out.push_str(&format!("gmoney = {val}\n"));
+    if let Some(c) = v.restore_cash {
+        out.push_str(&format!("gmoney = {}\n", money_to_text(c)));
     }
     for r in &v.refused {
         out.push_str(&format!("refused = {r}\n"));
@@ -703,7 +744,8 @@ fn shown_as_partner(line: &str, sender: u8, owners: &OwnerBook, shared: bool) ->
     }
     match owners.get(line) {
         Some(o) if o == sender => false,
-        Some(ORPHAN) => true,
+        Some(GROUP) => false,
+        Some(o) if o == ORPHAN || parked_slot(o).is_some() => true,
         _ => !shared,
     }
 }
@@ -725,11 +767,20 @@ pub fn host_refund_shares(removed: &[(String, Option<u8>)], added: &[String], gu
     let w = split_weights(&lines, added, &idx);
     let total: f64 = w.iter().sum();
     let mut out: Vec<(u8, f64)> = Vec::new();
+    let mut add = |o: u8, f: f64| match out.iter_mut().find(|(p, _)| *p == o) {
+        Some(e) => e.1 += f,
+        None => out.push((o, f)),
+    };
     for ((_, o), wi) in removed.iter().zip(&w) {
-        let Some(o) = o.filter(|o| guests.contains(o)) else { continue };
-        match out.iter_mut().find(|(p, _)| *p == o) {
-            Some(e) => e.1 += wi / total,
-            None => out.push((o, wi / total)),
+        match *o {
+            // A shared group build belongs to every guest: its refund is split among them.
+            Some(GROUP) if !guests.is_empty() => {
+                for &g in guests {
+                    add(g, wi / total / guests.len() as f64);
+                }
+            }
+            Some(o) if guests.contains(&o) => add(o, wi / total),
+            _ => {}
         }
     }
     out
@@ -759,7 +810,7 @@ pub fn decide_edit(
     shared: bool,
 ) -> EditDecision {
     let owner_of = |l: &String| owners.get(l);
-    let is_foreign = |o: Option<u8>| matches!(o, Some(o) if o != sender && o != ORPHAN && o != HOST);
+    let is_foreign = |o: Option<u8>| matches!(o, Some(o) if o != sender && is_guest_owner(o));
     if !info.removed.iter().any(|l| is_foreign(owner_of(l))) {
         return EditDecision::Plain;
     }
@@ -1073,7 +1124,40 @@ mod tests {
         let t = "money = 1\ngmoney = 99\n";
         let v = RecipientVals { restore_cash: Some(300.0), ..Default::default() };
         assert_eq!(rewrite_plan_text(t, 1, &OwnerBook::default(), false, &v), format!("money = 1\ngmoney = {}\n", money_to_text(300.0)));
-        assert_eq!(rewrite_plan_text(t, 1, &OwnerBook::default(), false, &RecipientVals::default()), "money = 1\ngmoney = 99\n");
+        // Without a restore value vanilla's gmoney (every guest's cash together) is dropped.
+        assert_eq!(rewrite_plan_text(t, 1, &OwnerBook::default(), false, &RecipientVals::default()), "money = 1\n");
+        // A stage-start resume has no vanilla gmoney: the guest's own is added.
+        assert_eq!(
+            rewrite_plan_text("money = 1\n", 2, &OwnerBook::default(), false, &v),
+            format!("money = 1\ngmoney = {}\n", money_to_text(300.0))
+        );
+    }
+
+    #[test]
+    fn parked_and_group_owners() {
+        assert_eq!(parked_slot(parked_owner(3)), Some(3));
+        assert_eq!(parked_slot(ORPHAN), None);
+        assert_eq!(parked_slot(GROUP), None);
+        assert!(is_guest_owner(1) && is_guest_owner(7));
+        assert!(!is_guest_owner(HOST) && !is_guest_owner(ORPHAN) && !is_guest_owner(GROUP) && !is_guest_owner(parked_owner(2)));
+        let mut b = OwnerBook::default();
+        b.set(ZA, parked_owner(3));
+        b.set(ZB, GROUP);
+        for shared in [false, true] {
+            for who in [1u8, 2] {
+                let t = rewrite_plan_text(&plan_text(), who, &b, shared, &RecipientVals::default());
+                // A parked build is locked for everyone; a group build is every guest's own.
+                assert!(t.contains(&format!("{ZA}\n")), "{t}");
+                assert!(t.contains(&format!("g {}\n", &ZB[2..])), "{t}");
+            }
+        }
+        // Selling a parked build or a group build owes nobody else: no money moves.
+        assert!(!shown_as_partner(ZB, 1, &b, false));
+        assert!(shown_as_partner(ZA, 1, &b, true));
+        let shares = host_refund_shares(&[(ZB.to_string(), Some(GROUP))], &[], &[1, 2]);
+        assert_eq!(shares.len(), 2);
+        assert!((shares.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-9);
+        assert!(host_refund_shares(&[(ZA.to_string(), Some(parked_owner(3)))], &[], &[1, 2]).is_empty());
     }
 
     #[test]

@@ -45,6 +45,31 @@ pub enum CarryShare {
     KeepAll,
 }
 
+/// What happens to a saved player's builds and money when a co-op save is continued without them
+/// (`[saves] absent_builds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsentBuildsMode {
+    /// Their builds stay on the map, locked for everyone (still fighting); their money is parked
+    /// in the save until they come back.
+    Keep,
+    /// Meant to make their builds the host's (the host may move or sell them), their money parked.
+    /// Not done yet in v0.1.3: the continue treats it like `Keep`.
+    GiveHost,
+    /// Their money is shared equally among the players present (their builds stay, locked).
+    RefundToTeam,
+}
+
+/// What a results-screen (stage-start) save holds as `resume_money` for a game without the mod
+/// (`[saves] start_save_solo`). The co-op continue with the mod never reads it for the guests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartSaveSolo {
+    /// The whole team's leftover: right for a solo continue, too generous for a vanilla 2P host.
+    Fair,
+    /// The host's own leftover: right for vanilla 2P; a solo continue loses the guests' leftovers.
+    /// Never creates money when the mod is removed.
+    Vanilla2p,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
@@ -129,6 +154,17 @@ pub struct ModConfig {
     /// Host: a connection that took a player slot and has not said Hello after this long is
     /// dropped, so a stuck join does not keep the slot (0 = never). Review finding 7.
     pub hello_timeout_ms: u32,
+    /// Co-op saves (v0.1.3, host setting): match players to their saved builds and money by a
+    /// stable player ID (SteamID64 over Steam, `[identity] player_id` over direct IP). false =
+    /// by join order, as before.
+    pub player_ids: bool,
+    /// A player whose ID is not in the save: takes over an absent saved player, or starts fresh.
+    pub unknown_players: crate::coop_book::UnknownPlayers,
+    pub absent_builds: AbsentBuildsMode,
+    pub start_save_solo: StartSaveSolo,
+    /// This player's own ID for direct-IP co-op (`[identity] player_id`, 32 hex digits), made once
+    /// on first launch. Never synced as a setting; sent in the mod's hello.
+    pub player_id: Option<u128>,
 }
 
 impl Default for ModConfig {
@@ -161,6 +197,11 @@ impl Default for ModConfig {
             battle_stall_timeout_ms: 30_000,
             battle_load_timeout_ms: 0,
             hello_timeout_ms: 120_000,
+            player_ids: true,
+            unknown_players: crate::coop_book::UnknownPlayers::TakeOver,
+            absent_builds: AbsentBuildsMode::Keep,
+            start_save_solo: StartSaveSolo::Vanilla2p,
+            player_id: None,
         }
     }
 }
@@ -246,6 +287,34 @@ battle_load_timeout_ms = 0
 # Host: a connection that has not finished joining (no Hello from its game) after this many ms is
 # dropped, so it does not keep a player slot. 0 = never.
 hello_timeout_ms = 120000
+
+[saves]
+# Per-player co-op saves (the host's settings count). The mod keeps who built what and each
+# player's money beside the game's save (mods/saves/), so a co-op game can be continued with the
+# same, fewer, more or different players.
+# player_ids = on: players are matched to their own saved builds and money by a stable ID (their
+#   SteamID over Steam, [identity] player_id below over direct IP), whatever order they join in.
+#   off: matched by join order (the first guest gets the first guest's builds, ...).
+player_ids = on
+# A player whose ID is not in the save:
+#   take_over = takes over the builds and money of a saved player who is not here (lowest first)
+#   fresh     = starts with the normal stage money for the new player count
+unknown_players = take_over
+# Saved players who are not here when the save is continued:
+#   keep           = their builds stay on the map (locked, still fighting); their money waits for them
+#   give_host      = not done yet in this version: works like keep
+#   refund_to_team = their money is shared equally among the players here; their builds stay locked
+absent_builds = keep
+# What a results-screen save keeps as the host's carried money for a game WITHOUT this mod:
+#   vanilla_2p = the host's own leftover (removing the mod never creates money; a solo continue
+#                loses the guests' leftovers)
+#   fair       = the whole team's leftover (right for a solo continue; a vanilla 2-player host
+#                then starts with more than its own share)
+start_save_solo = vanilla_2p
+
+[identity]
+# This player's own ID for direct-IP co-op saves (made on first launch). Keep it to keep your
+# builds in co-op saves; delete the line to become a new player.
 
 [debug]
 # Write a diagnostic log to mods/logs/zar-more-players-<pid>.log (the newest 10 are kept)
@@ -340,12 +409,21 @@ impl ModConfig {
         let path: PathBuf = crate::paths::config_path(game_dir);
         if !path.exists() {
             let _ = fs::write(&path, DEFAULT_CONFIG_INI);
-            return Self::default();
         }
-        match fs::read_to_string(&path) {
+        let mut cfg = match fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text),
             Err(_) => Self::default(),
+        };
+        if cfg.player_id.is_none() {
+            // The ID is made once and kept in the player's own ini (D-12). A file that can't be
+            // written keeps a per-launch ID (logged by the caller as "no saved ID").
+            let id = new_player_id();
+            let text = format!("{id:032x}");
+            if crate::ini_edit::set_in_file(&path, "identity", "player_id", &text, DEFAULT_CONFIG_INI).is_ok() {
+                cfg.player_id = Some(id);
+            }
         }
+        cfg
     }
 
     pub fn parse(text: &str) -> Self {
@@ -443,6 +521,34 @@ impl ModConfig {
                         cfg.keepalive_interval_ms = n.clamp(100, 60_000);
                     }
                 }
+                ("saves", "player_ids") => {
+                    cfg.player_ids = !matches!(val.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no");
+                }
+                ("saves", "unknown_players") => {
+                    cfg.unknown_players = match val.to_ascii_lowercase().as_str() {
+                        "fresh" => crate::coop_book::UnknownPlayers::Fresh,
+                        _ => crate::coop_book::UnknownPlayers::TakeOver,
+                    };
+                }
+                ("saves", "absent_builds") => {
+                    cfg.absent_builds = match val.to_ascii_lowercase().as_str() {
+                        "give_host" => AbsentBuildsMode::GiveHost,
+                        "refund_to_team" => AbsentBuildsMode::RefundToTeam,
+                        _ => AbsentBuildsMode::Keep,
+                    };
+                }
+                ("saves", "start_save_solo") => {
+                    cfg.start_save_solo = match val.to_ascii_lowercase().as_str() {
+                        "fair" => StartSaveSolo::Fair,
+                        _ => StartSaveSolo::Vanilla2p,
+                    };
+                }
+                ("identity", "player_id") => {
+                    let v = val.trim();
+                    if v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        cfg.player_id = u128::from_str_radix(v, 16).ok().filter(|&id| id != 0);
+                    }
+                }
                 ("debug", "debug_log") => {
                     cfg.debug_log = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
@@ -469,9 +575,107 @@ impl ModConfig {
     }
 }
 
+/// A new random 128-bit player ID (never 0). `RandomState` keys come from the OS random source;
+/// the process id, time and a counter are mixed in so two IDs made at once differ.
+pub fn new_player_id() -> u128 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let half = |salt: u64| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u32(std::process::id());
+        h.write_u64(n);
+        h.write_u64(salt);
+        h.finish()
+    };
+    let id = (u128::from(half(1)) << 64) | u128::from(half(2));
+    if id == 0 { 1 } else { id }
+}
+
+/// The ini value of each co-op save setting (`[saves]`).
+pub fn saves_values(cfg: &ModConfig) -> [(&'static str, &'static str); 4] {
+    [
+        ("player_ids", if cfg.player_ids { "on" } else { "off" }),
+        (
+            "unknown_players",
+            match cfg.unknown_players {
+                crate::coop_book::UnknownPlayers::TakeOver => "take_over",
+                crate::coop_book::UnknownPlayers::Fresh => "fresh",
+            },
+        ),
+        (
+            "absent_builds",
+            match cfg.absent_builds {
+                AbsentBuildsMode::Keep => "keep",
+                AbsentBuildsMode::GiveHost => "give_host",
+                AbsentBuildsMode::RefundToTeam => "refund_to_team",
+            },
+        ),
+        (
+            "start_save_solo",
+            match cfg.start_save_solo {
+                StartSaveSolo::Fair => "fair",
+                StartSaveSolo::Vanilla2p => "vanilla_2p",
+            },
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_settings_and_identity() {
+        let d = ModConfig::parse(DEFAULT_CONFIG_INI);
+        // D-17 defaults: IDs on, take over, keep, vanilla_2p (removing the mod never creates money).
+        assert!(d.player_ids);
+        assert_eq!(d.unknown_players, crate::coop_book::UnknownPlayers::TakeOver);
+        assert_eq!(d.absent_builds, AbsentBuildsMode::Keep);
+        assert_eq!(d.start_save_solo, StartSaveSolo::Vanilla2p);
+        assert_eq!(d.player_id, None);
+        let c = ModConfig::parse(
+            "[saves]\nplayer_ids = off\nunknown_players = fresh\nabsent_builds = refund_to_team\nstart_save_solo = fair\n[identity]\nplayer_id = 0123456789abcdefFEDCBA9876543210\n",
+        );
+        assert!(!c.player_ids);
+        assert_eq!(c.unknown_players, crate::coop_book::UnknownPlayers::Fresh);
+        assert_eq!(c.absent_builds, AbsentBuildsMode::RefundToTeam);
+        assert_eq!(c.start_save_solo, StartSaveSolo::Fair);
+        assert_eq!(c.player_id, Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210));
+        assert_eq!(saves_values(&c).map(|(_, v)| v), ["off", "fresh", "refund_to_team", "fair"]);
+        assert_eq!(saves_values(&d).map(|(_, v)| v), ["on", "take_over", "keep", "vanilla_2p"]);
+        assert_eq!(ModConfig::parse("[saves]\nabsent_builds = give_host\n").absent_builds, AbsentBuildsMode::GiveHost);
+        // A malformed or zero ID is no ID (a new one is made).
+        for bad in ["123", "zz23456789abcdeffedcba9876543210", "00000000000000000000000000000000"] {
+            assert_eq!(ModConfig::parse(&format!("[identity]\nplayer_id = {bad}\n")).player_id, None, "{bad}");
+        }
+        // New IDs differ and are never 0.
+        let (a, b) = (new_player_id(), new_player_id());
+        assert!(a != 0 && b != 0 && a != b);
+    }
+
+    #[test]
+    fn a_new_ini_gets_a_player_id_once() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("zar-cfg-{}-{nanos}", std::process::id()));
+        crate::paths::prepare(&dir);
+        let first = ModConfig::load_or_create(&dir);
+        let id = first.player_id.expect("an ID is made on first launch");
+        // Kept: the next launch reads the same one.
+        assert_eq!(ModConfig::load_or_create(&dir).player_id, Some(id));
+        let text = std::fs::read_to_string(crate::paths::config_path(&dir)).unwrap();
+        assert!(text.contains(&format!("player_id = {id:032x}")));
+        // The shipped settings are still all there.
+        assert_eq!(ModConfig::parse(&text).max_players, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_scaled_bonus_50pct() {

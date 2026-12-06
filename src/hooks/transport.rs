@@ -12,7 +12,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
 use crate::game::{self, rva, OdinSlice, LOADOUT_BYTES};
-use crate::hooks::{lockstep, plan_host, planning, players_net, steam_lobby, ui};
+use crate::hooks::{lockstep, plan_host, planning, players_net, save_hooks, steam_lobby, ui};
 use crate::mod_log;
 use crate::protocol::{
     self, decode_player_left, decode_player_loadout, decode_roster, encode_player_left,
@@ -329,9 +329,20 @@ unsafe fn guest_send_unchecked(bytes: &[u8]) {
     }
 }
 
+/// MOD_HELLO, with this player's own ID (`[identity] player_id`) for a host on direct TCP: over
+/// Steam the host uses the transport's Steam ID and ignores it.
 fn mod_hello_packet() -> Vec<u8> {
-    let max = state::lock().session_config.max_players.min(255) as u8;
-    protocol::encode_mod_hello(max)
+    let (max, id) = {
+        let st = state::lock();
+        (st.session_config.max_players.min(255) as u8, st.local_config.player_id)
+    };
+    match id {
+        Some(player_id) => {
+            let name = unsafe { steam_lobby::local_persona_name() };
+            protocol::encode_mod_hello_with_identity(max, &protocol::HelloIdentity { player_id, name })
+        }
+        None => protocol::encode_mod_hello(max),
+    }
 }
 
 /// Host: is `pid` the guest vanilla's own link talks to (0x733ea8 on Steam, the socket at 0x733e50
@@ -349,6 +360,8 @@ unsafe fn is_vanilla_peer(st: &state::ModState, pid: u8) -> bool {
 /// the cached `Hello`/`Where`/`Rules`/`Plan` to a newly joined modded guest.
 unsafe fn host_onboard_new_guest(pid: u8) {
     players_net::on_guest_onboarded();
+    // Its co-op save slot first: the WHERE and Plan below carry its own savings and cash.
+    unsafe { save_hooks::on_guest_joined(pid) };
     let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) != 0 };
     if in_battle {
         mod_log!("Guest slot {pid} joined during a battle: spectator until the next battle starts.");
@@ -408,7 +421,7 @@ unsafe fn host_onboard_new_guest(pid: u8) {
         }
         if vanilla_sync {
             if let Some(w) = cached_where {
-                host_send_raw_to_peer(pid, &w);
+                host_send_raw_to_peer(pid, &save_hooks::where_for(pid, &w));
             }
             if let Some(r) = cached_rules {
                 host_send_raw_to_peer(pid, &r);
@@ -542,8 +555,14 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
             }
         }
 
+        if matches!(msg_kind, vanilla_msg::WHERE | vanilla_msg::PLAN) {
+            // A continue's save is read before its first WHERE or Plan goes out.
+            unsafe { save_hooks::load_if_pending(ctx, "first WHERE/Plan") };
+        }
         if msg_kind == vanilla_msg::START_BATTLE {
             unsafe { host_start_battle(payload) };
+        } else if msg_kind == vanilla_msg::WHERE && target_override.is_none() && unsafe { save_hooks::host_send_where_per_guest(payload) } {
+            // Each guest got its own carried savings.
         } else if msg_kind == vanilla_msg::PLAN {
             // Every guest gets its own Plan: own lines, ack, refused list, gift, reprice (T2-02..05).
             unsafe { plan_host::host_send_plan(payload, target_override) };
@@ -617,6 +636,8 @@ unsafe fn host_start_battle(start_payload: &[u8]) {
         table.entries.iter().map(|e| e.0).collect::<Vec<_>>(),
         spectators
     );
+    // Takeovers of co-op save slots by the members are final now.
+    unsafe { save_hooks::on_battle_start(&targets) };
     let table_pkt = wrap_envelope(0, 0, &table.encode());
     for pid in targets {
         // Each member's START carries its own cash and loadout, not the last editor's (T2-04).
@@ -655,6 +676,8 @@ unsafe fn host_departure(pid: u8, reason: &str, close_steam: bool) {
         if sid != 0 && !st.departed_sids.contains(&sid) {
             st.departed_sids.push(sid);
         }
+        // Their co-op save slot waits for them, money and builds (before the slot is emptied).
+        unsafe { save_hooks::on_guest_leaving(&mut st, pid) };
         (sock, sid, st.mark_departed(pid, None, in_battle))
     };
     if let Some(fin) = kept {
@@ -916,11 +939,22 @@ unsafe fn process_incoming_packet(
         let mut st = state::lock();
         if is_host {
             let idx = transport_sender_id as usize;
+            let ident = protocol::decode_mod_hello_identity(&raw);
             if idx > 0 && idx < MAX_SUPPORTED_PLAYERS {
                 st.peers[idx].is_modded = ours;
+                if let Some(i) = &ident {
+                    st.peers[idx].player_key = Some(i.player_id);
+                    if st.peers[idx].name.is_empty() && !i.name.trim().is_empty() {
+                        st.peers[idx].name = i.name.trim().to_string();
+                    }
+                }
             }
             drop(st);
-            mod_log!("Host: MOD_HELLO from slot {transport_sender_id}: protocol {proto} (mine {}), max_players {max}.", protocol::MOD_PROTO_VERSION);
+            mod_log!(
+                "Host: MOD_HELLO from slot {transport_sender_id}: protocol {proto} (mine {}), max_players {max}, stated ID {}.",
+                protocol::MOD_PROTO_VERSION,
+                ident.map_or("none".to_string(), |i| format!("local:{:032x}", i.player_id))
+            );
         } else if st.host_modded.is_none() || !ours {
             st.host_modded = Some(ours);
             drop(st);
@@ -1004,6 +1038,10 @@ unsafe fn process_incoming_packet(
                     st.session_config.ownership_mode = msg.ownership_mode;
                     st.session_config.money_rescale = msg.money_rescale;
                     st.session_config.carry_share = msg.carry_share;
+                    st.session_config.player_ids = msg.player_ids;
+                    st.session_config.unknown_players = msg.unknown_players;
+                    st.session_config.absent_builds = msg.absent_builds;
+                    st.session_config.start_save_solo = msg.start_save_solo;
                     st.peers[0].active = true;
                     st.peers[0].joined = true;
                     if (msg.your_player_id as usize) < MAX_SUPPORTED_PLAYERS {
@@ -1066,6 +1104,21 @@ unsafe fn process_incoming_packet(
                     } else {
                         mod_log!("WARN: malformed battle table ignored.");
                     }
+                }
+            }
+            mod_msg::CASH_REPORT if is_host => {
+                if let Some(r) = protocol::decode_cash_report(&payload) {
+                    save_hooks::on_cash_report(sender_id, r);
+                }
+            }
+            mod_msg::CASH_ADJUST if !is_host && sender_id == 0 => {
+                if let Some((serial, delta)) = protocol::decode_cash_adjust(&payload) {
+                    unsafe { save_hooks::on_cash_adjust(serial, delta) };
+                }
+            }
+            mod_msg::NOTICE if !is_host && sender_id == 0 => {
+                if let Some(text) = protocol::decode_notice(&payload) {
+                    queue_tell(text);
                 }
             }
             mod_msg::PLAYER_LEFT if !is_host => {

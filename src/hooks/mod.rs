@@ -4,6 +4,7 @@ pub mod planning;
 pub mod players_net;
 pub mod players_ui;
 pub mod players_view;
+pub mod save_hooks;
 pub mod settings_page;
 pub mod steam_lobby;
 pub mod transport;
@@ -50,6 +51,11 @@ pub unsafe fn install_all() -> Result<usize, String> {
     total += unsafe { lockstep::install()? };
     total += unsafe { plan_host::install()? };
     total += unsafe { transport::install()? };
+    // Per-player co-op saves: without them co-op still works, with the saves of v0.1.2.
+    match unsafe { save_hooks::install() } {
+        Ok(n) => total += n,
+        Err(e) => crate::mod_log!("Co-op save hooks not installed ({e}); co-op saves keep one guest record as before."),
+    }
     // The Mods page is not needed for co-op: if its hooks can't be made, co-op still installs.
     match unsafe { settings_page::install() } {
         Ok(n) => total += n,

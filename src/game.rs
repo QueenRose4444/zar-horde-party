@@ -531,6 +531,119 @@ pub mod rva {
     pub const DPI_SCALE: usize = 0x7682ac;
     pub const UI_SCALE_SETTING: usize = 0x7239dc;
     pub const TEXT_COLOR: usize = 0x6bcc30;
+
+    // ---- Co-op saves (v0.1.3; docs/handoff/research/save-hooks-v0.1.3.md) ----
+    /// `sub_1403134a0(p *Progress, ctx)`: progress_save. Formats the progress struct and writes
+    /// `steam_cloud/<dir>/<stem>.progress`; returns at once when the key is empty.
+    pub const FN_PROGRESS_SAVE: usize = 0x3134a0;
+    /// `sub_1403c5880(mode u8, ctx)`: the co-op host's snapshot of the guest group into the save's
+    /// coop block, called right before progress_save (mode 0 results CONTINUE, 1 results MENU,
+    /// 2 planning or battle quit). Gated on 0x6bea70 / 0x6bea78 / 0x7342e4 by mode.
+    pub const FN_COOP_SNAPSHOT: usize = 0x3c5880;
+    /// `sub_1401d4020(ctx)`: the resume recorder (planning or battle quit, results MENU, autosave,
+    /// app close). Called only (prologue check).
+    pub const FN_RESUME_RECORD: usize = 0x1d4020;
+    /// `sub_1401f63f0(ctx)`: the stage-start save at results-screen CONTINUE (snapshot mode 0).
+    /// Called only (prologue check).
+    pub const FN_STAGE_START_SAVE: usize = 0x1f63f0;
+    /// `sub_1402d2340(ctx)`: the board resume, run one main-loop frame after a campaign CONTINUE
+    /// (0x733dd0); calls vanilla's co-op restore when the save has a coop block.
+    pub const FN_BOARD_RESUME: usize = 0x2d2340;
+    /// `sub_1403c7790(ctx)`: vanilla's co-op guest restore (owned list, guest gmoney, host cash).
+    /// Called only (prologue check).
+    pub const FN_COOP_RESTORE: usize = 0x3c7790;
+    /// `sub_1404073b0(entry, a2 u8, resume u8, a4 u8, a5 u8, a6 u8, ctx)`: campaign start and
+    /// CONTINUE (loads the progress file, sets the resume globals).
+    pub const FN_CAMPAIGN_START: usize = 0x4073b0;
+    /// `sub_14035b7d0(ctx)`: stage advance (results CONTINUE; a guest on WHERE). Called only.
+    pub const FN_STAGE_ADVANCE: usize = 0x35b7d0;
+    /// `sub_1402ed7d0(p, key, ctx)`: progress_load. Called only (prologue check).
+    pub const FN_PROGRESS_LOAD: usize = 0x2ed7d0;
+    /// The progress struct (campaign key `string` first). Its fields below each have their own
+    /// direct references, so each is its own constant (zar_port checks them one by one).
+    pub const PROGRESS: usize = 0x733590;
+    /// i64 resume_stage (the file prints it as is; written only when >= 0). Offset 0x38.
+    pub const PROG_RESUME_STAGE: usize = 0x7335c8;
+    /// f32 resume_money: the leftover carried into the next stage. Offset 0x40.
+    pub const PROG_RESUME_MONEY: usize = 0x7335d0;
+    /// u8 resume_board: a mid-planning board was saved. Offset 0x310.
+    pub const PROG_RESUME_BOARD: usize = 0x7338a0;
+    /// f32 board_money (read only by a solo continue). Offset 0x548.
+    pub const PROG_BOARD_MONEY: usize = 0x733ad8;
+    /// u8 the coop_guest block is present. Offset 0x5d8.
+    pub const PROG_COOP_PRESENT: usize = 0x733b68;
+    /// u8 coop_guest field 1: the stage was played in co-op. Offset 0x5d9.
+    pub const PROG_COOP_PLAYED: usize = 0x733b69;
+    /// f32 coop_guest field 2: the guest's carry. Offset 0x5dc.
+    pub const PROG_COOP_CARRY: usize = 0x733b6c;
+    /// Board (14 typed dynamic arrays): the coop_guest lines. Offset 0x5e0. Filled only by
+    /// vanilla's snapshot through its own parser; the mod never writes its entries.
+    pub const PROG_COOP_LINES: usize = 0x733b70;
+    /// f32 coop_guest field 3: the guest's planning cash (gmoney). Offset 0x810.
+    pub const PROG_COOP_GMONEY: usize = 0x733da0;
+    /// f32 coop_guest field 4: the host's planning cash. Offset 0x814.
+    pub const PROG_COOP_HOST_CASH: usize = 0x733da4;
+    /// f32 / u8: the gmoney the last START carried, and whether it carried one (the host stores
+    /// them when it applies its own START, 0x14036e6a0 / 0x14036e6a8).
+    pub const GUEST_GMONEY_AT_START: usize = 0x6bea74;
+    pub const GUEST_GMONEY_VALID: usize = 0x6bea78;
+    /// f32: the set value `FN_PARTNER_CARRY` returns when `PARTNER_CARRY_SET` is set.
+    pub const PARTNER_CARRY_VALUE: usize = 0x6bea6c;
+    /// f32 / u8: the guest cash a co-op restore put into the host's Plans (`gmoney`), and whether
+    /// Plans carry it (cleared in the coop tick by the first guest edit with money, 0x14039bdf5).
+    pub const RESTORED_GMONEY: usize = 0x7342e8;
+    pub const RESTORED_GMONEY_SET: usize = 0x7342ec;
+    /// u8: a board resume is pending for the next main-loop frame (set by the resume branch).
+    pub const BOARD_RESUME_PENDING: usize = 0x733dd0;
+    /// The flags the progress path builder reads (`paths::ProgressDirFlags`).
+    pub const MODDED_DIR_OVERRIDE: usize = 0x6bea6a; // u8
+    pub const MODDED_DIR_VALUE: usize = 0x6bea6b; // u8
+    pub const HOST_FLAGS: usize = 0x734688; // u8
+    pub const HOST_FLAGS_KNOWN: usize = 0x7346c0; // u8
+    pub const MODDED_A: usize = 0x741da0; // u8
+    pub const MODDED_B: usize = 0x741da2; // u8
+    pub const UNMODDED: usize = 0x6bf7b8; // u8
+}
+
+/// The offset of each progress-struct field from `rva::PROGRESS`, as measured on v0.45.1
+/// (save-hooks-v0.1.3.md section 1.2). A port that moves a field differently from the struct
+/// fails the unit test below.
+pub const PROGRESS_FIELD_OFFSETS: &[(&str, usize, usize)] = &[
+    ("PROG_RESUME_STAGE", rva::PROG_RESUME_STAGE, 0x38),
+    ("PROG_RESUME_MONEY", rva::PROG_RESUME_MONEY, 0x40),
+    ("PROG_RESUME_BOARD", rva::PROG_RESUME_BOARD, 0x310),
+    ("PROG_BOARD_MONEY", rva::PROG_BOARD_MONEY, 0x548),
+    ("PROG_COOP_PRESENT", rva::PROG_COOP_PRESENT, 0x5d8),
+    ("PROG_COOP_PLAYED", rva::PROG_COOP_PLAYED, 0x5d9),
+    ("PROG_COOP_CARRY", rva::PROG_COOP_CARRY, 0x5dc),
+    ("PROG_COOP_LINES", rva::PROG_COOP_LINES, 0x5e0),
+    ("PROG_COOP_GMONEY", rva::PROG_COOP_GMONEY, 0x810),
+    ("PROG_COOP_HOST_CASH", rva::PROG_COOP_HOST_CASH, 0x814),
+];
+
+/// The progress struct's campaign key (`string` at its start), as bytes.
+pub unsafe fn progress_key() -> Vec<u8> {
+    let s = unsafe { &*ptr_at::<OdinSlice<u8>>(rva::PROGRESS) };
+    if s.data.is_null() || s.len <= 0 || s.len > 4096 {
+        return Vec::new();
+    }
+    unsafe { s.as_slice() }.to_vec()
+}
+
+/// The flags the game's progress path builder reads, from game memory.
+pub unsafe fn progress_dir_flags() -> crate::paths::ProgressDirFlags {
+    let b = |r: usize| unsafe { *ptr_at::<u8>(r) };
+    crate::paths::ProgressDirFlags {
+        sandbox: b(rva::CHG_INFINITE) != 0,
+        override_set: b(rva::MODDED_DIR_OVERRIDE) != 0,
+        override_value: b(rva::MODDED_DIR_VALUE) != 0,
+        coop_guest: b(rva::COOP_PHASE) != 0 && b(rva::COOP_SIDE) == 1,
+        host_flags_known: b(rva::HOST_FLAGS_KNOWN) != 0,
+        host_flags: b(rva::HOST_FLAGS),
+        modded_a: b(rva::MODDED_A) != 0,
+        modded_b: b(rva::MODDED_B) != 0,
+        unmodded: b(rva::UNMODDED) != 0,
+    }
 }
 
 /// Odin `typeid` of `string`, for the `any` arguments of `FN_DRAW_TEXT` (seen at 0x1402dbbb3).
@@ -888,6 +1001,79 @@ pub const HOOK_SPECS: &[HookSpec] = &[
             0x04, 0x00, 0x00,
         ],
     },
+    // ---- Co-op saves (v0.1.3): hooked, then called-only functions whose behaviour the hooks rely on.
+    HookSpec {
+        name: "progress_save",
+        rva: rva::FN_PROGRESS_SAVE,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8,
+            0x02, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "coop_snapshot",
+        rva: rva::FN_COOP_SNAPSHOT,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8,
+            0x00, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "board_resume",
+        rva: rva::FN_BOARD_RESUME,
+        prologue: &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x0F, 0x29, 0x7C, 0x24, 0x40, 0x0F, 0x29, 0x74, 0x24,
+            0x30, 0x48, 0x89, 0xCE,
+        ],
+    },
+    HookSpec {
+        name: "campaign_start",
+        rva: rva::FN_CAMPAIGN_START,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8,
+            0x0C, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "resume_record (called only)",
+        rva: rva::FN_RESUME_RECORD,
+        prologue: &[
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x78, 0x02, 0x00, 0x00, 0x0F, 0x29, 0xBC, 0x24,
+            0x60, 0x02, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "stage_start_save (called only)",
+        rva: rva::FN_STAGE_START_SAVE,
+        prologue: &[
+            0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x50, 0x02, 0x00, 0x00, 0x80, 0x3D, 0x67, 0x86, 0x4C, 0x00,
+            0x00, 0x74, 0x0B,
+        ],
+    },
+    HookSpec {
+        name: "coop_restore (called only)",
+        rva: rva::FN_COOP_RESTORE,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28,
+            0x01, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "stage_advance (called only)",
+        rva: rva::FN_STAGE_ADVANCE,
+        prologue: &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x80, 0x3D, 0x17, 0x86, 0x3D, 0x00,
+            0x00, 0x74, 0x10,
+        ],
+    },
+    HookSpec {
+        name: "progress_load",
+        rva: rva::FN_PROGRESS_LOAD,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x68,
+            0x02, 0x00, 0x00,
+        ],
+    },
 ];
 
 /// The first bytes of the fill-rect function (`rva::RET_CURSOR_RING_ROW`), v0.45.1.
@@ -956,4 +1142,25 @@ pub unsafe fn verify_prologue(spec: &HookSpec) -> bool {
     let ptr = unsafe { ptr_at::<u8>(spec.rva) };
     let actual = unsafe { std::slice::from_raw_parts(ptr, spec.prologue.len()) };
     actual == spec.prologue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_fields_sit_at_their_measured_offsets() {
+        for &(name, field, off) in PROGRESS_FIELD_OFFSETS {
+            assert_eq!(field.checked_sub(rva::PROGRESS), Some(off), "{name}");
+        }
+        // Every hooked save function has a prologue check, and no RVA is listed twice.
+        for f in [rva::FN_PROGRESS_SAVE, rva::FN_COOP_SNAPSHOT, rva::FN_BOARD_RESUME, rva::FN_CAMPAIGN_START, rva::FN_PROGRESS_LOAD] {
+            assert_eq!(HOOK_SPECS.iter().filter(|s| s.rva == f).count(), 1, "{f:#x}");
+        }
+        let mut rvas: Vec<usize> = HOOK_SPECS.iter().map(|s| s.rva).collect();
+        rvas.sort_unstable();
+        let n = rvas.len();
+        rvas.dedup();
+        assert_eq!(rvas.len(), n, "a HookSpec RVA is listed twice");
+    }
 }

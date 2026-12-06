@@ -1,7 +1,8 @@
 //! Pure-Rust wire protocol framing, mod control messages, and multi-player lockstep math.
 //! Fully unit-tested with `cargo test`.
 
-use crate::config::{CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode};
+use crate::config::{AbsentBuildsMode, CarryShare, ModConfig, MoneyMode, MoneyRescale, OwnershipMode, StartSaveSolo};
+use crate::coop_book::UnknownPlayers;
 
 /// Magic 2-byte prefix for mod-framed packets: `'Z', 'M'` (0x5A, 0x4D).
 /// Vanilla Zombies Aren't Real packets always begin with Msg_Kind `0x01..=0x19`,
@@ -73,6 +74,134 @@ pub mod mod_msg {
     /// Host -> guests, when it changes: who built each guest-side board line, as
     /// `(hash of the "p ..." line text, player id)`, so a guest can name a build's owner.
     pub const OWNER_MAP: u8 = 0x8B;
+    /// Host -> guests: `[0x8C, u16 len, text]`, a short notice every player is shown the way vanilla
+    /// shows its co-op messages ("Sam took over Player 3's builds"). An older guest ignores it.
+    pub const NOTICE: u8 = 0x8C;
+    /// Guest -> host, when one changes: `[0x8D, u32 stage, f32 money, f32 battle-start money,
+    /// f32 carried savings]`, so the host knows every guest's money when the game saves (the
+    /// host otherwise learns a guest's cash only from its edits).
+    pub const CASH_REPORT: u8 = 0x8D;
+    /// Host -> one guest: `[0x8E, u32 serial, f32 delta]`: add `delta` to your planning money (a
+    /// provisional save takeover was reclaimed by the slot's owner). Applied once per serial.
+    pub const CASH_ADJUST: u8 = 0x8E;
+}
+
+/// MOD_HELLO identity block (`[5] = HELLO_IDENTITY_VERSION`): this player's own 128-bit ID for
+/// direct-IP co-op saves (`[identity] player_id`) and its name. Appended after the 5 bytes every
+/// version reads, so an older game ignores it (`decode_mod_hello` reads `[3]` and `[4]` only).
+pub const HELLO_IDENTITY_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloIdentity {
+    pub player_id: u128,
+    pub name: String,
+}
+
+/// MOD_HELLO with this player's identity block: `[5] version, [6..22] u128 LE id, [22] name
+/// length (at most 64 bytes), name`.
+pub fn encode_mod_hello_with_identity(max_players: u8, ident: &HelloIdentity) -> Vec<u8> {
+    let mut out = encode_mod_hello(max_players);
+    out.push(HELLO_IDENTITY_VERSION);
+    out.extend_from_slice(&ident.player_id.to_le_bytes());
+    let mut name = ident.name.as_bytes();
+    if name.len() > 64 {
+        // Cut on a character boundary.
+        let mut end = 64;
+        while !ident.name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name = &name[..end];
+    }
+    out.push(name.len() as u8);
+    out.extend_from_slice(name);
+    out
+}
+
+/// The identity block of a MOD_HELLO (None for an older game's 5-byte hello, another block
+/// version, a zero ID or a cut message).
+pub fn decode_mod_hello_identity(data: &[u8]) -> Option<HelloIdentity> {
+    decode_mod_hello(data)?;
+    if data.get(5) != Some(&HELLO_IDENTITY_VERSION) || data.len() < 23 {
+        return None;
+    }
+    let player_id = u128::from_le_bytes(data[6..22].try_into().ok()?);
+    if player_id == 0 {
+        return None;
+    }
+    let n = data[22] as usize;
+    let name = data.get(23..23 + n)?;
+    Some(HelloIdentity { player_id, name: String::from_utf8_lossy(name).into_owned() })
+}
+
+/// `NOTICE{text}` (text cut to 400 bytes on a character boundary).
+pub fn encode_notice(text: &str) -> Vec<u8> {
+    let mut end = text.len().min(400);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let t = &text.as_bytes()[..end];
+    let mut out = vec![mod_msg::NOTICE];
+    out.extend_from_slice(&(t.len() as u16).to_le_bytes());
+    out.extend_from_slice(t);
+    out
+}
+
+pub fn decode_notice(data: &[u8]) -> Option<String> {
+    if data.first() != Some(&mod_msg::NOTICE) || data.len() < 3 {
+        return None;
+    }
+    let n = u16::from_le_bytes([data[1], data[2]]) as usize;
+    let t = data.get(3..3 + n)?;
+    Some(String::from_utf8_lossy(t).into_owned())
+}
+
+/// A guest's money as its own game has it (`CASH_REPORT`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CashReport {
+    /// The campaign stage (`0x733078`) the report is for.
+    pub stage: u32,
+    /// Planning money now (`0x72b3f0`).
+    pub money: f32,
+    /// Money at the last battle start (`0x723940`): the leftover after a won battle.
+    pub battle_start: f32,
+    /// Carried savings counted in this stage's cash (`0x723b94`).
+    pub carry: f32,
+}
+
+pub fn encode_cash_report(r: &CashReport) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.push(mod_msg::CASH_REPORT);
+    out.extend_from_slice(&r.stage.to_le_bytes());
+    out.extend_from_slice(&r.money.to_le_bytes());
+    out.extend_from_slice(&r.battle_start.to_le_bytes());
+    out.extend_from_slice(&r.carry.to_le_bytes());
+    out
+}
+
+pub fn decode_cash_report(data: &[u8]) -> Option<CashReport> {
+    if data.first() != Some(&mod_msg::CASH_REPORT) || data.len() < 17 {
+        return None;
+    }
+    let f = |i: usize| f32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let r = CashReport { stage: u32::from_le_bytes(data[1..5].try_into().ok()?), money: f(5), battle_start: f(9), carry: f(13) };
+    (r.money.is_finite() && r.battle_start.is_finite() && r.carry.is_finite()).then_some(r)
+}
+
+pub fn encode_cash_adjust(serial: u32, delta: f32) -> Vec<u8> {
+    let mut out = vec![mod_msg::CASH_ADJUST];
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&delta.to_le_bytes());
+    out
+}
+
+/// `(serial, delta)`; a non-finite or absurd delta is refused.
+pub fn decode_cash_adjust(data: &[u8]) -> Option<(u32, f32)> {
+    if data.first() != Some(&mod_msg::CASH_ADJUST) || data.len() < 9 {
+        return None;
+    }
+    let serial = u32::from_le_bytes(data[1..5].try_into().ok()?);
+    let delta = f32::from_le_bytes(data[5..9].try_into().ok()?);
+    (delta.is_finite() && delta.abs() < 1.0e8).then_some((serial, delta))
 }
 
 /// `PLAYER_COLORS{(pid, r, g, b)...}`.
@@ -252,6 +381,12 @@ pub struct AssignSlotMsg {
     /// Byte 19 (added in 0.1.2; older hosts omit it: vanilla_half), so every machine scales the
     /// carried money alike; re-sent with the rest on a host hot-reload.
     pub carry_share: CarryShare,
+    /// Bytes 20..24 (added in 0.1.3; older hosts omit them: the defaults): the co-op save
+    /// settings, so a guest's Mods page shows the host's.
+    pub player_ids: bool,
+    pub unknown_players: UnknownPlayers,
+    pub absent_builds: AbsentBuildsMode,
+    pub start_save_solo: StartSaveSolo,
 }
 
 impl AssignSlotMsg {
@@ -267,11 +402,15 @@ impl AssignSlotMsg {
             ownership_mode: cfg.ownership_mode,
             money_rescale: cfg.money_rescale,
             carry_share: cfg.carry_share,
+            player_ids: cfg.player_ids,
+            unknown_players: cfg.unknown_players,
+            absent_builds: cfg.absent_builds,
+            start_save_solo: cfg.start_save_solo,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(20);
+        let mut out = Vec::with_capacity(24);
         out.push(mod_msg::ASSIGN_SLOT);
         out.push(self.proto_version);
         out.push(self.your_player_id);
@@ -296,6 +435,20 @@ impl AssignSlotMsg {
             CarryShare::VanillaHalf => 0,
             CarryShare::OneOverN => 1,
             CarryShare::KeepAll => 2,
+        });
+        out.push(u8::from(!self.player_ids));
+        out.push(match self.unknown_players {
+            UnknownPlayers::TakeOver => 0,
+            UnknownPlayers::Fresh => 1,
+        });
+        out.push(match self.absent_builds {
+            AbsentBuildsMode::Keep => 0,
+            AbsentBuildsMode::GiveHost => 1,
+            AbsentBuildsMode::RefundToTeam => 2,
+        });
+        out.push(match self.start_save_solo {
+            StartSaveSolo::Vanilla2p => 0,
+            StartSaveSolo::Fair => 1,
         });
         out
     }
@@ -329,6 +482,20 @@ impl AssignSlotMsg {
             Some(2) => CarryShare::KeepAll,
             _ => CarryShare::VanillaHalf,
         };
+        let player_ids = data.get(20) != Some(&1);
+        let unknown_players = match data.get(21) {
+            Some(1) => UnknownPlayers::Fresh,
+            _ => UnknownPlayers::TakeOver,
+        };
+        let absent_builds = match data.get(22) {
+            Some(1) => AbsentBuildsMode::GiveHost,
+            Some(2) => AbsentBuildsMode::RefundToTeam,
+            _ => AbsentBuildsMode::Keep,
+        };
+        let start_save_solo = match data.get(23) {
+            Some(1) => StartSaveSolo::Fair,
+            _ => StartSaveSolo::Vanilla2p,
+        };
         Some(Self {
             proto_version: data[1],
             your_player_id: data[2],
@@ -340,6 +507,10 @@ impl AssignSlotMsg {
             ownership_mode,
             money_rescale,
             carry_share,
+            player_ids,
+            unknown_players,
+            absent_builds,
+            start_save_solo,
         })
     }
 }
@@ -650,6 +821,70 @@ mod tests {
         let mut cut = t.encode();
         cut.pop();
         assert!(BattleTable::decode(&cut).is_none());
+    }
+
+    #[test]
+    fn hello_identity_block_is_backward_compatible() {
+        let id = HelloIdentity { player_id: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, name: "Sam".into() };
+        let h = encode_mod_hello_with_identity(4, &id);
+        // An older game reads the first 5 bytes as before.
+        assert_eq!(decode_mod_hello(&h), Some((MOD_PROTO_VERSION, 4)));
+        assert_eq!(&h[..5], &encode_mod_hello(4)[..]);
+        assert_eq!(decode_mod_hello_identity(&h), Some(id.clone()));
+        // An older game's hello has no block; a cut or zero-ID block is none.
+        assert_eq!(decode_mod_hello_identity(&encode_mod_hello(4)), None);
+        assert_eq!(decode_mod_hello_identity(&h[..h.len() - 1]), None);
+        let zero = encode_mod_hello_with_identity(4, &HelloIdentity { player_id: 0, name: String::new() });
+        assert_eq!(decode_mod_hello_identity(&zero), None);
+        let mut other_ver = h.clone();
+        other_ver[5] = 9;
+        assert_eq!(decode_mod_hello_identity(&other_ver), None);
+        // A long name is cut on a character boundary.
+        let long = HelloIdentity { player_id: 7, name: "\u{e9}".repeat(40) };
+        let got = decode_mod_hello_identity(&encode_mod_hello_with_identity(4, &long)).unwrap();
+        assert_eq!(got.name, "\u{e9}".repeat(32));
+        assert!(!is_vanilla_packet(&h));
+    }
+
+    #[test]
+    fn notice_cash_report_and_adjust_roundtrip() {
+        assert_eq!(decode_notice(&encode_notice("Sam took over Player 3's builds")).as_deref(), Some("Sam took over Player 3's builds"));
+        assert_eq!(decode_notice(&encode_notice(&"x".repeat(500))).unwrap().len(), 400);
+        assert!(decode_notice(&[mod_msg::NOTICE, 5, 0, b'a']).is_none());
+        let r = CashReport { stage: 1, money: 4392.15, battle_start: 1040.0, carry: 1154.0 };
+        assert_eq!(decode_cash_report(&encode_cash_report(&r)), Some(r));
+        assert!(decode_cash_report(&encode_cash_report(&r)[..16]).is_none());
+        let nan = CashReport { money: f32::NAN, ..r };
+        assert!(decode_cash_report(&encode_cash_report(&nan)).is_none());
+        assert_eq!(decode_cash_adjust(&encode_cash_adjust(7, -250.5)), Some((7, -250.5)));
+        assert!(decode_cash_adjust(&encode_cash_adjust(7, f32::INFINITY)).is_none());
+        assert!(decode_cash_adjust(&encode_cash_adjust(7, 5.0e9)).is_none());
+        for m in [encode_notice("a"), encode_cash_report(&r), encode_cash_adjust(1, 1.0)] {
+            assert!(!is_vanilla_packet(&m));
+        }
+    }
+
+    #[test]
+    fn assign_slot_carries_the_save_settings() {
+        let mut cfg = ModConfig::default();
+        let d = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &cfg).encode()).unwrap();
+        assert!(d.player_ids);
+        assert_eq!((d.unknown_players, d.absent_builds, d.start_save_solo), (UnknownPlayers::TakeOver, AbsentBuildsMode::Keep, StartSaveSolo::Vanilla2p));
+        cfg.player_ids = false;
+        cfg.unknown_players = UnknownPlayers::Fresh;
+        cfg.absent_builds = AbsentBuildsMode::RefundToTeam;
+        cfg.start_save_solo = StartSaveSolo::Fair;
+        let enc = AssignSlotMsg::from_config(2, &cfg).encode();
+        assert_eq!(enc.len(), 24);
+        let d = AssignSlotMsg::decode(&enc).unwrap();
+        assert!(!d.player_ids);
+        assert_eq!((d.unknown_players, d.absent_builds, d.start_save_solo), (UnknownPlayers::Fresh, AbsentBuildsMode::RefundToTeam, StartSaveSolo::Fair));
+        // A 0.1.2 host's 20-byte AssignSlot reads as the defaults.
+        let old = AssignSlotMsg::decode(&enc[..20]).unwrap();
+        assert!(old.player_ids);
+        assert_eq!((old.unknown_players, old.absent_builds, old.start_save_solo), (UnknownPlayers::TakeOver, AbsentBuildsMode::Keep, StartSaveSolo::Vanilla2p));
+        let give = ModConfig { absent_builds: AbsentBuildsMode::GiveHost, ..ModConfig::default() };
+        assert_eq!(AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &give).encode()).unwrap().absent_builds, AbsentBuildsMode::GiveHost);
     }
 
     #[test]

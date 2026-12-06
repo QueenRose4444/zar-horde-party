@@ -5,7 +5,7 @@
 //! All of it is cosmetic: none of it feeds the battle simulation, its commands or its state hash.
 
 use crate::config::Rgb;
-use crate::plan::{HOST, ORPHAN};
+use crate::plan::{parked_slot, GROUP, HOST, ORPHAN};
 
 /// Vanilla's game state (`rva::GAME_STATE`, 0x1407228f0), from its 19 writers in v0.45.1:
 /// - 0: no scene. Set at startup (0x1403ec7dd) and when leaving a stage or co-op (0x14015d943,
@@ -88,6 +88,10 @@ pub fn display_name(pid: u8, name: &str) -> String {
     match pid {
         HOST => "Host".to_string(),
         ORPHAN => "a player who left".to_string(),
+        GROUP => "the guests (shared)".to_string(),
+        p if parked_slot(p).is_some() => {
+            format!("Player {} (away)", u32::from(parked_slot(p).unwrap_or(0)) + 1)
+        }
         p => format!("Player {}", u32::from(p) + 1),
     }
 }
@@ -514,6 +518,8 @@ mod tests {
         assert_eq!(display_name(0, ""), "Host");
         assert_eq!(display_name(2, "  "), "Player 3");
         assert_eq!(display_name(ORPHAN, ""), "a player who left");
+        assert_eq!(display_name(crate::plan::parked_owner(3), ""), "Player 4 (away)");
+        assert_eq!(display_name(GROUP, ""), "the guests (shared)");
         assert_eq!(display_name(1, "Ryla"), "Ryla");
         assert_eq!(join_names(&[]), "");
         assert_eq!(join_names(&["A".into()]), "A");

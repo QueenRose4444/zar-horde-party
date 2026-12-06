@@ -219,7 +219,9 @@ unsafe extern "C" fn detour_building_style(style: *mut u8, ctx: *mut c_void) {
     let board = unsafe { players_ui::read_str(board_ptr) };
     let lines = players::unit_lines(&board);
     let own = unsafe { players_ui::owned_lines() };
-    let colours: Vec<Option<Rgb>> = {
+    // (builder found, its colour): a co-op save's away or shared owner is found but has no
+    // player colour, so vanilla's stays and the building is not retried as unknown.
+    let found: Vec<(bool, Option<Rgb>)> = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
         let lookup = players_ui::owner_lookup(&st, host, &own, me);
@@ -228,17 +230,20 @@ unsafe extern "C" fn detour_building_style(style: *mut u8, ctx: *mut c_void) {
             .enumerate()
             .map(|(b, &m)| {
                 if m != 1 && m != 2 {
-                    return None;
+                    return (false, None);
                 }
-                let pts = unsafe { anchor_points(b) }?;
+                let Some(pts) = (unsafe { anchor_points(b) }) else { return (false, None) };
                 // The unit stands within 0.05 of the anchor; its line is the nearest within 1.0.
-                let owner = players_ui::unit_builder(pts, &lines, &lookup)?;
-                ((owner as usize) < MAX_SUPPORTED_PLAYERS).then(|| st.color_of(owner))
+                match players_ui::unit_builder(pts, &lines, &lookup) {
+                    Some(owner) => (true, ((owner as usize) < MAX_SUPPORTED_PLAYERS).then(|| st.color_of(owner))),
+                    None => (false, None),
+                }
             })
             .collect()
     };
+    let colours: Vec<Option<Rgb>> = found.iter().map(|f| f.1).collect();
     let marked = marks_now.iter().filter(|&&m| m == 1 || m == 2).count();
-    let known = colours.iter().filter(|c| c.is_some()).count();
+    let known = found.iter().filter(|f| f.0).count();
     if crate::logger::verbose() {
         mod_log!("Ownership View: {marked} building(s) hold a player's unit; builder known for {known}.");
     }
