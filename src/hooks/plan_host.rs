@@ -875,7 +875,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     let (gift, rgift, reprice) = unsafe {
         (rd::<f32>(rva::COOP_GIFT), rd::<f32>(rva::COOP_RGIFT), rd::<f32>(rva::COOP_REPRICE))
     };
-    let mut money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
+    let money_now = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
     let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
     let zones_len_now = unsafe { rd::<i64>(rva::ZONES_LEN) };
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
@@ -942,10 +942,11 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     let guests = st.active_guests();
     let has_parked_now = st.owners.has_parked();
 
-    // T-76 / D-24: attribute any away (parked) builder's reprice share to their waiting parked
-    // money (host-side only) and undo vanilla's host-cash absorption when `hide_parked` was true,
-    // keeping the team total unchanged. Run before `resolve_zone_confirm` so a deleted away zone's
-    // refund isn't skewed by a simultaneous parked garrison reprice.
+    // D-24: with away builds as partner units (`absent_builds = locked`, `hide_parked` false),
+    // vanilla's reprice `r` holds an away builder's share and no one's cash moved: credit it to
+    // their waiting parked money. With them hidden (`host_controls`), vanilla paid that share to
+    // the host's own cash in the zone rebuild before this tick, and `detour_zone_rebuild` moves it
+    // right there (T-76, v0.1.5); `plan_host_reprice` leaves it out so it can't move twice.
     let reprice_plan = split.as_ref().map(|sp| {
         let parked_slots: Vec<u8> = st
             .saves
@@ -955,17 +956,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
         let excluded = plan::excluded_parked_reprice_owners(&hc.parked_removed, &hc.parked_updated);
         plan::plan_host_reprice(sp, &guests, &parked_slots, &excluded)
     });
-    let host_tick_delta = money_now - snap.money;
     if let Some(rp) = reprice_plan.as_ref()
-        && !rp.parked_money_deltas.is_empty()
-        && !plan::parked_share_seen(host_tick_delta, rp.host_money_delta)
-    {
-        mod_log!(
-            "WARN: D-24: away reprice share {:+.2} not in the host's money change this tick ({:+.2}); parked money left unchanged.",
-            -rp.host_money_delta,
-            host_tick_delta
-        );
-    } else if let Some(rp) = reprice_plan.as_ref()
         && !rp.parked_money_deltas.is_empty()
     {
         let mut applied = Vec::with_capacity(rp.parked_money_deltas.len());
@@ -977,15 +968,8 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
             }
         }
         if !applied.is_empty() {
-            if rp.host_money_delta != 0.0 {
-                money_now += rp.host_money_delta;
-                unsafe {
-                    wr::<f32>(rva::LOCAL_MONEY, money_now);
-                    wr::<u8>(rva::COOP_RESEND_PLAN, 1);
-                }
-            }
             mod_log!(
-                "D-24: away reprice applied to parked money: {:?} (host cash {:+.2}; team total unchanged).",
+                "D-24: away reprice applied to parked money: {:?} (away builds were partner units; host cash unchanged).",
                 applied
                     .iter()
                     .map(|&(slot, d, cash, carry, granted)| {
@@ -995,8 +979,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
                             if granted { cash } else { carry }
                         )
                     })
-                    .collect::<Vec<_>>(),
-                rp.host_money_delta
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -1149,9 +1132,9 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
 /// builder's lines left out of the partner unit index, vanilla counts that builder's units as the
 /// host's, so `own(without X) - own(all)` is X's unit value. The owned list is reordered and cut
 /// short only for the calls and restored before returning (main thread, no other code runs).
-unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void) -> Vec<(u8, f32)> {
+unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void, want: &dyn Fn(u8) -> bool) -> Vec<(u8, f32)> {
     let arr = unsafe { &mut *game::ptr_at::<OdinDynArray<OdinSlice<u8>>>(rva::OWNED_LINES) };
-    if arr.data.is_null() || arr.len <= 0 || arr.len as usize != keys.len() {
+    if arr.data.is_null() || arr.len <= 0 || arr.len as usize != keys.len() || !keys.iter().any(|&k| want(k)) {
         return Vec::new();
     }
     let n = keys.len();
@@ -1163,6 +1146,7 @@ unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void) -> Vec<(u8, f32)
     let mut distinct: Vec<u8> = keys.to_vec();
     distinct.sort_unstable();
     distinct.dedup();
+    distinct.retain(|&k| want(k));
     let mut out = Vec::with_capacity(distinct.len());
     for k in distinct {
         let order: Vec<usize> = (0..n).filter(|&i| keys[i] != k).chain((0..n).filter(|&i| keys[i] == k)).collect();
@@ -1216,7 +1200,7 @@ unsafe fn rebase_unit_values(ctx: *mut c_void) -> Option<Vec<(u8, f32)>> {
         }
         owner_keys(&st)
     };
-    let now = unsafe { unit_values_by_builder(&keys, ctx) };
+    let now = unsafe { unit_values_by_builder(&keys, ctx, &|_| true) };
     let mut st = state::lock();
     let deltas = value_deltas(&st.reprice_base, &now);
     st.reprice_base = now;
@@ -1246,6 +1230,250 @@ unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
         state::lock().reprice_split = accepted;
     }
     r
+}
+
+// ---------------------------------------------------------------- T-76: away builders' reprice share
+
+/// One side of a bracket around a vanilla own-value credit (T-76, v0.1.5).
+struct AwaySnap {
+    /// `LOCAL_MONEY`.
+    money: f32,
+    /// `FN_OWN_UNITS_VALUE` with the live (away-hiding) partner index: the number vanilla uses.
+    own: f64,
+    /// `UNIT_COUNT`.
+    units: i64,
+    /// Unit value of each parked (away) owner key, from `unit_values_by_builder`.
+    parked: Vec<(u8, f32)>,
+    /// `OWNED_LINES` line count of each parked owner key.
+    parked_lines: Vec<(u8, usize)>,
+}
+
+/// Measure an `AwaySnap`. Ends with the partner index rebuilt with the live filter, so a vanilla
+/// own-value read right after this sees the same index `own` was measured with. No state lock held.
+unsafe fn away_snap(ctx: *mut c_void) -> AwaySnap {
+    let keys = owner_keys(&state::lock());
+    let is_parked = |k: u8| plan::parked_slot(k).is_some();
+    let parked = unsafe { unit_values_by_builder(&keys, ctx, &is_parked) };
+    let mut parked_lines: Vec<(u8, usize)> = Vec::new();
+    for &k in keys.iter().filter(|&&k| is_parked(k)) {
+        match parked_lines.iter_mut().find(|e| e.0 == k) {
+            Some(e) => e.1 += 1,
+            None => parked_lines.push((k, 1)),
+        }
+    }
+    let own: FnOwnUnitsValue = unsafe { std::mem::transmute(game::base() + rva::FN_OWN_UNITS_VALUE) };
+    AwaySnap {
+        money: unsafe { rd(rva::LOCAL_MONEY) },
+        own: unsafe { own(ctx) },
+        units: unsafe { rd(rva::UNIT_COUNT) },
+        parked,
+        parked_lines,
+    }
+}
+
+/// Parked keys whose owned-line count differs between two snaps (a build added or removed: a sale
+/// or a placement, not a reprice).
+fn parked_lines_changed(b0: &AwaySnap, b1: &AwaySnap) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &(k, n) in b0.parked_lines.iter().chain(&b1.parked_lines) {
+        let other = if b0.parked_lines.contains(&(k, n)) { &b1.parked_lines } else { &b0.parked_lines };
+        if other.iter().find(|e| e.0 == k).map(|e| e.1) != Some(n) && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Move the away builders' share of one vanilla own-value credit from the host's cash to their
+/// parked money (`plan::decide_away_credit`). `money_delta` = what vanilla did to `LOCAL_MONEY`
+/// in the bracket. Returns true when money moved. No state lock held.
+unsafe fn settle_away_credit(what: &str, b0: &AwaySnap, b1: &AwaySnap, money_delta: f64, units_same: bool, excluded: &[u8]) -> bool {
+    let mut excl = parked_lines_changed(b0, b1);
+    excl.extend_from_slice(excluded);
+    let d = plan::keyed_deltas(&b0.parked, &b1.parked, &excl);
+    let own_delta = b1.own - b0.own;
+    let moves = match plan::decide_away_credit(money_delta, own_delta, units_same, &d) {
+        plan::AwayCredit::Nothing => return false,
+        plan::AwayCredit::Reject(why) => {
+            mod_log!(
+                "WARN: D-24: away reprice at the {what} not moved ({why}): money {:.2} -> {:.2} (vanilla {money_delta:+.2}), own {:.2} -> {:.2} ({own_delta:+.2}), units {} -> {}, away {d:?}, excluded {excl:?}.",
+                b0.money,
+                b1.money,
+                b0.own,
+                b1.own,
+                b0.units,
+                b1.units
+            );
+            return false;
+        }
+        plan::AwayCredit::Move(m) => m,
+    };
+    let mut st = state::lock();
+    let mut host = 0.0f64;
+    let mut applied = Vec::with_capacity(moves.len());
+    if let Some(s) = st.saves.as_mut() {
+        for &(k, dk) in &moves {
+            let Some(slot) = plan::parked_slot(k) else { continue };
+            if let Some((cash, carry, granted)) = s.adjust_parked_money(slot, -f64::from(dk)) {
+                host += f64::from(dk);
+                applied.push((k, slot, dk, cash, carry, granted));
+            }
+        }
+    }
+    if applied.is_empty() {
+        drop(st);
+        mod_log!("WARN: D-24: away reprice at the {what}: {moves:?} has no parked slot to go to; host keeps it.");
+        return false;
+    }
+    // The tick's per-builder split must not see these keys' change again.
+    if !st.reprice_base.is_empty() {
+        for &(k, ..) in &applied {
+            let Some(&(_, v)) = b1.parked.iter().find(|e| e.0 == k) else { continue };
+            match st.reprice_base.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 = v,
+                None => st.reprice_base.push((k, v)),
+            }
+        }
+    }
+    drop(st);
+    let money = unsafe { rd::<f32>(rva::LOCAL_MONEY) };
+    let after = (f64::from(money) + host) as f32;
+    unsafe {
+        wr::<f32>(rva::LOCAL_MONEY, after);
+        wr::<u8>(rva::COOP_RESEND_PLAN, 1);
+    }
+    mod_log!(
+        "D-24: away reprice at the {what} moved to parked money: {} (host cash {:.2} -> {:.2} by vanilla, own {own_delta:+.2}; {money:.2} -> {after:.2} by the mod, {host:+.2}; team total unchanged).",
+        applied
+            .iter()
+            .map(|&(_, slot, dk, cash, carry, granted)| format!(
+                "slot {slot}: {:+.2} -> {}={:.2}",
+                -dk,
+                if granted { "cash" } else { "carry" },
+                if granted { cash } else { carry }
+            ))
+            .collect::<Vec<_>>()
+            .join(", "),
+        b0.money,
+        b1.money
+    );
+    true
+}
+
+/// A bracket (zone rebuild or co-op tick) is measuring: the other one stays out of it.
+static AWAY_BRACKET_BUSY: AtomicBool = AtomicBool::new(false);
+static ORIG_ZONE_REBUILD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_REPRICE_FLASH: AtomicUsize = AtomicUsize::new(0);
+/// Absolute `rva::RET_COOP_BATCH_FLASH` once checked at install (`usize::MAX` = never matches).
+static RET_COOP_BATCH_FLASH_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Calls of `FN_REPRICE_FLASH` from the co-op tick's batch credit, and the last amount (f32 bits).
+static COOP_FLASH_SEEN: AtomicU32 = AtomicU32::new(0);
+static COOP_FLASH_AMOUNT: AtomicU32 = AtomicU32::new(0);
+
+/// `sub_14017f1f0(ctx)`, the zone rebuild (T-76, v0.1.5). On the host while planning under
+/// `absent_builds = host_controls` with away builds, a rebuild that will credit (dirty, not a board
+/// load) is bracketed: vanilla pays the host `-(own_after - own_before)`, and "own" counts the
+/// hidden away builds, so their share is moved to their parked money right here.
+unsafe extern "C" fn detour_zone_rebuild(ctx: *mut c_void) {
+    let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_ZONE_REBUILD.load(Ordering::Relaxed)) };
+    let armed = !ctx.is_null()
+        && unsafe { rd::<u8>(rva::ZONES_DIRTY) != 0 && rd::<u8>(rva::BOARD_LOAD_NO_CREDIT) == 0 && rd::<i64>(rva::BATTLE_PHASE) == 0 }
+        && !AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
+        && host_controls_parked_in_planning();
+    if !armed {
+        unsafe { orig(ctx) };
+        return;
+    }
+    AWAY_BRACKET_BUSY.store(true, Ordering::SeqCst);
+    let b0 = unsafe { away_snap(ctx) };
+    unsafe { orig(ctx) };
+    let b1 = unsafe { away_snap(ctx) };
+    AWAY_BRACKET_BUSY.store(false, Ordering::SeqCst);
+    if crate::logger::verbose() {
+        mod_log!(
+            "Zone rebuild bracket: money {:.2} -> {:.2}, own {:.2} -> {:.2}, units {} -> {}, away {:?} -> {:?}.",
+            b0.money,
+            b1.money,
+            b0.own,
+            b1.own,
+            b0.units,
+            b1.units,
+            b0.parked,
+            b1.parked
+        );
+    }
+    let money_delta = f64::from(b1.money) - f64::from(b0.money);
+    unsafe { settle_away_credit("zone rebuild", &b0, &b1, money_delta, b0.units == b1.units, &[]) };
+}
+
+/// `sub_1403ee1f0(amount, ctx)`, the reprice flash: records the amount when called from the host
+/// co-op tick's batch credit (return address `RET_COOP_BATCH_FLASH`), then runs the original.
+#[unsafe(naked)]
+unsafe extern "C" fn detour_reprice_flash() {
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rsp]",
+        "cmp rax, qword ptr [rip + {ret}]",
+        "jne 2f",
+        "movss dword ptr [rip + {amount}], xmm0",
+        "inc dword ptr [rip + {seen}]",
+        "2:",
+        "jmp qword ptr [rip + {orig}]",
+        ret = sym RET_COOP_BATCH_FLASH_ABS,
+        amount = sym COOP_FLASH_AMOUNT,
+        seen = sym COOP_FLASH_SEEN,
+        orig = sym ORIG_REPRICE_FLASH,
+    );
+}
+
+/// Co-op tick side of T-76: open a bracket before vanilla's tick when a guest batch may be applied
+/// in it (`batch`) and away builds are hidden. `None` = no bracket.
+unsafe fn coop_away_bracket_open(batch: bool, ctx: *mut c_void) -> Option<AwaySnap> {
+    if !batch
+        || RET_COOP_BATCH_FLASH_ABS.load(Ordering::Relaxed) == usize::MAX
+        || AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
+        || !host_controls_parked_in_planning()
+    {
+        return None;
+    }
+    AWAY_BRACKET_BUSY.store(true, Ordering::SeqCst);
+    COOP_FLASH_SEEN.store(0, Ordering::SeqCst);
+    Some(unsafe { away_snap(ctx) })
+}
+
+/// Close the co-op tick bracket right after vanilla's tick (before `finish_batch` and any owned
+/// list sync of the mod): vanilla's batch credit `money -= v150` is the flash amount it recorded.
+/// Away builds whose lines the batch removed are a sale, not a reprice: left out.
+unsafe fn coop_away_bracket_close(b0: AwaySnap, ctx: *mut c_void) {
+    let b1 = unsafe { away_snap(ctx) };
+    AWAY_BRACKET_BUSY.store(false, Ordering::SeqCst);
+    let seen = COOP_FLASH_SEEN.swap(0, Ordering::SeqCst);
+    let paid = if seen > 0 { f64::from(f32::from_bits(COOP_FLASH_AMOUNT.load(Ordering::SeqCst))) } else { 0.0 };
+    let excluded = {
+        let st = state::lock();
+        let removed: Vec<(String, u8)> = st
+            .plan_batch
+            .as_ref()
+            .map(|b| {
+                b.removes
+                    .iter()
+                    .filter_map(|l| st.owners.get(l).filter(|&o| plan::parked_slot(o).is_some()).map(|o| (l.clone(), o)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        plan::excluded_parked_reprice_owners(&removed, &[])
+    };
+    if crate::logger::verbose() && (seen > 0 || b0.parked != b1.parked) {
+        mod_log!(
+            "Co-op tick bracket: batch credit {paid:+.2} ({seen} flash), money {:.2} -> {:.2}, own {:.2} -> {:.2}, away {:?} -> {:?}.",
+            b0.money,
+            b1.money,
+            b0.own,
+            b1.own,
+            b0.parked,
+            b1.parked
+        );
+    }
+    unsafe { settle_away_credit("guest batch credit", &b0, &b1, -paid, true, &excluded) };
 }
 
 unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
@@ -1505,12 +1733,17 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
             }
         }
     };
+    let batch_may_apply = fed.is_some() || state::lock().plan_batch.is_some();
     if let Some((sender, edits)) = fed {
         for e in edits {
             unsafe { feed_edit(sender, e, ctx) };
         }
     }
+    let away = unsafe { coop_away_bracket_open(batch_may_apply, ctx) };
     unsafe { orig(dt, ctx) };
+    if let Some(b0) = away {
+        unsafe { coop_away_bracket_close(b0, ctx) };
+    }
     let finished = {
         let mut st = state::lock();
         match st.plan_batch.as_mut() {
@@ -1704,11 +1937,25 @@ pub unsafe fn install() -> Result<usize, String> {
         ("refund_all", rva::FN_REFUND_ALL, detour_refund_all as *mut c_void, &ORIG_REFUND_ALL),
         ("reprice_calc", rva::FN_REPRICE_CALC, detour_reprice_calc as *mut c_void, &ORIG_REPRICE_CALC),
         ("partner_index", rva::FN_PARTNER_INDEX, detour_partner_index as *mut c_void, &ORIG_PARTNER_INDEX),
+        ("zone_rebuild", rva::FN_ZONE_REBUILD, detour_zone_rebuild as *mut c_void, &ORIG_ZONE_REBUILD),
+        ("reprice_flash", rva::FN_REPRICE_FLASH, detour_reprice_flash as *mut c_void, &ORIG_REPRICE_FLASH),
     ];
     for &(name, fn_rva, detour, slot) in pairs {
         let target = unsafe { game::ptr_at::<c_void>(fn_rva) };
         let orig = unsafe { MinHook::create_hook(target, detour).map_err(|e| format!("{name} hook: {e:?}"))? };
         slot.store(orig as usize, Ordering::SeqCst);
+    }
+    // T-76: the co-op tick's away-share bracket needs vanilla's batch credit to still call the
+    // reprice flash where the mod looks for it; without that, it stays off (the zone rebuild's
+    // bracket does not need it).
+    let base = game::base();
+    if unsafe { game::call_target(rva::RET_COOP_BATCH_FLASH) } == Some(base + rva::FN_REPRICE_FLASH) {
+        RET_COOP_BATCH_FLASH_ABS.store(base + rva::RET_COOP_BATCH_FLASH, Ordering::SeqCst);
+    } else {
+        mod_log!(
+            "WARN: the co-op tick's batch credit at RVA 0x{:x} is not a call to the reprice flash; an away player's share of a guest's zone stays with the host.",
+            rva::RET_COOP_BATCH_FLASH
+        );
     }
     Ok(pairs.len())
 }

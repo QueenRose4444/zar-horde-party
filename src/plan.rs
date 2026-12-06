@@ -1748,12 +1748,12 @@ pub struct RepriceSplit {
 pub struct RepricePlan {
     /// `(guest_pid, reprice_delta)` to add to each active guest's `COOP_REPRICE`.
     pub guest_charges: Vec<(u8, f32)>,
-    /// `(save_slot, cash_delta)` to add to each parked slot's waiting money (`-v`).
+    /// `(save_slot, cash_delta)` to add to each parked slot's waiting money (`-v`). Only when
+    /// parked builds were partner units for vanilla (`hide_parked` false, `absent_builds = locked`):
+    /// vanilla's `r` then holds their share and nobody's cash moved. With `hide_parked` true vanilla
+    /// paid their share to the host's own cash in the zone rebuild (`sub_14017f1f0`) or the co-op
+    /// tick's batch credit, and the mod moves it there (`decide_away_credit`, v0.1.5), never here.
     pub parked_money_deltas: Vec<(u8, f64)>,
-    /// Offset to add to the host's `LOCAL_MONEY` so the team total stays unchanged (`+sum(v)` when
-    /// `hide_parked` is true because vanilla's safe-zone rebuild already applied `-v` to host's
-    /// `LOCAL_MONEY`; `0.0` when `hide_parked` is false).
-    pub host_money_delta: f32,
 }
 
 /// Decide whether a `detour_reprice_calc` measurement reconciles with vanilla's return value `r`
@@ -1779,19 +1779,6 @@ pub fn accept_reprice_split(
     let total = reprice_counted_total(&d, hide_parked);
     let ok = (total - vanilla_r).abs() <= REPRICE_EPS * vanilla_r.abs().max(1.0);
     ok.then_some(RepriceSplit { deltas: d, hide_parked })
-}
-
-/// T-76 check against vanilla (Opus review of the v0.1.4 job): crediting an away builder's
-/// reprice share moves `host_money_delta` off the host, on the assumption that vanilla already
-/// moved that share onto the host's cash this tick. Only true when the host's actual money change
-/// this tick (`host_tick_delta`) contains it; otherwise the parked credit is skipped.
-pub fn parked_share_seen(host_tick_delta: f32, host_money_delta: f32) -> bool {
-    let want = -host_money_delta;
-    if want.abs() < REPRICE_EPS {
-        return true;
-    }
-    let tol = REPRICE_EPS * want.abs().max(1.0);
-    if want > 0.0 { host_tick_delta >= want - tol } else { host_tick_delta <= want + tol }
 }
 
 /// Parked owner keys (`0xF0 | slot`) whose non-zone unit build was removed, upgraded, or moved in
@@ -1825,7 +1812,6 @@ pub fn plan_host_reprice(
     excluded_parked_owners: &[u8],
 ) -> RepricePlan {
     let mut out = RepricePlan::default();
-    let mut host_offset = 0.0f64;
     for &(o, v) in &split.deltas {
         if v == 0.0 || !v.is_finite() {
             continue;
@@ -1833,18 +1819,73 @@ pub fn plan_host_reprice(
         if guests.contains(&o) {
             out.guest_charges.push((o, v));
         } else if let Some(slot) = parked_slot(o)
+            && !split.hide_parked
             && v.abs() >= REPRICE_EPS
             && parked_slots.contains(&slot)
             && !excluded_parked_owners.contains(&o)
         {
             out.parked_money_deltas.push((slot, -f64::from(v)));
-            if split.hide_parked {
-                host_offset += f64::from(v);
-            }
         }
     }
-    out.host_money_delta = host_offset as f32;
     out
+}
+
+/// What to do with the away (parked) builders' share of one vanilla own-value credit (T-76,
+/// v0.1.5).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AwayCredit {
+    /// No away builder's unit value moved: nothing to do.
+    Nothing,
+    /// Move each `(owner key, d)` off the host: `LOCAL_MONEY += d`, that parked slot's money `-= d`
+    /// (`d` is the unit-value change; negative = cheaper = vanilla credited the host `-d`).
+    Move(Vec<(u8, f32)>),
+    /// The numbers do not show vanilla paying exactly the own-value change: move nothing.
+    Reject(&'static str),
+}
+
+/// T-76 (v0.1.5): vanilla's zone rebuild (`sub_14017f1f0`) and the host co-op tick's batch credit
+/// (`sub_1403991b0`) do `money -= own_after - own_before`, where "own" counts the away builds the
+/// mod hides from the partner index while planning under `absent_builds = host_controls`. Given one
+/// bracket around such a credit:
+/// - `money_delta`: the host's money change vanilla made in it;
+/// - `own_delta`: vanilla's own-unit value change (`FN_OWN_UNITS_VALUE`, live index);
+/// - `units_same`: the unit count did not change (no unit removed or added in the bracket);
+/// - `parked`: each parked key's unit-value change, keys excluded already (`(key, d)`);
+///
+/// accept only when vanilla paid exactly `-own_delta`
+/// (`|money_delta + own_delta| <= 0.01 * max(1, |own_delta|)`), no unit came or went, and the
+/// parked total is no larger than `|own_delta|` (it is part of it).
+pub fn decide_away_credit(money_delta: f64, own_delta: f64, units_same: bool, parked: &[(u8, f32)]) -> AwayCredit {
+    let moves: Vec<(u8, f32)> = parked
+        .iter()
+        .copied()
+        .filter(|&(k, d)| parked_slot(k).is_some() && d.is_finite() && d.abs() >= REPRICE_EPS)
+        .collect();
+    if moves.is_empty() {
+        return AwayCredit::Nothing;
+    }
+    if !units_same {
+        return AwayCredit::Reject("the unit count changed");
+    }
+    let eps = f64::from(REPRICE_EPS);
+    if (money_delta + own_delta).abs() > eps * own_delta.abs().max(1.0) {
+        return AwayCredit::Reject("the host's money change is not minus the own-value change");
+    }
+    let total: f64 = moves.iter().map(|&(_, d)| f64::from(d)).sum();
+    if total.abs() > own_delta.abs() + eps {
+        return AwayCredit::Reject("the away value change is larger than the own-value change");
+    }
+    AwayCredit::Move(moves)
+}
+
+/// Per-key change between two `(key, value)` measurements, for the keys in both and not in
+/// `excluded` (a key that appears or disappears is a build added or removed, not a reprice).
+pub fn keyed_deltas(before: &[(u8, f32)], after: &[(u8, f32)], excluded: &[u8]) -> Vec<(u8, f32)> {
+    after
+        .iter()
+        .filter(|(k, _)| !excluded.contains(k))
+        .filter_map(|&(k, v)| before.iter().find(|b| b.0 == k).map(|b| (k, v - b.1)))
+        .collect()
 }
 
 /// Which of a guest's planning values a money move changes.
@@ -1878,23 +1919,73 @@ pub fn batch_money_moves(transfers: &[Transfer], sender: u8, sender_present: boo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn parked_share_needs_the_host_money_change() {
-        use super::parked_share_seen;
-        // Vanilla credited the host +34.20 for the away garrison: move it off the host.
-        assert!(parked_share_seen(34.2, -34.2));
-        assert!(parked_share_seen(50.0, -34.2));
-        // The host's money did not rise by the share (or fell): skip the parked credit.
-        assert!(!parked_share_seen(0.0, -34.2));
-        assert!(!parked_share_seen(-1206.14, -34.2));
-        // A charge (away build gained value): the host must have paid it.
-        assert!(parked_share_seen(-20.0, 20.0));
-        assert!(!parked_share_seen(0.0, 20.0));
-        // Nothing to move.
-        assert!(parked_share_seen(0.0, 0.0));
+    fn away_credit_accepts_the_live_t76_zone() {
+        // v0.1.4 live test 1: the host (no own builds) drew a zone over away P4's garrison; in the
+        // zone rebuild vanilla's own value fell 34.20 and it paid the host +34.20.
+        let p4 = parked_owner(3);
+        let d = decide_away_credit(34.20, -34.20, true, &[(p4, -34.20)]);
+        assert_eq!(d, AwayCredit::Move(vec![(p4, -34.20)]));
+        // A deleted zone the other way round: the host was charged, the charge moves to P4.
+        assert_eq!(decide_away_credit(-34.20, 34.20, true, &[(p4, 34.20)]), AwayCredit::Move(vec![(p4, 34.20)]));
+        // Within the tolerance (f32 rounding of the money).
+        assert!(matches!(decide_away_credit(34.2042, -34.20, true, &[(p4, -34.20)]), AwayCredit::Move(_)));
     }
 
-    use super::*;
+    #[test]
+    fn away_credit_rejects_a_money_mismatch() {
+        let p4 = parked_owner(3);
+        // v0.1.4's measure: no money change in the window, so it was not vanilla's credit.
+        assert!(matches!(decide_away_credit(0.0, -34.20, true, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+        // Something else moved money in the same call.
+        assert!(matches!(decide_away_credit(34.20 - 25.0, -34.20, true, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+        // Wrong sign.
+        assert!(matches!(decide_away_credit(-34.20, -34.20, true, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+    }
+
+    #[test]
+    fn away_credit_rejects_a_unit_count_change() {
+        let p4 = parked_owner(3);
+        assert!(matches!(decide_away_credit(34.20, -34.20, false, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+    }
+
+    #[test]
+    fn away_credit_rejects_parked_larger_than_own() {
+        let p4 = parked_owner(3);
+        // The host's own units got dearer by 10 while P4's got 34.20 cheaper: vanilla paid +24.20,
+        // which is not all P4's; nothing is moved rather than guessing.
+        assert!(matches!(decide_away_credit(24.20, -24.20, true, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+    }
+
+    #[test]
+    fn away_credit_mixed_host_and_away() {
+        let (p3, p4) = (parked_owner(2), parked_owner(3));
+        // Host's own garrison -15.80, P4 -34.20, P3 (away too) -0.004 (below eps), a guest key
+        // (not parked) never moves: vanilla paid +50.00, only P4's 34.20 moves.
+        let d = decide_away_credit(50.0, -50.0, true, &[(p3, -0.004), (p4, -34.20), (1, -12.0)]);
+        assert_eq!(d, AwayCredit::Move(vec![(p4, -34.20)]));
+        // Team money: host +50 by vanilla, -34.20 by the mod; P4 +34.20; total = vanilla's +50.
+        let AwayCredit::Move(m) = d else { unreachable!() };
+        let host: f64 = 50.0 + m.iter().map(|&(_, x)| f64::from(x)).sum::<f64>();
+        let parked: f64 = m.iter().map(|&(_, x)| -f64::from(x)).sum();
+        assert!((host - 15.80).abs() < 1e-4 && (host + parked - 50.0).abs() < 1e-9);
+        // No parked value moved at all: nothing, whatever the money did.
+        assert_eq!(decide_away_credit(-12.0, 12.0, false, &[(p4, 0.0)]), AwayCredit::Nothing);
+        assert_eq!(decide_away_credit(0.0, 0.0, true, &[]), AwayCredit::Nothing);
+    }
+
+    #[test]
+    fn keyed_deltas_skip_new_gone_and_excluded_keys() {
+        let (p3, p4) = (parked_owner(2), parked_owner(3));
+        let before = vec![(p3, 100.0), (p4, 205.2), (1, 50.0)];
+        let after = vec![(p4, 171.0), (1, 40.0), (parked_owner(5), 7.0)];
+        let d = keyed_deltas(&before, &after, &[1]);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, p4);
+        assert!((d[0].1 + 34.2).abs() < 1e-4);
+    }
 
     const ZA: &str = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11135.242 11452.659 1 1 1";
     const ZB: &str = "p zone = 3 12000.125 9000.500 12100.750 9050.250 12050.000 9100.875 1 1 1";
@@ -3089,45 +3180,26 @@ mod tests {
         let split = accept_reprice_split(1, -68.400024, Some(deltas.clone()), true).expect("live4 split");
         let plan = plan_host_reprice(&split, &[1, 2], &[3], &[]);
         assert_eq!(plan.guest_charges, vec![(1, -33.200012), (2, -35.200012)]);
-        assert_eq!(plan.parked_money_deltas.len(), 1);
-        assert_eq!(plan.parked_money_deltas[0].0, 3);
-        assert!((plan.parked_money_deltas[0].1 - 34.200012).abs() < 1e-4);
-        assert!((plan.host_money_delta - (-34.200012)).abs() < 1e-4);
-        // Team total before our parked-share transfer (vanilla already added +34.20 to host):
-        let host_after_vanilla = 8709.062f64;
-        let p2_after = 10220.00f64;
-        let p3_after = 10210.00f64;
-        let p4_parked_before = 4852.13f64;
-        let team_before = host_after_vanilla + p2_after + p3_after + p4_parked_before;
-        let host_after = host_after_vanilla + f64::from(plan.host_money_delta);
-        let p4_parked_after = p4_parked_before + plan.parked_money_deltas[0].1;
-        let team_after = host_after + p2_after + p3_after + p4_parked_after;
-        assert!((team_after - team_before).abs() < 1e-5, "team total drifted: {team_before} -> {team_after}");
+        // v0.1.5: with parked builds hidden, P4's share was paid to the host in the zone rebuild
+        // and is moved there (`decide_away_credit`); the tick's split never moves it again.
+        assert!(plan.parked_money_deltas.is_empty());
 
-        // Parked-only reprice under host_controls: vanilla returns r = 0.0 because no active guest
-        // unit moved; must still credit P4 and debit host by the exact same amount.
+        // Parked-only reprice under host_controls: nothing for the tick's split either.
         let parked_only = accept_reprice_split(1, 0.0, Some(vec![(1, 0.0), (p4, -34.20)]), true)
             .expect("parked-only split");
         let po_plan = plan_host_reprice(&parked_only, &[1, 2], &[3], &[]);
         assert!(po_plan.guest_charges.is_empty());
-        assert_eq!(po_plan.parked_money_deltas.len(), 1);
-        assert!((po_plan.parked_money_deltas[0].1 - 34.20).abs() < 1e-4);
-        assert!((po_plan.host_money_delta + 34.20).abs() < 1e-4);
+        assert!(po_plan.parked_money_deltas.is_empty());
 
-        // Deleting a safe zone over away P4's garrison (positive unit delta +34.20): parked money
-        // is charged -34.20 and host gets +34.20 back (undoing vanilla's charge to host).
-        let del_split = accept_reprice_split(1, 0.0, Some(vec![(p4, 34.20)]), true).expect("delete split");
-        let del_plan = plan_host_reprice(&del_split, &[1], &[3], &[]);
-        assert!((del_plan.parked_money_deltas[0].1 - (-34.20)).abs() < 1e-4);
-        assert!((del_plan.host_money_delta - 34.20).abs() < 1e-4);
-
-        // Under absent_builds = locked (hide_parked = false), vanilla did NOT adjust host's
-        // LOCAL_MONEY for P4 and included -34.20 in r = -102.60; host_money_delta MUST be 0.0.
+        // Under absent_builds = locked (hide_parked = false), vanilla did NOT pay the host for P4
+        // and included -34.20 in r = -102.60: P4's slot is credited from the split, the host's
+        // cash is not touched (its part of `r` is simply not charged to any guest).
         let locked_split = accept_reprice_split(1, -102.60004, Some(deltas), false).expect("locked split");
         let locked_plan = plan_host_reprice(&locked_split, &[1, 2], &[3], &[]);
         assert_eq!(locked_plan.guest_charges, vec![(1, -33.200012), (2, -35.200012)]);
+        assert_eq!(locked_plan.parked_money_deltas.len(), 1);
+        assert_eq!(locked_plan.parked_money_deltas[0].0, 3);
         assert!((locked_plan.parked_money_deltas[0].1 - 34.200012).abs() < 1e-4);
-        assert_eq!(locked_plan.host_money_delta, 0.0);
 
         // Host upgrading/selling P4's garrison drops that line from OWNED_LINES -> excluded!
         let excl_upg = excluded_parked_reprice_owners(
@@ -3135,19 +3207,18 @@ mod tests {
             &[("p garrison = 1 2 1".into(), "p garrison = 1 2 2".into(), p4)],
         );
         assert_eq!(excl_upg, vec![p4]);
-        let fake_upg = accept_reprice_split(1, 0.0, Some(vec![(p4, -205.20)]), true).unwrap();
+        let fake_upg = accept_reprice_split(1, -205.20, Some(vec![(p4, -205.20)]), false).unwrap();
         let upg_plan = plan_host_reprice(&fake_upg, &[1], &[3], &excl_upg);
         assert!(upg_plan.parked_money_deltas.is_empty());
-        assert_eq!(upg_plan.host_money_delta, 0.0);
 
         // Deleting an away player's ZONE (not a unit) does NOT exclude that player's garrison reprice.
         let excl_zone = excluded_parked_reprice_owners(&[("p zone = 4 0 0 1 0 1 1 0 1 1 1 1 1".into(), p4)], &[]);
         assert!(excl_zone.is_empty());
 
-        // If slot 3 is not parked in SaveSession, do not debit host (prevents losing money).
-        let no_slot = plan_host_reprice(&parked_only, &[1], &[], &[]);
+        // If slot 3 is not parked in SaveSession, nobody is credited.
+        let locked_only = accept_reprice_split(1, -34.20, Some(vec![(p4, -34.20)]), false).unwrap();
+        let no_slot = plan_host_reprice(&locked_only, &[1], &[], &[]);
         assert!(no_slot.parked_money_deltas.is_empty());
-        assert_eq!(no_slot.host_money_delta, 0.0);
 
         // charge == 0 (first board baseline) or mismatched sum is never accepted.
         assert!(accept_reprice_split(0, -68.4, Some(vec![(1, -68.4)]), true).is_none());

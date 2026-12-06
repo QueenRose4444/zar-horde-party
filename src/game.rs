@@ -220,6 +220,22 @@ pub mod rva {
     pub const FN_PARTNER_INDEX: usize = 0x3bcc80;
     /// Partner unit index length (i64).
     pub const PARTNER_INDEX_LEN: usize = 0x7341d8;
+    /// `sub_14017f1f0(ctx)`: the zone rebuild, called from the planning UI (zone draw, delete,
+    /// undo) and the board load. With `ZONES_DIRTY` set, `BATTLE_PHASE` 0 and `BOARD_LOAD_NO_CREDIT`
+    /// clear it measures `FN_OWN_UNITS_VALUE` before (0x14017f435) and after (0x140180961) the
+    /// discount rebuild and does `LOCAL_MONEY -= after - before` (0x140180995). T-76 (v0.1.5).
+    pub const FN_ZONE_REBUILD: usize = 0x17f1f0;
+    /// u8: zones changed, the next `FN_ZONE_REBUILD` rebuilds (set at 0x14031f7c0 by a zone add,
+    /// cleared by the rebuild).
+    pub const ZONES_DIRTY: usize = 0x72a708;
+    /// u8: set by the board load `sub_140321a70` so the rebuild it runs credits nothing.
+    pub const BOARD_LOAD_NO_CREDIT: usize = 0x72a5d4;
+    /// `sub_1403ee1f0(amount f32, ctx)`: the reprice flash ("+$x" over the money).
+    pub const FN_REPRICE_FLASH: usize = 0x3ee1f0;
+    /// Return address of the host co-op tick's `call FN_REPRICE_FLASH` (0x14039bf9a), right after
+    /// it paid a guest batch's own-value change: `LOCAL_MONEY -= v150` (0x14039bf8f), `v150` =
+    /// `FN_OWN_UNITS_VALUE` after the batch (0x14039bf63) minus before it (0x14039a3f0).
+    pub const RET_COOP_BATCH_FLASH: usize = 0x39bf9f;
 
     // Return addresses inside callers of swap_partner_stock & apply_battle_cmd
     pub const RET_BATTLE_START_SWAP_IN: usize = 0x36e7ef;
@@ -844,6 +860,22 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "own_units_value",
         rva: rva::FN_OWN_UNITS_VALUE,
         prologue: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x66, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x89, 0xCE],
+    },
+    HookSpec {
+        name: "zone_rebuild",
+        rva: rva::FN_ZONE_REBUILD,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98,
+            0x04, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "reprice_flash",
+        rva: rva::FN_REPRICE_FLASH,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8, 0x01, 0x00, 0x00,
+            0x44, 0x0F, 0x29, 0x94, 0x24, 0xA0, 0x01, 0x00, 0x00,
+        ],
     },
     HookSpec {
         name: "sync_owned_lines (called only)",
