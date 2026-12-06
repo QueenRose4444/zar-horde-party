@@ -359,11 +359,85 @@ impl OwnerBook {
         self.map.values().any(|&o| parked_slot(o).is_some())
     }
 
+    /// True if any line is tracked against `LAST_BOARD` independently of vanilla's `OWNED_LINES`
+    /// (e.g. a D-24 host-upgraded/moved away build, before or after its owner rejoins).
+    pub fn has_board_tracked(&self) -> bool {
+        !self.board_tracked.is_empty()
+    }
+
+    /// True when `line` is tracked against `LAST_BOARD` independently of `OWNED_LINES`.
+    pub fn is_board_tracked(&self, line: &str) -> bool {
+        self.board_tracked.contains(line)
+    }
+
     /// Remove `board_tracked` entries that are no longer on `board` or in `owned`.
-    pub fn prune_to_board(&mut self, owned: &[String], board: &[String]) {
+    /// Returns `true` if any entry was removed.
+    pub fn prune_to_board(&mut self, owned: &[String], board: &[String]) -> bool {
+        let before_tracked = self.board_tracked.len();
+        let before_map = self.map.len();
         self.board_tracked.retain(|l| owned.contains(l) || board.contains(l));
         self.map
             .retain(|l, _| owned.contains(l) || (self.board_tracked.contains(l) && board.contains(l)));
+        self.board_tracked.len() != before_tracked || self.map.len() != before_map
+    }
+
+    /// Compute the effective view of vanilla's `OWNED_LINES` for read-only host calls
+    /// (`FN_PARTNER_INDEX`, `FN_TOUCH_GUARD`):
+    /// - `keep[i]` is `false` for `owned_now[i]` only when `hide_parked` is true (planning under
+    ///   `absent_builds = host_controls`) and that line belongs to a parked slot.
+    /// - `extra` lists lines in `self` that belong to a non-host owner (including reassigned lines
+    ///   returned to a rejoining guest, locked away builds, or away builds in battle), are NOT
+    ///   already in `owned_now`, are not hidden by `hide_parked`, and are live on `board_live`
+    ///   (or `board_tracked` if `board_live` is temporarily empty).
+    pub fn effective_vanilla_owned_lines(
+        &self,
+        owned_now: &[String],
+        board_live: &[String],
+        hide_parked: bool,
+    ) -> (Vec<bool>, Vec<String>) {
+        let keep: Vec<bool> = owned_now
+            .iter()
+            .map(|l| !(hide_parked && self.get(l).is_some_and(|o| parked_slot(o).is_some())))
+            .collect();
+        let mut extra: Vec<String> = self
+            .map
+            .iter()
+            .filter(|&(l, &o)| {
+                o != HOST
+                    && !(hide_parked && parked_slot(o).is_some())
+                    && !owned_now.iter().any(|x| x == l)
+                    && if board_live.is_empty() {
+                        self.board_tracked.contains(l)
+                    } else {
+                        board_live.iter().any(|b| b == l)
+                    }
+            })
+            .map(|(l, _)| l.clone())
+            .collect();
+        extra.sort();
+        (keep, extra)
+    }
+
+    /// Extra lines in the owner book to include when vanilla builds a co-op snapshot
+    /// (`detour_coop_snapshot`): only lines present on `board_live` right now and missing from
+    /// `owned_now`. When `board_live` is empty (`LAST_BOARD` unreadable/empty), returns none so
+    /// stale entries can never be written into `.progress`.
+    pub fn snapshot_extra_owned(&self, owned_now: &[String], board_live: &[String]) -> Vec<String> {
+        if board_live.is_empty() {
+            return Vec::new();
+        }
+        let mut extra: Vec<String> = self
+            .map
+            .iter()
+            .filter(|&(l, &o)| {
+                o != HOST
+                    && !owned_now.iter().any(|x| x == l)
+                    && board_live.iter().any(|b| b == l)
+            })
+            .map(|(l, _)| l.clone())
+            .collect();
+        extra.sort();
+        extra
     }
 
     /// Every `(line, builder)` entry, in no particular order.
@@ -486,6 +560,8 @@ impl OwnerBook {
     ///   (and marks it `board_tracked` if vanilla dropped it from `OWNED_LINES`);
     /// - selling or cutting a parked build reports it in `parked_removed` for team refund split;
     /// - active guests' builds are tracked exactly as in `apply_change`.
+    /// `batch_adds` holds lines added by an open guest edit batch so they are left out of
+    /// `b_added` and never falsely paired with a sold away build.
     /// `allow_move_fallback` should be `true` when the host's money did not increase (a move or
     /// upgrade costs `>= 0`, whereas a sale refunds money).
     pub fn apply_host_change(
@@ -494,6 +570,7 @@ impl OwnerBook {
         owned_after: &[String],
         board_before: &[String],
         board_after: &[String],
+        batch_adds: &[String],
         host_controls_parked: bool,
         allow_move_fallback: bool,
     ) -> HostChange {
@@ -530,10 +607,21 @@ impl OwnerBook {
         for l in board_after {
             *after_counts.entry(l.as_str()).or_insert(0) += 1;
         }
+        // Leave lines added by an open guest batch out of `b_added` for parked matching.
+        let mut batch_add_counts: HashMap<String, usize> = HashMap::new();
+        for l in batch_adds {
+            *batch_add_counts.entry(canonical_p_line(l)).or_insert(0) += 1;
+        }
         let mut b_added: Vec<String> = Vec::new();
         let mut seen_before = before_counts.clone();
         for l in board_after {
             if let Some(c) = seen_before.get_mut(l.as_str())
+                && *c > 0
+            {
+                *c -= 1;
+                continue;
+            }
+            if let Some(c) = batch_add_counts.get_mut(l.as_str())
                 && *c > 0
             {
                 *c -= 1;
@@ -663,6 +751,49 @@ impl OwnerBook {
             self.prune_to_board(owned_after, board_after);
         }
         out
+    }
+}
+
+/// Record an away-build refund captured by Refund (X) / delete-zone for `stage`, keeping any
+/// already-pending amount for the same stage and discarding stale amounts from older stages.
+pub fn record_parked_refund(pending: &mut Option<(i64, f32)>, stage: i64, amount: f32) {
+    if amount <= 0.5 {
+        return;
+    }
+    match pending {
+        Some((s, total)) if *s == stage => *total += amount,
+        _ => *pending = Some((stage, amount)),
+    }
+}
+
+/// Resolve the away-build refund amount to split when `dg == 0` in `finish_host_tick` (D-24).
+///
+/// - Discards `pending` if it belongs to an earlier stage (sane expiry at stage end).
+/// - When `parked_removed` is false, leaves `pending` untouched so a board change arriving on a
+///   later tick still sees it.
+/// - When `parked_removed` is true, consumes `pending` if `> 0.5`, else uses `tick_money_delta`
+///   (the current host tick's own `LOCAL_MONEY` rise) if `> 0.5`, else returns `None` (caller logs
+///   and does not split; never falls back to a cross-tick host money diff).
+pub fn resolve_parked_refund(
+    pending: &mut Option<(i64, f32)>,
+    stage: i64,
+    parked_removed: bool,
+    tick_money_delta: f32,
+) -> Option<f32> {
+    if pending.is_some_and(|(s, _)| s != stage) {
+        *pending = None;
+    }
+    if !parked_removed {
+        return None;
+    }
+    let from_pending = pending.take().map_or(0.0, |(_, a)| a);
+    if from_pending > 0.5 {
+        // A stale pending amount must never split more than this tick actually refunded.
+        Some(if tick_money_delta > 0.5 { from_pending.min(tick_money_delta) } else { from_pending })
+    } else if tick_money_delta > 0.5 {
+        Some(tick_money_delta)
+    } else {
+        None
     }
 }
 
@@ -1999,6 +2130,7 @@ mod tests {
             &[guest_line.clone()],
             &[g1.clone(), guest_line.clone()],
             &[g1_up.clone(), guest_line.clone()],
+            &[],
             true,
             true,
         );
@@ -2019,6 +2151,7 @@ mod tests {
             &[guest_line.clone(), guest_new.clone()],
             &[g1_up.clone(), guest_line.clone(), guest_new.clone()],
             &[g1_moved.clone(), guest_line.clone(), guest_new.clone()],
+            &[],
             true,
             true,
         );
@@ -2044,6 +2177,7 @@ mod tests {
             &[guest_line.clone(), guest_new.clone()],
             &[g2.clone(), g1_moved.clone(), guest_line.clone(), guest_new.clone()],
             &[g1_moved.clone(), guest_line.clone(), guest_new.clone()],
+            &[],
             true,
             false,
         );
@@ -2051,5 +2185,150 @@ mod tests {
         assert!(ch3.parked_updated.is_empty());
         assert_eq!(owners.get(&g2), None);
         assert_eq!(owners.get(&g1_moved), Some(2));
+    }
+
+    #[test]
+    fn reassigned_host_upgraded_build_reenters_vanilla_owned_lines_and_battle_keeps_parked() {
+        let mut owners = OwnerBook::default();
+        let p3_old = "p garrison = 13707.162 9996.553 1".to_string();
+        let p3_up = "p garrison = 13707.162 9996.553 2".to_string();
+        let p4_line = "p garrison = 12000.000 11000.000 1".to_string();
+        let guest1_line = ZB.to_string();
+        owners.set(&p3_old, parked_owner(3));
+        owners.set(&p4_line, parked_owner(4));
+        owners.set(&guest1_line, 1);
+
+        // Host upgrades slot 3's garrison while away; vanilla drops it from OWNED_LINES.
+        let owned_after_up = vec![p4_line.clone(), guest1_line.clone()];
+        let board_after_up = vec![p3_up.clone(), p4_line.clone(), guest1_line.clone()];
+        let ch = owners.apply_host_change(
+            &[p3_old.clone(), p4_line.clone(), guest1_line.clone()],
+            &owned_after_up,
+            &[p3_old.clone(), p4_line.clone(), guest1_line.clone()],
+            &board_after_up,
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(ch.parked_updated, vec![(p3_old, p3_up.clone(), parked_owner(3))]);
+
+        // Planning with hide_parked=true: slot 4 is hidden from OWNED_LINES, slot 3's upgraded
+        // line stays out of `extra`, while active guest 1's line stays kept.
+        let (keep_plan, extra_plan) = owners.effective_vanilla_owned_lines(&owned_after_up, &board_after_up, true);
+        assert_eq!(keep_plan, vec![false, true]);
+        assert!(extra_plan.is_empty());
+
+        // Battle (hide_parked=false): ALL away builds (both OWNED_LINES and host-upgraded) stay in
+        // the host's partner index, preserving v0.1.2 battle state and hash.
+        let (keep_battle, extra_battle) = owners.effective_vanilla_owned_lines(&owned_after_up, &board_after_up, false);
+        assert_eq!(keep_battle, vec![true, true]);
+        assert_eq!(extra_battle, vec![p3_up.clone()]);
+
+        // Slot 3's owner rejoins as player 2 -> reassign gives `p3_up` back to player 2.
+        // Even in planning with slot 4 still away (hide_parked=true), `p3_up` MUST enter `extra`
+        // so `detour_partner_index` and `detour_touch_guard` put it back in vanilla ownership!
+        assert_eq!(owners.reassign(parked_owner(3), 2), 1);
+        let (keep_rejoin, extra_rejoin) = owners.effective_vanilla_owned_lines(&owned_after_up, &board_after_up, true);
+        assert_eq!(keep_rejoin, vec![false, true]); // slot 4 still away/hidden; guest 1 kept
+        assert_eq!(extra_rejoin, vec![p3_up.clone()]); // player 2's host-upgraded build restored!
+
+        // When player 2 later sells `p3_up`, pruning against the new board removes it from `extra`.
+        let board_sold = vec![p4_line.clone(), guest1_line.clone()];
+        assert!(owners.prune_to_board(&owned_after_up, &board_sold));
+        let (_, extra_after_sell) = owners.effective_vanilla_owned_lines(&owned_after_up, &board_sold, true);
+        assert!(extra_after_sell.is_empty());
+    }
+
+    #[test]
+    fn open_guest_batch_adds_are_excluded_from_parked_matching() {
+        let mut owners = OwnerBook::default();
+        owners.set(ZA, parked_owner(3));
+        // Guest 1 has an open batch adding a new zone sharing coordinates with ZA (similarity > 0).
+        let guest_new_similar = ZA_CUT.to_string();
+        assert!(similarity(ZA, &guest_new_similar) > 0);
+        // Host sells ZA in a tick where LAST_BOARD already holds guest 1's queued zone.
+        let ch = owners.apply_host_change(
+            &lines(&[ZA]),
+            &[],
+            &lines(&[ZA]),
+            &lines(&[ZA_CUT]),
+            &[guest_new_similar.clone()],
+            true,
+            false,
+        );
+        // ZA must be reported as sold (parked_removed), NOT falsely paired with guest 1's new zone!
+        assert_eq!(ch.parked_removed, vec![(ZA.to_string(), parked_owner(3))]);
+        assert!(ch.parked_updated.is_empty());
+        assert_eq!(owners.get(&guest_new_similar), None);
+        // When guest 1's batch finishes, guest 1 owns its new zone cleanly.
+        owners.apply_change(&[], &[guest_new_similar.clone()], 1);
+        assert_eq!(owners.get(&guest_new_similar), Some(1));
+
+        // Same for Pass 2 (allow_move_fallback = true): a same-kind garrison from an open guest
+        // batch must not steal a sold away garrison's ownership either.
+        let away_g = "p garrison = 10000.000 10000.000 1".to_string();
+        let guest_g = "p garrison = 20000.000 20000.000 1".to_string();
+        owners.set(&away_g, parked_owner(4));
+        let ch2 = owners.apply_host_change(
+            &[away_g.clone(), guest_new_similar.clone()],
+            &[guest_new_similar.clone()],
+            &[away_g.clone(), guest_new_similar.clone()],
+            &[guest_g.clone(), guest_new_similar.clone()],
+            &[guest_g.clone()],
+            true,
+            true,
+        );
+        assert_eq!(ch2.parked_removed, vec![(away_g, parked_owner(4))]);
+        assert!(ch2.parked_updated.is_empty());
+        assert_eq!(owners.get(&guest_g), None);
+    }
+
+    #[test]
+    fn parked_refund_stays_until_board_change_expires_on_stage_and_never_uses_unrelated_money() {
+        let mut pending = None;
+        // Refund (X) records 240 on stage 3.
+        record_parked_refund(&mut pending, 3, 240.0);
+        // Tick 1: board change not seen yet -> pending is KEPT, not dropped.
+        assert_eq!(resolve_parked_refund(&mut pending, 3, false, 0.0), None);
+        assert_eq!(pending, Some((3, 240.0)));
+        // A second away build sold before board diff accumulates on the same stage.
+        record_parked_refund(&mut pending, 3, 60.0);
+        assert_eq!(pending, Some((3, 300.0)));
+        // Tick 2: board change arrives -> consumes and returns 300.0.
+        assert_eq!(resolve_parked_refund(&mut pending, 3, true, 0.0), Some(300.0));
+        assert_eq!(pending, None);
+
+        // Expiry on stage advance: pending from stage 3 is discarded on stage 4.
+        record_parked_refund(&mut pending, 3, 200.0);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 0.0), None);
+        assert_eq!(pending, None);
+
+        // Same-tick LOCAL_MONEY delta works when pending wasn't set, and unknown refund returns None.
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 150.0), Some(150.0));
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 0.0), None);
+
+        // A stale accumulated pending is capped by the tick's real refund (never over-splits).
+        record_parked_refund(&mut pending, 4, 300.0);
+        record_parked_refund(&mut pending, 4, 200.0);
+        assert_eq!(resolve_parked_refund(&mut pending, 4, true, 200.0), Some(200.0));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn snapshot_extra_owned_adds_only_live_board_lines_and_none_when_empty() {
+        let mut owners = OwnerBook::default();
+        let live_extra = "p garrison = 13707.162 9996.553 2".to_string();
+        let stale_parked = "p garrison = 99999.000 99999.000 1".to_string();
+        let already_owned = ZB.to_string();
+        owners.set(&live_extra, parked_owner(3));
+        owners.set(&stale_parked, parked_owner(4));
+        owners.set(&already_owned, 1);
+
+        // When LAST_BOARD reads empty, add NONE (stale parked lines must not enter `.progress`).
+        assert!(owners.snapshot_extra_owned(&[already_owned.clone()], &[]).is_empty());
+
+        // When LAST_BOARD is populated, add ONLY live lines missing from OWNED_LINES.
+        let board = vec![live_extra.clone(), already_owned.clone()];
+        assert_eq!(owners.snapshot_extra_owned(&[already_owned], &board), vec![live_extra]);
     }
 }

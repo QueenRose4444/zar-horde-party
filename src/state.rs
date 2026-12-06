@@ -201,6 +201,14 @@ impl PeerSlot {
     }
 }
 
+/// Host (F4 / stage terms): a guest whose save-slot assignment is held until planning returns
+/// (joined during battle/results) or until this stage's money terms exist (`wait_for_terms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSaveJoin {
+    pub pid: u8,
+    pub wait_for_terms: bool,
+}
+
 pub struct ModState {
     /// Local user config loaded from `zar_moreplayers.ini`.
     pub local_config: ModConfig,
@@ -339,16 +347,14 @@ pub struct ModState {
     /// Host (F15): skip moving `restore_cash` on the single initial continue rescale tick (where
     /// `restore_cash` was already computed for `n_now`), then move it on every later rescale.
     pub skip_next_restore_move: bool,
-    /// Host (F4): guests who joined while a battle or results screen was active; their save-slot
-    /// assignment / reclaim / unpark waits until planning returns.
-    pub pending_save_joins: Vec<u8>,
-    /// Host (D-24): refund added directly to `LOCAL_MONEY` when the host sold away players'
-    /// build(s) in `refund_selection` / `confirm_delete_zones`, split across the team in
-    /// `finish_host_tick`.
-    pub parked_refund_pending: f32,
-    /// Host (D-24): `(CAMPAIGN_STAGE, LOCAL_MONEY)` at the end of the previous host planning tick,
-    /// used as a fallback if a parked zone delete refunded before `detour_local_tick` entered.
-    pub last_host_money: Option<(i64, f32)>,
+    /// Host (F4): guests whose save-slot assignment / reclaim / unpark is held until planning
+    /// returns (and, when `wait_for_terms` is true, until this stage's money terms are ready).
+    pub pending_save_joins: Vec<PendingSaveJoin>,
+    /// Host (D-24): `(CAMPAIGN_STAGE, refund)` added directly to `LOCAL_MONEY` when the host sold
+    /// away players' build(s) in `refund_selection` / `confirm_delete_zones`. Kept across ticks
+    /// for the same stage until its board change is seen in `finish_host_tick`, and expires on
+    /// stage advance / reset / battle start.
+    pub parked_refund_pending: Option<(i64, f32)>,
 }
 
 /// The session is plain vanilla 2-player co-op with an unmodded (or other-version) game: every hook
@@ -429,8 +435,7 @@ impl ModState {
             cash_report_sent: None,
             skip_next_restore_move: false,
             pending_save_joins: Vec::new(),
-            parked_refund_pending: 0.0,
-            last_host_money: None,
+            parked_refund_pending: None,
         }
     }
 
@@ -468,8 +473,7 @@ impl ModState {
         self.cash_report_sent = None;
         self.skip_next_restore_move = false;
         self.pending_save_joins.clear();
-        self.parked_refund_pending = 0.0;
-        self.last_host_money = None;
+        self.parked_refund_pending = None;
         // The roster label belongs to the session that ended: a later session (vanilla 2P too)
         // must show vanilla's own peer name (T4-7b). coop_leave restored vanilla's pointer first.
         self.roster_display_buf = Vec::new();
@@ -505,8 +509,7 @@ impl ModState {
         self.owners.clear();
         self.host_tick_snap = None;
         self.logged_share_skip = false;
-        self.parked_refund_pending = 0.0;
-        self.last_host_money = None;
+        self.parked_refund_pending = None;
     }
 
     /// Vanilla's stage reset (`sub_140398670`) cleared its partner slots and edit queue: do the same
@@ -527,8 +530,26 @@ impl ModState {
         // `money_n` stays: a retry puts back the battle's starting money, which vanilla's delta
         // path kept in step with every rescale (planning::money_rescale_tick).
         self.logged_share_skip = false;
-        self.parked_refund_pending = 0.0;
-        self.last_host_money = None;
+        self.skip_next_restore_move = false;
+        self.parked_refund_pending = None;
+    }
+
+    /// True when guest `pid` currently has a deferred save-slot join queued.
+    pub fn has_pending_save_join(&self, pid: u8) -> bool {
+        self.pending_save_joins.iter().any(|j| j.pid == pid)
+    }
+
+    /// Queue a deferred save-slot join for `pid`. Returns `true` if newly added or updated.
+    pub fn queue_pending_save_join(&mut self, pid: u8, wait_for_terms: bool) -> bool {
+        if let Some(j) = self.pending_save_joins.iter_mut().find(|j| j.pid == pid) {
+            if wait_for_terms && !j.wait_for_terms {
+                j.wait_for_terms = true;
+                return true;
+            }
+            return false;
+        }
+        self.pending_save_joins.push(PendingSaveJoin { pid, wait_for_terms });
+        true
     }
 
     /// A guest's planning state goes away with them: their queued edits are dropped and their builds

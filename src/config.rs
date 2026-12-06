@@ -1,7 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const MAX_SUPPORTED_PLAYERS: usize = 8;
+
+/// One-line log note recorded if `ModConfig::load_or_create` migrated an older ini before
+/// `logger::init` opened the log file; drained and logged in `start_mod`.
+static MIGRATION_NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Take any pending one-time config migration note for the startup log.
+pub fn take_migration_note() -> Option<String> {
+    MIGRATION_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoneyMode {
@@ -450,14 +460,52 @@ impl ModConfig {
         out.max(0.0)
     }
 
+    /// One-time v0.1.3 migration for an ini written by an older version (no `coop_bonus_percent`
+    /// key): if `[economy]` still has the untouched old defaults (`money_mode = scaled`,
+    /// `extra_player_bonus = 0.50`, `money_multiplier = 1.00`), switch once to
+    /// `money_mode = per_player` and write `coop_bonus_percent = 50` via `ini_edit::set`, keeping
+    /// comments and formatting. Any other mode, bonus, or multiplier is left untouched.
+    pub fn migrate_ini_text(text: &str) -> Option<String> {
+        if crate::ini_edit::get(text, "economy", "coop_bonus_percent").is_some() {
+            return None;
+        }
+        let mode = crate::ini_edit::get(text, "economy", "money_mode")?;
+        if !mode.eq_ignore_ascii_case("scaled") {
+            return None;
+        }
+        let parsed = Self::parse(text);
+        if (parsed.extra_player_bonus - 0.50).abs() > 1e-4
+            || (parsed.money_multiplier - 1.00).abs() > 1e-4
+        {
+            return None;
+        }
+        let updated = crate::ini_edit::set(text, "economy", "money_mode", "per_player");
+        let updated = crate::ini_edit::set(&updated, "economy", "coop_bonus_percent", "50");
+        Some(updated)
+    }
+
     pub fn load_or_create(game_dir: &Path) -> Self {
         let path: PathBuf = crate::paths::config_path(game_dir);
         if !path.exists() {
             let _ = fs::write(&path, DEFAULT_CONFIG_INI);
         }
-        let mut cfg = match fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Self::default(),
+        let mut cfg = match crate::ini_edit::read_file(&path) {
+            Ok(Some(text)) => {
+                if let Some(migrated) = Self::migrate_ini_text(&text) {
+                    if crate::ini_edit::write_file_atomic(&path, &migrated).is_ok() {
+                        *MIGRATION_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                            "Migrated zar-more-players.ini: untouched old defaults (money_mode = scaled, extra_player_bonus = 0.50, money_multiplier = 1.00) switched to money_mode = per_player (coop_bonus_percent = 50)."
+                                .to_string(),
+                        );
+                        Self::parse(&migrated)
+                    } else {
+                        Self::parse(&text)
+                    }
+                } else {
+                    Self::parse(&text)
+                }
+            }
+            _ => Self::default(),
         };
         if cfg.player_id.is_none() {
             // The ID is made once and kept in the player's own ini (D-12). A file that can't be
@@ -474,6 +522,7 @@ impl ModConfig {
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut section = String::new();
+        let mut absent_money_explicit = false;
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -584,12 +633,21 @@ impl ModConfig {
                     };
                 }
                 ("saves", "absent_builds") => {
-                    cfg.absent_builds = match val.to_ascii_lowercase().as_str() {
-                        "locked" | "keep" => AbsentBuildsMode::Locked,
-                        _ => AbsentBuildsMode::HostControls,
-                    };
+                    match val.to_ascii_lowercase().as_str() {
+                        "locked" | "keep" => cfg.absent_builds = AbsentBuildsMode::Locked,
+                        // Legacy v0.1.3-pre value: `absent_builds = refund_to_team` moved to
+                        // `absent_money = share_with_team`, leaving `absent_builds` at its default.
+                        "refund_to_team" => {
+                            cfg.absent_builds = AbsentBuildsMode::HostControls;
+                            if !absent_money_explicit {
+                                cfg.absent_money = AbsentMoneyMode::ShareWithTeam;
+                            }
+                        }
+                        _ => cfg.absent_builds = AbsentBuildsMode::HostControls,
+                    }
                 }
                 ("saves", "absent_money") => {
+                    absent_money_explicit = true;
                     cfg.absent_money = match val.to_ascii_lowercase().as_str() {
                         "share_with_team" | "refund_to_team" => AbsentMoneyMode::ShareWithTeam,
                         _ => AbsentMoneyMode::Wait,
@@ -723,9 +781,19 @@ mod tests {
             saves_values(&d).map(|(_, v)| v),
             ["on", "take_over", "host_controls", "wait", "vanilla_2p"]
         );
-        // Aliases: keep -> Locked, refund_to_team -> ShareWithTeam; removed give_host -> default HostControls.
+        // Aliases: keep -> Locked, absent_builds = refund_to_team -> absent_money = ShareWithTeam
+        // (with absent_builds at default HostControls), absent_money = refund_to_team -> ShareWithTeam,
+        // removed give_host -> default HostControls.
         assert_eq!(ModConfig::parse("[saves]\nabsent_builds = keep\n").absent_builds, AbsentBuildsMode::Locked);
         assert_eq!(ModConfig::parse("[saves]\nabsent_builds = give_host\n").absent_builds, AbsentBuildsMode::HostControls);
+        let legacy_ref = ModConfig::parse("[saves]\nabsent_builds = refund_to_team\n");
+        assert_eq!(legacy_ref.absent_builds, AbsentBuildsMode::HostControls);
+        assert_eq!(legacy_ref.absent_money, AbsentMoneyMode::ShareWithTeam);
+        // Explicit absent_money overrides legacy absent_builds = refund_to_team in either order.
+        let explicit_after = ModConfig::parse("[saves]\nabsent_builds = refund_to_team\nabsent_money = wait\n");
+        assert_eq!((explicit_after.absent_builds, explicit_after.absent_money), (AbsentBuildsMode::HostControls, AbsentMoneyMode::Wait));
+        let explicit_before = ModConfig::parse("[saves]\nabsent_money = wait\nabsent_builds = refund_to_team\n");
+        assert_eq!((explicit_before.absent_builds, explicit_before.absent_money), (AbsentBuildsMode::HostControls, AbsentMoneyMode::Wait));
         assert_eq!(ModConfig::parse("[saves]\nabsent_money = refund_to_team\n").absent_money, AbsentMoneyMode::ShareWithTeam);
         // A malformed or zero ID is no ID (a new one is made).
         for bad in ["123", "zz23456789abcdeffedcba9876543210", "00000000000000000000000000000000"] {
@@ -908,5 +976,55 @@ battle_load_timeout_ms = 5
 hello_timeout_ms = 5
 ");
         assert_eq!((c.battle_load_timeout_ms, c.hello_timeout_ms), (30_000, 10_000));
+    }
+
+    #[test]
+    fn config_migration_switches_untouched_old_defaults_once_and_keeps_comments() {
+        let old_default = "# player header\r\n[economy]\r\n# mode comment\r\nmoney_mode = scaled  # inline\r\nextra_player_bonus = 0.50\r\nmoney_multiplier = 1.00\r\n";
+        let migrated = ModConfig::migrate_ini_text(old_default).expect("untouched old defaults migrate");
+        let parsed = ModConfig::parse(&migrated);
+        assert_eq!(parsed.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(parsed.coop_bonus_percent, 50);
+        // Comments, inline comment, and CRLF survive intact.
+        assert!(migrated.contains("# player header\r\n"));
+        assert!(migrated.contains("# mode comment\r\n"));
+        assert!(migrated.contains("money_mode = per_player  # inline\r\n"));
+        assert!(migrated.contains("coop_bonus_percent = 50\r\n"));
+        // Switches only once: running again is a no-op, even if the player later picks `scaled` again.
+        assert_eq!(ModConfig::migrate_ini_text(&migrated), None);
+        let player_reverted = crate::ini_edit::set(&migrated, "economy", "money_mode", "scaled");
+        assert_eq!(ModConfig::migrate_ini_text(&player_reverted), None);
+
+        // Player choices (different bonus, different multiplier, or different mode) are left alone.
+        for custom in [
+            "[economy]\nmoney_mode = scaled\nextra_player_bonus = 0.25\nmoney_multiplier = 1.00\n",
+            "[economy]\nmoney_mode = scaled\nextra_player_bonus = 0.50\nmoney_multiplier = 1.25\n",
+            "[economy]\nmoney_mode = equal_split\nextra_player_bonus = 0.50\nmoney_multiplier = 1.00\n",
+            "[economy]\nmoney_mode = fixed_per_player\nfixed_per_player_share = 0.50\n",
+            DEFAULT_CONFIG_INI,
+        ] {
+            assert_eq!(ModConfig::migrate_ini_text(custom), None, "{custom}");
+        }
+
+        // End-to-end on disk via `load_or_create`: migrates once, writes ini, emits one log note.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("zar-mig-{}-{nanos}", std::process::id()));
+        crate::paths::prepare(&dir);
+        let path = crate::paths::config_path(&dir);
+        std::fs::write(&path, old_default).unwrap();
+        let _ = take_migration_note();
+        let first = ModConfig::load_or_create(&dir);
+        assert_eq!(first.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(first.coop_bonus_percent, 50);
+        let note = take_migration_note().expect("migration note recorded once");
+        assert!(note.contains("per_player"), "{note}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("# player header\r\n"));
+        assert!(on_disk.contains("money_mode = per_player  # inline\r\n"));
+        // Next launch: no second migration or note.
+        let second = ModConfig::load_or_create(&dir);
+        assert_eq!(second.money_mode, MoneyMode::PerPlayer);
+        assert_eq!(take_migration_note(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

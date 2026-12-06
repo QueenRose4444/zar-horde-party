@@ -1682,8 +1682,9 @@ unsafe extern "C" fn detour_coop_leave(ctx: *mut c_void) {
         st.reset_session();
     }
     crate::hooks::planning::forget_carry_split();
-    // F9: clear module-level save statics (including ADJUST_SERIAL) so the next session starts clean.
+    // F9: clear module-level save/planning statics (including ADJUST_SERIAL) so the next session starts clean.
     save_hooks::reset_session();
+    plan_host::reset_session();
     IN_COOP_LEAVE.store(false, Ordering::SeqCst);
     mod_log!("Co-op session left and mod state reset.");
 }

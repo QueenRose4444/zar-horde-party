@@ -57,6 +57,9 @@ static PENDING_APPLY: Mutex<Option<PendingApply>> = Mutex::new(None);
 static TERMS: Mutex<Option<Terms>> = Mutex::new(None);
 /// Set once vanilla's stage-cash call has given this stage's terms (cleared at a campaign start).
 static STAGE_TERMS_READY: AtomicBool = AtomicBool::new(false);
+/// `CAMPAIGN_STAGE` for which `STAGE_TERMS_READY` was set (-1 = none), so `terms()` never
+/// serves a previous stage's terms even when `on_stage_advance_check` leaves the flag alone.
+static STAGE_TERMS_STAGE: AtomicI64 = AtomicI64::new(-1);
 /// Serial of CASH_ADJUST messages (host) / the last one applied (guest).
 static ADJUST_SERIAL: AtomicU32 = AtomicU32::new(0);
 static WHERE_CHECKED: AtomicU32 = AtomicU32::new(0);
@@ -72,6 +75,7 @@ pub fn reset_session() {
     LOAD_PENDING.store(false, Ordering::SeqCst);
     P_LOADED.store(false, Ordering::SeqCst);
     STAGE_TERMS_READY.store(false, Ordering::SeqCst);
+    STAGE_TERMS_STAGE.store(-1, Ordering::SeqCst);
     ADJUST_SERIAL.store(0, Ordering::SeqCst);
     WHERE_CHECKED.store(0, Ordering::SeqCst);
     LAST_STAGE.store(-1, Ordering::SeqCst);
@@ -249,12 +253,17 @@ pub unsafe fn refresh_terms(ctx: *mut c_void) {
 /// this stage's (measured: a 4 -> 3 player rescale of +41.67 there, +273.17 from here).
 pub unsafe fn refresh_stage_terms(ctx: *mut c_void) {
     unsafe { refresh_terms(ctx) };
+    STAGE_TERMS_STAGE.store(unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) }, Ordering::SeqCst);
     STAGE_TERMS_READY.store(true, Ordering::SeqCst);
 }
 
 /// This stage's terms, only after this stage's own `detour_stage_cash` has produced them (F21).
 fn terms() -> Option<Terms> {
     if !STAGE_TERMS_READY.load(Ordering::SeqCst) {
+        return None;
+    }
+    let stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
+    if STAGE_TERMS_STAGE.load(Ordering::SeqCst) != stage {
         return None;
     }
     *TERMS.lock().unwrap_or_else(|e| e.into_inner())
@@ -264,7 +273,9 @@ fn raw_terms() -> Option<Terms> {
     *TERMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Clear previous-stage carry/restore/start state on a stage advance (F1, missed item (c), F21).
+/// Clear previous-stage carry/restore/start state on a stage advance (F1, missed item (c)).
+/// Does NOT clear `STAGE_TERMS_READY`: the per-tick `on_stage_advance_check` can run after the
+/// new stage's `detour_stage_cash` has already populated `TERMS` for the new stage.
 fn clear_for_stage_advance(st: &mut ModState) {
     if let Some(s) = st.saves.as_mut() {
         s.on_stage_advance();
@@ -277,7 +288,8 @@ fn clear_for_stage_advance(st: &mut ModState) {
     for p in st.peers.iter_mut() {
         p.cash_report = None;
     }
-    STAGE_TERMS_READY.store(false, Ordering::SeqCst);
+    st.skip_next_restore_move = false;
+    st.parked_refund_pending = None;
 }
 
 /// Host, called every coop tick: if `CAMPAIGN_STAGE` advanced in-session (results CONTINUE without
@@ -321,6 +333,7 @@ unsafe extern "C" fn detour_coop_snapshot(mode: u8, ctx: *mut c_void) -> usize {
     } else {
         // F21: a non-board snapshot (especially mode 0 stage advance) must not leave stale terms live.
         STAGE_TERMS_READY.store(false, Ordering::SeqCst);
+        STAGE_TERMS_STAGE.store(-1, Ordering::SeqCst);
     }
     let phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
     // The flag vanilla checks first for this mode (save-hooks-v0.1.3.md 1.4); with the mod it is
@@ -332,17 +345,12 @@ unsafe extern "C" fn detour_coop_snapshot(mode: u8, ctx: *mut c_void) -> usize {
         _ => rva::PARTNER_CARRY_SET,
     };
     // D-24: temporarily include any host-upgraded/moved away builds tracked in `st.owners` that
-    // vanilla dropped from `OWNED_LINES` so vanilla's snapshot copies them into `.progress`.
+    // vanilla dropped from `OWNED_LINES` — ONLY lines on `LAST_BOARD` now (none if empty).
     let extra_owned: Vec<String> = {
         let owned_now = unsafe { game::read_string_list(rva::OWNED_LINES) };
         let board_live = plan::board_lines_of_text(&unsafe { read_last_board_str() });
         let st = state::lock();
-        st.owners
-            .iter()
-            .map(|(l, _)| l)
-            .filter(|l| !owned_now.iter().any(|x| x == *l) && (board_live.is_empty() || board_live.iter().any(|b| b == *l)))
-            .map(|l| l.to_string())
-            .collect()
+        st.owners.snapshot_extra_owned(&owned_now, &board_live)
     };
     let saved = unsafe { rd::<u8>(gate) };
     unsafe { wr::<u8>(gate, 1) };
@@ -384,7 +392,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
         // Players without a slot yet get one now, EXCEPT F4 deferred mid-battle joiners (whose
         // parked slot must stay untouched until planning returns).
         for &g in &guests {
-            if st.pending_save_joins.contains(&g) {
+            if st.has_pending_save_join(g) {
                 continue;
             }
             if st.saves.as_ref().is_some_and(|s| s.slot_of(g).is_none()) {
@@ -422,7 +430,7 @@ unsafe fn record_snapshot(mode: u8, phase: i64, extra_owned: &[String]) {
             lines: Vec::new(),
         });
         for &g in &guests {
-            if st.pending_save_joins.contains(&g) {
+            if st.has_pending_save_join(g) {
                 continue;
             }
             let Some(slot) = session.slot_of(g) else { continue };
@@ -618,6 +626,7 @@ unsafe extern "C" fn detour_campaign_start(entry: *mut c_void, a2: u8, resume: u
         st.owners.clear();
         st.pending_save_joins.clear();
         st.skip_next_restore_move = false;
+        st.parked_refund_pending = None;
         for p in st.planners.iter_mut() {
             p.restore_cash = None;
             p.start_cash = None;
@@ -631,6 +640,7 @@ unsafe extern "C" fn detour_campaign_start(entry: *mut c_void, a2: u8, resume: u
         *PENDING_APPLY.lock().unwrap_or_else(|e| e.into_inner()) = None;
         P_LOADED.store(false, Ordering::SeqCst);
         STAGE_TERMS_READY.store(false, Ordering::SeqCst);
+        STAGE_TERMS_STAGE.store(-1, Ordering::SeqCst);
         LAST_STAGE.store(-1, Ordering::SeqCst);
         LOAD_PENDING.store(resume != 0 && a2 == 0, Ordering::SeqCst);
     }
@@ -988,8 +998,8 @@ fn notify_all(text: &str) {
     unsafe { transport::host_broadcast_raw(&pkt, None) };
 }
 
-/// Host, called every coop tick: run save-slot assignment for any guests whose join arrived
-/// during a battle or on the results screen once planning is back (F4).
+/// Host, called every coop tick: run save-slot assignment for any guests whose join was held
+/// during a battle/results screen (once planning returns) or while waiting for stage terms.
 pub unsafe fn flush_pending_joins() {
     if !is_host_coop() || !in_stage() {
         return;
@@ -998,17 +1008,28 @@ pub unsafe fn flush_pending_joins() {
     if !planning_now {
         return;
     }
-    let pending: Vec<u8> = {
+    let have_terms = terms().is_some();
+    let ready: Vec<u8> = {
         let mut st = state::lock();
         if st.pending_save_joins.is_empty() {
             return;
         }
-        std::mem::take(&mut st.pending_save_joins)
-            .into_iter()
-            .filter(|&pid| st.peers.get(pid as usize).is_some_and(ModState::is_player))
-            .collect()
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for j in std::mem::take(&mut st.pending_save_joins) {
+            if !st.peers.get(j.pid as usize).is_some_and(ModState::is_player) {
+                continue;
+            }
+            if j.wait_for_terms && !have_terms {
+                keep.push(j);
+            } else {
+                out.push(j.pid);
+            }
+        }
+        st.pending_save_joins = keep;
+        out
     };
-    for pid in pending {
+    for pid in ready {
         mod_log!("Co-op save: planning returned; processing deferred slot join for player {pid}.");
         unsafe { on_guest_joined_inner(pid, true) };
     }
@@ -1034,15 +1055,23 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
     let in_battle_or_results = unsafe { rd::<u8>(rva::COOP_IN_BATTLE) != 0 || rd::<i64>(rva::BATTLE_PHASE) != 0 };
     if in_battle_or_results {
         let mut st = state::lock();
-        if !st.pending_save_joins.contains(&pid) {
-            st.pending_save_joins.push(pid);
+        if st.queue_pending_save_join(pid, false) {
             mod_log!("Co-op save: player {pid} joined during battle/results; holding slot assignment until planning returns.");
+        }
+        // On a continued save, vanilla's WHERE carries the whole guest group's summed carry: keep
+        // this deferred guest's WHERE at 0.0 so onboarding does not hand them every guest's carry.
+        if let Some(s) = st.saves.as_mut()
+            && s.loaded_kind.is_some()
+            && s.where_carry[pid as usize].is_none()
+        {
+            s.where_carry[pid as usize] = Some(0.0);
         }
         return;
     }
     let sid = my_sid();
     let steam = link_is_steam();
     let t = terms();
+    let vanilla_where_carry = if deferred { unsafe { planning::partner_carry_now() } } else { 0.0 };
     let mut notices = Vec::new();
     let mut tell_host = Vec::new();
     let mut adjust: Option<(u8, f32)> = None;
@@ -1062,6 +1091,7 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
         let fresh_cash = t.map_or(0.0, |t| t.fresh(n_new));
         let fresh_cfg = assign_cfg(&st.session_config, fresh_cash);
         let Some(mut s) = st.saves.clone() else { return };
+        let held_where_carry = s.where_carry[pid as usize].unwrap_or(vanilla_where_carry);
         s.cfg = fresh_cfg;
         let after = coop_book::reclaim(&s.book, &s.assignment, &joiner, &fresh_cfg);
         log.extend(after.log[s.assignment.log.len().min(after.log.len())..].iter().cloned());
@@ -1080,7 +1110,11 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
         if let Err(e) = inv_check {
             log.push(format!("{e} (late join session {pid}: made fresh)"));
             s.add_slot(pid, &Joiner { provisional: false, ..joiner }, pid);
-            s.where_carry[pid as usize] = s.loaded_kind.is_some().then_some(0.0);
+            s.where_carry[pid as usize] = if deferred {
+                Some(held_where_carry)
+            } else {
+                s.loaded_kind.is_some().then_some(0.0)
+            };
             if !s.fail_told {
                 s.fail_told = true;
                 tell_host.push(coop_save::invariant_notice(&st.name_of(pid)));
@@ -1115,8 +1149,50 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                             "RECLAIM deferred: player {dpid}'s cash is not known yet; player {pid} starts fresh instead."
                         ));
                         s.add_slot(pid, &Joiner { provisional: false, ..joiner }, pid);
-                        s.where_carry[pid as usize] = loaded.then_some(0.0);
+                        s.where_carry[pid as usize] = if deferred {
+                            Some(held_where_carry)
+                        } else {
+                            loaded.then_some(0.0)
+                        };
                         st.saves = Some(s);
+                        drop(st);
+                        for l in log {
+                            mod_log!("{l}");
+                        }
+                        return;
+                    };
+                    let target_n = if rescale_ok { n_old } else { n_new };
+                    let parked_s2 = match dnew {
+                        Outcome::TakeOver { original: s2, .. } | Outcome::Known { original: s2 } => s.parked.get(&s2),
+                        Outcome::Fresh { .. } => None,
+                    };
+                    let stage_fn = |n: u32| t.map_or(0.0, |t| t.stage(n));
+                    let needs_join_rescale_terms = rescale_ok && n_new != n_old && t.is_none();
+                    let displaced_calc = if needs_join_rescale_terms {
+                        None
+                    } else {
+                        coop_save::displaced_new_cash(
+                            dnew,
+                            parked_s2,
+                            book_n,
+                            target_n,
+                            rescale_ok,
+                            loaded,
+                            t.map(|t| t.fresh(target_n)),
+                            t.as_ref().map(|_| &stage_fn as &dyn Fn(u32) -> f64),
+                        )
+                    };
+                    let Some((new_cash, disp_where_carry)) = displaced_calc else {
+                        log.clear();
+                        if st.queue_pending_save_join(pid, true) {
+                            log.push(format!(
+                                "RECLAIM held: stage terms not ready yet for player {pid} displacing player {dpid}; waiting until terms exist."
+                            ));
+                        }
+                        if loaded && s.where_carry[pid as usize].is_none() {
+                            s.where_carry[pid as usize] = Some(0.0);
+                            st.saves = Some(s);
+                        }
                         drop(st);
                         for l in log {
                             mod_log!("{l}");
@@ -1132,49 +1208,28 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                         0.0
                     };
                     st.planners[pid as usize].restore_cash = Some((f64::from(c_d) + d_join) as f32);
-                    s.where_carry[pid as usize] = s.where_carry[dpid as usize];
+                    s.where_carry[pid as usize] = if deferred {
+                        Some(held_where_carry)
+                    } else {
+                        s.where_carry[dpid as usize]
+                    };
                     s.holder.insert(original, pid);
-                    // Missed item (b): reset the displaced player's `where_carry` to its new slot's
-                    // carry rather than leaving the reclaimed slot's carry on `dpid`.
-                    let mut disp_where_carry: Option<f32> = loaded.then_some(0.0);
-                    let target_n = if rescale_ok { n_old } else { n_new };
                     // Where the displaced player goes now.
-                    let new_cash = match dnew {
+                    match dnew {
                         Outcome::TakeOver { original: s2, .. } | Outcome::Known { original: s2 } => {
                             st.owners.reassign(plan::parked_owner(s2), dpid);
                             s.holder.insert(s2, dpid);
-                            let p = s.parked.remove(&s2).unwrap_or(coop_save::Parked {
-                                cash: 0.0,
-                                carry: 0.0,
-                                money_n: 0,
-                                granted: false,
-                            });
-                            // F5 + F10 / D-23: check explicit `p.granted` and `rescale_ok`.
-                            match (p.granted, t) {
-                                (false, Some(t)) => {
-                                    disp_where_carry = Some((p.cash + p.carry) as f32);
-                                    t.fresh(target_n) + p.cash + p.carry
-                                }
-                                (true, Some(t)) => {
-                                    disp_where_carry = Some(0.0);
-                                    coop_save::parked_restore(&p, book_n, target_n, rescale_ok, &|n| t.stage(n))
-                                        .gmoney
-                                        .unwrap_or(p.cash)
-                                }
-                                (_, None) => {
-                                    disp_where_carry = Some(if p.granted { 0.0 } else { (p.cash + p.carry) as f32 });
-                                    p.cash + p.carry
-                                }
-                            }
+                            s.parked.remove(&s2);
                         }
                         Outcome::Fresh { .. } => {
                             let dj = guest_joiner(&st, dpid, steam, false);
                             if let Some(slot) = s.add_slot(dpid, &dj, dpid) {
                                 s.holder.insert(slot, dpid);
                             }
-                            t.map_or(0.0, |t| t.fresh(target_n))
                         }
-                    };
+                    }
+                    // Missed item (b): reset the displaced player's `where_carry` to its new slot's
+                    // carry rather than leaving the reclaimed slot's carry on `dpid`.
                     s.where_carry[dpid as usize] = disp_where_carry;
                     let delta = (new_cash - f64::from(c_d)) as f32;
                     adjust = Some((dpid, delta));
@@ -1212,24 +1267,29 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                         }
                         (None, _) => coop_save::GuestRestore::default(),
                     };
-                    st.planners[pid as usize].restore_cash = r.gmoney.map(|g| g as f32);
+                    // Deliver through one channel only: for a held-over (deferred) join keep
+                    // `where_carry` equal to what the guest already holds (`held_where_carry`) so
+                    // a later WHERE re-send moves nothing, and send ungranted carry via CASH_ADJUST.
+                    let delivery = coop_save::plan_join_delivery(r, deferred, held_where_carry);
+                    st.planners[pid as usize].restore_cash = delivery.gmoney;
                     st.planners[pid as usize].cash_known = false;
-                    s.where_carry[pid as usize] = Some(r.where_carry as f32);
+                    s.where_carry[pid as usize] = delivery.where_carry;
                     s.holder.insert(original, pid);
-                    // F4: a guest deferred from a battle/results join already received its WHERE
-                    // and stage cash before planning returned: resend Plan if it has `gmoney`, or
-                    // deliver its parked `carry` directly via `CASH_ADJUST`.
-                    if deferred {
-                        if r.gmoney.is_some() {
-                            owners_changed = true;
-                        } else if r.where_carry.abs() > 0.005 {
-                            adjust = Some((pid, r.where_carry as f32));
-                        }
+                    if delivery.resend_plan {
+                        owners_changed = true;
+                    }
+                    if let Some(delta) = delivery.cash_adjust {
+                        adjust = Some((pid, delta));
                     }
                     log.push(format!(
-                        "RESTORE session={pid} slot={original}: {moved} builds, gmoney {}, carry {:.2}.",
+                        "RESTORE session={pid} slot={original}: {moved} builds, gmoney {}, carry {:.2}{}.",
                         r.gmoney.map_or("own stage cash".to_string(), |g| format!("{g:.2}")),
-                        r.where_carry
+                        r.where_carry,
+                        if deferred {
+                            format!(" (deferred: where_carry held at {held_where_carry:.2})")
+                        } else {
+                            String::new()
+                        }
                     ));
                     if matches!(outcome, Outcome::TakeOver { .. }) {
                         notices.push(coop_save::takeover_notice(&st.name_of(pid), &s.slot_label(original)));
@@ -1239,7 +1299,20 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
             }
             Outcome::Fresh { .. } => {
                 s.add_slot(pid, &joiner, pid);
-                s.where_carry[pid as usize] = loaded.then_some(0.0);
+                s.where_carry[pid as usize] = if deferred {
+                    Some(held_where_carry)
+                } else {
+                    loaded.then_some(0.0)
+                };
+            }
+        }
+        if let Some((target_pid, delta)) = adjust {
+            let cur_stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) } as u32;
+            if let Some((r, at)) = st.peers[target_pid as usize].cash_report.as_mut()
+                && r.stage == cur_stage
+            {
+                r.money += delta;
+                *at = transport::now_ms();
             }
         }
         s.assignment = after;
@@ -1274,13 +1347,18 @@ pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
     if !is_host_coop() || pid == 0 || pid as usize >= MAX_SUPPORTED_PLAYERS {
         return;
     }
-    // F4: if this guest's join was deferred during battle/results, just drop the pending entry.
-    st.pending_save_joins.retain(|&p| p != pid);
-    // F17: never mutate `st.saves` from the menu/lobby outside a stage.
-    if !in_stage() {
+    // F4: if this guest's join was deferred during battle/results or for terms, drop it.
+    st.pending_save_joins.retain(|j| j.pid != pid);
+    // F17: return early only in the menu/lobby with no save session. If a save session already
+    // exists, still park the leaving guest even outside `in_stage()` (e.g. during a scene load),
+    // so their slot is never orphaned from the next sidecar.
+    let in_stage_now = in_stage();
+    if !in_stage_now && st.saves.is_none() {
         return;
     }
-    ensure_session(st, my_sid(), None);
+    if in_stage_now {
+        ensure_session(st, my_sid(), None);
+    }
     let phase = unsafe { rd::<i64>(rva::BATTLE_PHASE) };
     let member = st.peers[pid as usize].battle_member;
     // F4 part 2: non-battle-members save from `guest_cash`, never `start_cash`.
@@ -1289,15 +1367,25 @@ pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
     } else {
         guest_start_cash(st, pid).or(unsafe { guest_cash(st, pid) })
     };
+    // If the guest left before its stage cash was known (e.g. during a Stage-Start scene load),
+    // preserve any unapplied `where_carry` override so its carried savings are not lost.
+    let carry = if cash.is_none() {
+        st.saves
+            .as_ref()
+            .and_then(|s| s.where_carry.get(pid as usize).copied().flatten())
+            .map_or(0.0, f64::from)
+    } else {
+        0.0
+    };
     let n = st.money_n.unwrap_or_else(|| st.active_player_count()) as u32;
     // F5: mark `granted` explicitly (false if cash was unknown so reload doesn't pin at $0).
-    let Some(slot) = st.saves.as_mut().and_then(|s| s.park(pid, f64::from(cash.unwrap_or(0.0)), 0.0, n, cash.is_some())) else { return };
+    let Some(slot) = st.saves.as_mut().and_then(|s| s.park(pid, f64::from(cash.unwrap_or(0.0)), carry, n, cash.is_some())) else { return };
     let moved = st.owners.reassign(pid, plan::parked_owner(slot));
     if moved > 0 {
         plan_host::mark_partner_index_dirty();
     }
     mod_log!(
-        "PARK session={pid} slot={slot}: cash {} (granted={}) for {n} players, {moved} builds kept for them.",
+        "PARK session={pid} slot={slot}: cash {}, carry {carry:.2} (granted={}) for {n} players, {moved} builds kept for them.",
         cash.map_or("unknown (0)".to_string(), |c| format!("{c:.2}")),
         cash.is_some()
     );
@@ -1308,6 +1396,7 @@ pub(crate) unsafe fn on_guest_leaving(st: &mut ModState, pid: u8) {
 pub unsafe fn on_battle_start(members: &[u8]) {
     let log = {
         let mut st = state::lock();
+        st.parked_refund_pending = None;
         for &m in members {
             if (m as usize) < MAX_SUPPORTED_PLAYERS {
                 st.planners[m as usize].restore_cash = None;

@@ -184,6 +184,99 @@ pub struct GuestRestore {
     pub where_carry: f64,
 }
 
+/// How a restored slot's money is delivered to a joining guest (`on_guest_joined_inner`).
+///
+/// - Normal planning join (`deferred == false`): the guest has not received its stage WHERE yet,
+///   so `where_carry` carries the slot's leftover (`Some(r.where_carry)`) and `cash_adjust` is
+///   `None`.
+/// - Held-over join from a battle or results screen (`deferred == true`): the guest already
+///   received a WHERE carrying `held_where_carry` (vanilla's battle-join / stage-load value) and
+///   already got its stage cash. Paying ungranted carry through BOTH `CASH_ADJUST` and a new
+///   `where_carry` would pay it twice on the next WHERE re-send. Keep `where_carry` equal to
+///   `Some(held_where_carry)` so later WHERE re-sends move nothing, and deliver any ungranted
+///   carry through `CASH_ADJUST` alone (or resend Plan for `gmoney`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JoinDelivery {
+    pub gmoney: Option<f32>,
+    pub where_carry: Option<f32>,
+    pub cash_adjust: Option<f32>,
+    pub resend_plan: bool,
+}
+
+/// Plan the single-channel money delivery for a guest unparking or taking over a parked slot.
+pub fn plan_join_delivery(r: GuestRestore, deferred: bool, held_where_carry: f32) -> JoinDelivery {
+    if !deferred {
+        return JoinDelivery {
+            gmoney: r.gmoney.map(|g| g as f32),
+            where_carry: Some(r.where_carry as f32),
+            cash_adjust: None,
+            resend_plan: false,
+        };
+    }
+    if let Some(g) = r.gmoney {
+        JoinDelivery {
+            gmoney: Some(g as f32),
+            where_carry: Some(held_where_carry),
+            cash_adjust: None,
+            resend_plan: true,
+        }
+    } else {
+        JoinDelivery {
+            gmoney: None,
+            where_carry: Some(held_where_carry),
+            cash_adjust: (r.where_carry.abs() > 0.005).then_some(r.where_carry as f32),
+            resend_plan: false,
+        }
+    }
+}
+
+/// Compute `(new_cash, where_carry)` for a provisional holder displaced by a reclaiming owner.
+///
+/// Returns `None` when this stage's money terms are required (e.g. displaced to `Outcome::Fresh`,
+/// or to an ungranted or rescaled parked slot) and are not ready yet: the caller must hold the
+/// reassignment until `terms()` exists rather than paying `$0`.
+pub fn displaced_new_cash(
+    dnew: Outcome,
+    parked: Option<&Parked>,
+    book_n: u32,
+    target_n: u32,
+    rescale_ok: bool,
+    loaded: bool,
+    terms_fresh: Option<f64>,
+    terms_stage: Option<&dyn Fn(u32) -> f64>,
+) -> Option<(f64, Option<f32>)> {
+    match dnew {
+        Outcome::Fresh { .. } => {
+            let fresh = terms_fresh?;
+            Some((fresh, loaded.then_some(0.0)))
+        }
+        Outcome::TakeOver { .. } | Outcome::Known { .. } => {
+            let p = parked.copied().unwrap_or(Parked {
+                cash: 0.0,
+                carry: 0.0,
+                money_n: 0,
+                granted: false,
+            });
+            if !p.granted {
+                let fresh = terms_fresh?;
+                Some((fresh + p.cash + p.carry, Some((p.cash + p.carry) as f32)))
+            } else {
+                let from = if p.money_n == 0 { book_n } else { p.money_n };
+                let needs_rescale = rescale_ok && from != 0 && from != target_n;
+                let cash = if needs_rescale {
+                    let stage_fn = terms_stage?;
+                    parked_restore(&p, book_n, target_n, true, stage_fn)
+                        .gmoney
+                        .unwrap_or(p.cash + p.carry)
+                } else {
+                    p.cash + p.carry
+                };
+                Some((cash, Some(0.0)))
+            }
+        }
+    }
+}
+
 /// Host: the co-op save slots of this session.
 #[derive(Debug, Clone)]
 pub struct SaveSession {
@@ -1262,5 +1355,74 @@ mod tests {
         assert_eq!(s.add_slot(2, &j(2, STEAM_P2, "B-clone"), 2), Some(2));
         assert_eq!(s.book.slot(1).unwrap().ids, vec![STEAM_P2]);
         assert!(s.book.slot(2).unwrap().ids.is_empty());
+    }
+
+    #[test]
+    fn deferred_join_delivers_carry_through_cash_adjust_only_and_holds_where_carry() {
+        // Normal planning join (not deferred): carry travels via WHERE, no CASH_ADJUST.
+        let ungranted = GuestRestore { gmoney: None, where_carry: 4581.75 };
+        assert_eq!(
+            plan_join_delivery(ungranted, false, 0.0),
+            JoinDelivery { gmoney: None, where_carry: Some(4581.75), cash_adjust: None, resend_plan: false }
+        );
+        // Deferred (held-over) join after a won stage: guest already received WHERE with 0.0.
+        // Pay carry ONCE via CASH_ADJUST and hold where_carry at 0.0 so later WHERE re-sends move nothing.
+        assert_eq!(
+            plan_join_delivery(ungranted, true, 0.0),
+            JoinDelivery { gmoney: None, where_carry: Some(0.0), cash_adjust: Some(4581.75), resend_plan: false }
+        );
+        // If vanilla's battle-join WHERE held a non-zero value, where_carry stays equal to that value.
+        assert_eq!(
+            plan_join_delivery(ungranted, true, 777.5),
+            JoinDelivery { gmoney: None, where_carry: Some(777.5), cash_adjust: Some(4581.75), resend_plan: false }
+        );
+        // Deferred ungranted slot with zero carry: no CASH_ADJUST, where_carry still held at vanilla's value.
+        assert_eq!(
+            plan_join_delivery(GuestRestore { gmoney: None, where_carry: 0.0 }, true, 120.0),
+            JoinDelivery { gmoney: None, where_carry: Some(120.0), cash_adjust: None, resend_plan: false }
+        );
+        // Deferred granted slot (e.g. battle-join + retry): resend Plan for gmoney, hold where_carry, no CASH_ADJUST.
+        let granted = GuestRestore { gmoney: Some(3200.0), where_carry: 0.0 };
+        assert_eq!(
+            plan_join_delivery(granted, true, 500.0),
+            JoinDelivery { gmoney: Some(3200.0), where_carry: Some(500.0), cash_adjust: None, resend_plan: true }
+        );
+    }
+
+    #[test]
+    fn displaced_to_fresh_or_ungranted_holds_when_terms_missing() {
+        let stage_fn = |n: u32| f64::from(10 - n) * 1000.0;
+        let fresh = Outcome::Fresh { cash: 0.0 };
+        // Displaced to Fresh with missing terms: must return None (hold), never pay 0!
+        assert_eq!(displaced_new_cash(fresh, None, 4, 4, false, true, None, None), None);
+        assert_eq!(displaced_new_cash(fresh, None, 4, 4, false, false, None, None), None);
+        // Once terms exist, Fresh gets exact fresh grant (and where_carry = Some(0.0) only if loaded).
+        assert_eq!(
+            displaced_new_cash(fresh, None, 4, 4, false, true, Some(4097.5), Some(&stage_fn)),
+            Some((4097.5, Some(0.0)))
+        );
+        assert_eq!(
+            displaced_new_cash(fresh, None, 4, 4, false, false, Some(4097.5), Some(&stage_fn)),
+            Some((4097.5, None))
+        );
+        // Displaced to an ungranted parked slot with missing terms: must also hold rather than dropping the grant.
+        let to = Outcome::TakeOver { original: 2, provisional: true };
+        let p_ungranted = Parked { cash: 0.0, carry: 1500.0, money_n: 0, granted: false };
+        assert_eq!(displaced_new_cash(to, Some(&p_ungranted), 4, 4, false, true, None, None), None);
+        assert_eq!(
+            displaced_new_cash(to, Some(&p_ungranted), 4, 4, false, true, Some(4097.5), Some(&stage_fn)),
+            Some((5597.5, Some(1500.0)))
+        );
+        // Displaced to a granted parked slot: needs terms ONLY if rescaling across a changed count.
+        let p_granted = Parked { cash: 3200.0, carry: 0.0, money_n: 4, granted: true };
+        assert_eq!(
+            displaced_new_cash(to, Some(&p_granted), 4, 3, false, true, None, None),
+            Some((3200.0, Some(0.0)))
+        );
+        assert_eq!(displaced_new_cash(to, Some(&p_granted), 4, 3, true, true, None, None), None);
+        assert_eq!(
+            displaced_new_cash(to, Some(&p_granted), 4, 3, true, true, Some(4097.5), Some(&stage_fn)),
+            Some((4200.0, Some(0.0)))
+        );
     }
 }

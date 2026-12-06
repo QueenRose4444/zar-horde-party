@@ -617,6 +617,9 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
         }
         (starting, cleared, hashes)
     };
+    if !starting && host {
+        crate::hooks::plan_host::mark_partner_index_dirty();
+    }
     mod_log!(
         "Lockstep reset ({}): per-player counters cleared{}.",
         if starting { "battle start" } else { "battle end / leave" },

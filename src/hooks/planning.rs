@@ -290,6 +290,7 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
             MoneyGate::Live => {}
             MoneyGate::Wait => return,
             gate @ (MoneyGate::OutOfStage | MoneyGate::StageCleared) => {
+                st.skip_next_restore_move = false;
                 if st.money_live {
                     st.money_live = false;
                     if crate::logger::verbose() {
@@ -316,6 +317,13 @@ unsafe fn money_rescale_tick_inner(ctx: *mut c_void) {
             return;
         }
     }
+    unsafe { money_rescale_live_tick(ctx) };
+    // Clear `skip_next_restore_move` at the end of the planning tick it was meant for so it can
+    // never outlive that tick and skip a later real rescale's `restore_cash` move.
+    state::lock().skip_next_restore_move = false;
+}
+
+unsafe fn money_rescale_live_tick(ctx: *mut c_void) {
     let (n_now, prev, cfg) = {
         let st = state::lock();
         (st.active_player_count(), st.money_n, st.session_config.clone())
@@ -680,6 +688,9 @@ unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
             st.roster_dirty = true;
         }
         mod_log!("Stage reset: READY flags cleared.");
+    }
+    if is_host {
+        crate::hooks::plan_host::mark_partner_index_dirty();
     }
 }
 

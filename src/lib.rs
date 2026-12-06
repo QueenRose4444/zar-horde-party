@@ -123,6 +123,9 @@ unsafe fn start_mod() {
         cfg.absent_builds,
         cfg.absent_money
     );
+    if let Some(note) = config::take_migration_note() {
+        mod_log!("{note}");
+    }
 
     let cfg_allow_unknown = cfg.allow_unknown_build;
     state::init(cfg, game_dir.clone());
