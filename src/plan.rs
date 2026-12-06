@@ -1,0 +1,709 @@
+//! Pure planning-sync helpers: the vanilla PLAN / PLAN_EDIT / START_BATTLE wire layouts, the
+//! host's per-guest "planner" sidecar, the board-line owner book, and the plan-text rewrites
+//! that give each guest its own view (T2-02..T2-05, T2-11, T2-16). No game memory is touched
+//! here, so everything is unit-tested.
+//!
+//! Formats (seen live 2026-12-06, v0.45.1):
+//! - PLAN / PLAN_EDIT / PLAN_WANT wire: `[0]` kind, `[1..5]` u32 a, `[5..9]` u32 b, `[9..13]` u32 key
+//!   length, key, 1 flag byte, u32 text length, text. PLAN: a = plan_ver, b = ack, flag = "an edit
+//!   was refused in this batch". PLAN_EDIT: a = the guest's edit seq.
+//! - START_BATTLE wire: `[0]` 7, `[1..9]` u64, `[9..13]` u32 text length, text.
+//! - Plan text (host -> guest): `money = <f32 bits as u32>`, 19 `item = id n`, the board: host lines
+//!   plain, guest lines `g <line without "p ">` when the host's owned list (0x7341a8) holds them,
+//!   other guest-side lines `p ...`; then `gmoney`, `refused = seq` lines, `gift`, `rgift`, `gtook`,
+//!   `reprice` (all money values are f32 bits printed as u32).
+//! - Edit text (guest -> host): `money = ..`, 19 `item = ..`, diff lines `- <line>` / `+ <line>`
+//!   (guest-side lines start with `p `), then `gift/rgift/gtook/rtook` and `owed = ..`.
+//! - START text: the plan text built for the host's own board, then 19 `gitem = id n`, `gmoney = ..`.
+
+use std::collections::HashMap;
+
+/// Player id the owner book uses for lines whose builder left the session: nobody may edit them.
+pub const ORPHAN: u8 = 0xFF;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanMsg {
+    pub kind: u8,
+    pub a: u32,
+    pub b: u32,
+    pub key: Vec<u8>,
+    pub flag: u8,
+    pub text: Vec<u8>,
+}
+
+impl PlanMsg {
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        if p.len() < 13 {
+            return None;
+        }
+        let kind = p[0];
+        let a = u32::from_le_bytes(p[1..5].try_into().ok()?);
+        let b = u32::from_le_bytes(p[5..9].try_into().ok()?);
+        let kl = u32::from_le_bytes(p[9..13].try_into().ok()?) as usize;
+        if kl > 0x100000 || p.len() < 13 + kl + 5 {
+            return None;
+        }
+        let key = p[13..13 + kl].to_vec();
+        let flag = p[13 + kl];
+        let tl = u32::from_le_bytes(p[14 + kl..18 + kl].try_into().ok()?) as usize;
+        if tl > 0x100000 || p.len() < 18 + kl + tl {
+            return None;
+        }
+        let text = p[18 + kl..18 + kl + tl].to_vec();
+        Some(Self { kind, a, b, key, flag, text })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(18 + self.key.len() + self.text.len());
+        out.push(self.kind);
+        out.extend_from_slice(&self.a.to_le_bytes());
+        out.extend_from_slice(&self.b.to_le_bytes());
+        out.extend_from_slice(&(self.key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.key);
+        out.push(self.flag);
+        out.extend_from_slice(&(self.text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.text);
+        out
+    }
+
+    pub fn text_str(&self) -> String {
+        String::from_utf8_lossy(&self.text).into_owned()
+    }
+}
+
+/// START_BATTLE (0x07): `[1..9]` u64 (kept as is) and the battle text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartMsg {
+    pub head: [u8; 8],
+    pub text: Vec<u8>,
+}
+
+impl StartMsg {
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        if p.len() < 13 || p[0] != 0x07 {
+            return None;
+        }
+        let head: [u8; 8] = p[1..9].try_into().ok()?;
+        let tl = u32::from_le_bytes(p[9..13].try_into().ok()?) as usize;
+        if tl > 0x100000 || p.len() < 13 + tl {
+            return None;
+        }
+        Some(Self { head, text: p[13..13 + tl].to_vec() })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(13 + self.text.len());
+        out.push(0x07);
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(&(self.text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.text);
+        out
+    }
+}
+
+/// Money values in plan/edit texts are f32 bit patterns printed as u32 (`money = 1153593344` = 1556).
+pub fn money_to_text(v: f32) -> String {
+    v.to_bits().to_string()
+}
+
+pub fn money_from_text(s: &str) -> Option<f32> {
+    s.trim().parse::<u32>().ok().map(f32::from_bits)
+}
+
+/// `key = value` line -> value, when the line's key is exactly `key`.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?;
+    rest.strip_prefix(" = ")
+}
+
+/// The part of a board line before ` = ` (e.g. `p zone`), used to pair a removed line with its
+/// replacement.
+pub fn line_kind(line: &str) -> &str {
+    line.split(" = ").next().unwrap_or(line)
+}
+
+/// One-line printable form of a text for the debug log (newlines shown as ` | `).
+pub fn oneline(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join(" | ")
+}
+
+/// Host-side record of one guest's planning state: the values vanilla keeps in its single
+/// "partner" slots (0x734120 ack, 0x734150 refused list, 0x7342e0 cash mirror, 0x734248 loadout
+/// mirror, 0x7342f4.. gift/took, 0x73431c reprice, 0x734328 reprice ack), one copy per guest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannerSlot {
+    pub ack: u32,
+    /// Refused edit seqs, re-sent in every Plan until a PLAN_WANT or a stage reset clears them.
+    pub refused: Vec<u32>,
+    pub cash: f32,
+    pub cash_known: bool,
+    pub loadout: [u8; crate::game::LOADOUT_BYTES],
+    pub gift: f32,
+    pub gtook: f32,
+    pub partner_gtook: f32,
+    pub rgift: f32,
+    pub rgift_took: f32,
+    pub reprice: f32,
+    pub reprice_ack: f32,
+    /// The cash this guest started the last battle with (gmoney of a restored plan).
+    pub start_cash: Option<f32>,
+    /// Settings hash from this guest's last READY (T2-08).
+    pub settings_hash: Option<u64>,
+}
+
+impl Default for PlannerSlot {
+    fn default() -> Self {
+        Self {
+            ack: 0,
+            refused: Vec::new(),
+            cash: 0.0,
+            cash_known: false,
+            loadout: [0u8; crate::game::LOADOUT_BYTES],
+            gift: 0.0,
+            gtook: 0.0,
+            partner_gtook: 0.0,
+            rgift: 0.0,
+            rgift_took: 0.0,
+            reprice: 0.0,
+            reprice_ack: 0.0,
+            start_cash: None,
+            settings_hash: None,
+        }
+    }
+}
+
+impl PlannerSlot {
+    /// What vanilla's stage reset (`sub_140398670`) zeroes in its single partner slots, plus the
+    /// gift it keeps. Vanilla zeroes the guest's `gtook` but not the host's `gift`, so after a retry
+    /// the guest takes the whole gift a second time on top of a battle-start balance that already
+    /// holds it (seen live: "took 358 ... balance 2099" after a retry, battle start 1741). A
+    /// retry restores the battle-start money and a new stage starts new money, so nothing given
+    /// before the reset is still owed.
+    pub fn stage_reset(&mut self) {
+        self.cash_known = false;
+        self.gtook = 0.0;
+        self.rgift_took = 0.0;
+        self.reprice = 0.0;
+        self.reprice_ack = 0.0;
+        self.refused.clear();
+        self.gift = 0.0;
+        self.rgift = 0.0;
+        self.partner_gtook = 0.0;
+    }
+
+    pub fn add_refused(&mut self, seqs: &[u32]) {
+        for &s in seqs {
+            if !self.refused.contains(&s) {
+                self.refused.push(s);
+            }
+        }
+    }
+}
+
+/// What one guest's copy of a Plan carries for that guest only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecipientVals {
+    pub ack: u32,
+    pub refused: Vec<u32>,
+    /// This Plan answers a batch of this guest's edits in which one was refused.
+    pub batch_refused: bool,
+    pub gift: f32,
+    pub rgift: f32,
+    pub gtook: f32,
+    pub reprice: f32,
+    /// Replaces a restored plan's `gmoney` (save restore / retry).
+    pub restore_cash: Option<f32>,
+}
+
+impl RecipientVals {
+    pub fn from_slot(s: &PlannerSlot) -> Self {
+        Self {
+            ack: s.ack,
+            refused: s.refused.clone(),
+            batch_refused: false,
+            gift: s.gift,
+            rgift: s.rgift,
+            gtook: s.gtook,
+            reprice: s.reprice,
+            restore_cash: s.start_cash,
+        }
+    }
+}
+
+/// Host: which player built each guest-side board line (keyed by the owned-list text, `p ...`).
+#[derive(Debug, Clone, Default)]
+pub struct OwnerBook {
+    map: HashMap<String, u8>,
+}
+
+impl OwnerBook {
+    pub fn get(&self, line: &str) -> Option<u8> {
+        self.map.get(line).copied()
+    }
+
+    pub fn set(&mut self, line: &str, pid: u8) {
+        self.map.insert(line.to_string(), pid);
+    }
+
+    pub fn remove(&mut self, line: &str) -> Option<u8> {
+        self.map.remove(line)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    /// A player left: their builds stay on the board but nobody may edit them.
+    pub fn orphan_player(&mut self, pid: u8) -> usize {
+        let mut n = 0;
+        for v in self.map.values_mut() {
+            if *v == pid {
+                *v = ORPHAN;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Lines of `pid` (for logs and tests).
+    pub fn lines_of(&self, pid: u8) -> Vec<String> {
+        let mut v: Vec<String> = self.map.iter().filter(|(_, p)| **p == pid).map(|(l, _)| l.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Record an owned-list change caused by `actor`'s edits (`before` -> `after`).
+    /// A removed line of another player that is replaced by a similar new line (same kind, shared
+    /// numbers: a moved wall, a zone cut by someone else's zone) keeps its builder, so the payer
+    /// stays the owner. Every other new line belongs to `actor`. Returns the removed lines with
+    /// their previous owner (None = unknown).
+    pub fn apply_change(&mut self, before: &[String], after: &[String], actor: u8) -> Vec<(String, Option<u8>)> {
+        let removed: Vec<&String> = before.iter().filter(|l| !after.contains(l)).collect();
+        let added: Vec<&String> = after.iter().filter(|l| !before.contains(l)).collect();
+        let removed_out: Vec<(String, Option<u8>)> = removed.iter().map(|l| ((*l).clone(), self.get(l))).collect();
+        // Pair foreign removals with their most similar new line.
+        let mut taken = vec![false; added.len()];
+        let mut inherit: Vec<Option<u8>> = vec![None; added.len()];
+        for (line, owner) in &removed_out {
+            let Some(o) = owner else { continue };
+            if *o == actor {
+                continue;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for (i, a) in added.iter().enumerate() {
+                if taken[i] || line_kind(a) != line_kind(line) {
+                    continue;
+                }
+                let sim = similarity(line, a);
+                if sim > 0 && best.is_none_or(|(_, s)| sim > s) {
+                    best = Some((i, sim));
+                }
+            }
+            if let Some((i, _)) = best {
+                taken[i] = true;
+                inherit[i] = Some(*o);
+            }
+        }
+        for (line, _) in &removed_out {
+            self.map.remove(line);
+        }
+        for (i, a) in added.iter().enumerate() {
+            self.map.insert((*a).clone(), inherit[i].unwrap_or(actor));
+        }
+        // Drop entries for lines no longer in the owned list.
+        self.map.retain(|l, _| after.contains(l));
+        removed_out
+    }
+}
+
+/// Number of shared value tokens between two board lines (after the kind).
+fn similarity(a: &str, b: &str) -> usize {
+    let ta: Vec<&str> = a.split(" = ").nth(1).unwrap_or("").split_whitespace().collect();
+    let tb: Vec<&str> = b.split(" = ").nth(1).unwrap_or("").split_whitespace().collect();
+    // Ignore tiny tokens (counts, flags) so two zones are not paired by their trailing "1 1 1".
+    ta.iter().filter(|t| t.len() >= 4 && tb.contains(t)).count()
+}
+
+/// How a `g ` board line is shown to `recipient`: their own (`g`, editable) or not (`p`).
+fn guest_line_prefix(line_p: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> &'static str {
+    match owners.get(line_p) {
+        Some(o) if o == recipient => "g ",
+        Some(ORPHAN) => "p ",
+        Some(_) if shared => "g ",
+        Some(_) => "p ",
+        // Unknown builder (a restored save): editable only in shared mode.
+        None if shared => "g ",
+        None => "p ",
+    }
+}
+
+/// Rewrite the board lines of a host plan or start text for `recipient`: only the recipient's own
+/// guest lines stay `g ` (theirs to edit); other guests' lines become `p ` lines, which a guest
+/// treats as its partner's (vanilla's "not yours" guard protects them).
+fn rewrite_board_line(line: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> String {
+    if let Some(rest) = line.strip_prefix("g ") {
+        let key = format!("p {rest}");
+        format!("{}{rest}", guest_line_prefix(&key, recipient, owners, shared))
+    } else {
+        line.to_string()
+    }
+}
+
+const PER_GUEST_KEYS: [&str; 6] = ["refused", "gift", "rgift", "gtook", "reprice", "gmoney"];
+
+fn is_per_guest_line(line: &str) -> bool {
+    PER_GUEST_KEYS.iter().any(|k| value_of(line, k).is_some())
+}
+
+/// The host's Plan text rewritten for one guest: board ownership, then that guest's own
+/// `gmoney` (restore only), `refused`, `gift`, `rgift`, `gtook`, `reprice` in vanilla's order.
+pub fn rewrite_plan_text(text: &str, recipient: u8, owners: &OwnerBook, shared: bool, v: &RecipientVals) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut had_gmoney = None;
+    for line in text.lines() {
+        if let Some(g) = value_of(line, "gmoney") {
+            had_gmoney = Some(g.to_string());
+            continue;
+        }
+        if is_per_guest_line(line) {
+            continue;
+        }
+        out.push_str(&rewrite_board_line(line, recipient, owners, shared));
+        out.push('\n');
+    }
+    if let Some(g) = had_gmoney {
+        let val = v.restore_cash.map(money_to_text).unwrap_or(g);
+        out.push_str(&format!("gmoney = {val}\n"));
+    }
+    for r in &v.refused {
+        out.push_str(&format!("refused = {r}\n"));
+    }
+    if v.gift > 0.0 {
+        out.push_str(&format!("gift = {}\n", money_to_text(v.gift)));
+    }
+    if v.rgift > 0.0 {
+        out.push_str(&format!("rgift = {}\n", money_to_text(v.rgift)));
+    }
+    if v.gtook > 0.0 {
+        out.push_str(&format!("gtook = {}\n", money_to_text(v.gtook)));
+    }
+    if v.reprice != 0.0 {
+        out.push_str(&format!("reprice = {}\n", money_to_text(v.reprice)));
+    }
+    out
+}
+
+/// The battle-start text rewritten for one guest: board ownership as in the plan, that guest's own
+/// loadout as `gitem` (the loadout of the battle table, so lockstep charges match) and its own cash
+/// as `gmoney` (dropped when unknown, so the guest keeps its own cash).
+pub fn rewrite_start_text(
+    text: &str,
+    recipient: u8,
+    owners: &OwnerBook,
+    shared: bool,
+    loadout: Option<&[u8; crate::game::LOADOUT_BYTES]>,
+    cash: Option<f32>,
+) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.lines() {
+        if value_of(line, "gmoney").is_some() {
+            continue;
+        }
+        if let (Some(v), Some(l)) = (value_of(line, "gitem"), loadout) {
+            let mut it = v.split_whitespace();
+            if let (Some(id), Some(_)) = (it.next(), it.next())
+                && let Ok(id) = id.parse::<usize>()
+                && (id + 1) * 8 <= l.len()
+            {
+                let n = u64::from_le_bytes(l[id * 8..id * 8 + 8].try_into().unwrap());
+                out.push_str(&format!("gitem = {id} {n}\n"));
+                continue;
+            }
+        }
+        out.push_str(&rewrite_board_line(line, recipient, owners, shared));
+        out.push('\n');
+    }
+    if let Some(c) = cash {
+        out.push_str(&format!("gmoney = {}\n", money_to_text(c)));
+    }
+    out
+}
+
+/// The parts of a guest's edit the host needs before vanilla applies it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EditInfo {
+    pub money: Option<f32>,
+    pub owed: Option<f32>,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+pub fn parse_edit_text(text: &str) -> EditInfo {
+    let mut e = EditInfo::default();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(v) = value_of(line, "money") {
+            e.money = money_from_text(v);
+        } else if let Some(v) = value_of(line, "owed") {
+            e.owed = money_from_text(v);
+        } else if let Some(l) = line.strip_prefix("- ") {
+            e.removed.push(l.to_string());
+        } else if let Some(l) = line.strip_prefix("+ ") {
+            e.added.push(l.to_string());
+        }
+    }
+    e
+}
+
+/// Remove the `owed = ` line (the host must not credit itself for another guest's builds).
+pub fn strip_owed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if value_of(line, "owed").is_some() {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A money move between players decided while pre-processing one guest edit; applied only if the
+/// host accepts that edit (its seq is not refused).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transfer {
+    pub seq: u32,
+    /// Player charged back through `reprice` (None = nobody, e.g. an `owed` redirect).
+    pub charge: Option<(u8, f32)>,
+    /// Players credited through `gift`.
+    pub credit: Vec<(u8, f32)>,
+}
+
+/// Work out what one edit from `sender` moves between wallets.
+/// - `owed` from a cut of other guests' builds goes to those guests, not to the host.
+/// - In shared mode a sale of another guest's build refunds the builder: the seller's money rise
+///   (`money` minus the seller's last known cash) is charged back and given to the builders.
+///
+/// Returns the transfer and whether the `owed` line must be stripped before vanilla sees it.
+pub fn plan_transfer(
+    seq: u32,
+    sender: u8,
+    info: &EditInfo,
+    owners: &OwnerBook,
+    sender_cash: Option<f32>,
+    shared: bool,
+) -> (Option<Transfer>, bool) {
+    // Removed lines that another guest built (host lines are plain and never in the book).
+    let foreign: Vec<u8> = info
+        .removed
+        .iter()
+        .filter_map(|l| owners.get(l))
+        .filter(|&o| o != sender && o != ORPHAN)
+        .collect();
+    if foreign.is_empty() {
+        return (None, false);
+    }
+    let share = |total: f32| -> Vec<(u8, f32)> {
+        let mut out: Vec<(u8, f32)> = Vec::new();
+        let each = total / foreign.len() as f32;
+        for &o in &foreign {
+            match out.iter_mut().find(|(p, _)| *p == o) {
+                Some(e) => e.1 += each,
+                None => out.push((o, each)),
+            }
+        }
+        out
+    };
+    if let Some(owed) = info.owed.filter(|v| *v > 0.0) {
+        return (Some(Transfer { seq, charge: None, credit: share(owed) }), true);
+    }
+    if shared && info.added.is_empty() {
+        if let (Some(new), Some(old)) = (info.money, sender_cash) {
+            let refund = new - old;
+            if refund > 0.5 {
+                return (Some(Transfer { seq, charge: Some((sender, refund)), credit: share(refund) }), false);
+            }
+        }
+    }
+    (None, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ZA: &str = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11135.242 11452.659 1 1 1";
+    const ZB: &str = "p zone = 3 12000.125 9000.500 12100.750 9050.250 12050.000 9100.875 1 1 1";
+
+    fn book() -> OwnerBook {
+        let mut b = OwnerBook::default();
+        b.set(ZA, 1);
+        b.set(ZB, 2);
+        b
+    }
+
+    fn plan_text() -> String {
+        format!(
+            "money = 1153593344\nitem = 0 0\nwall = 1 2 3 4\ng {}\ng {}\nrefused = 4\ngift = {}\nreprice = {}\n",
+            &ZA[2..],
+            &ZB[2..],
+            money_to_text(20.0),
+            money_to_text(5.0)
+        )
+    }
+
+    #[test]
+    fn plan_msg_roundtrip() {
+        let m = PlanMsg {
+            kind: 0x0d,
+            a: 7,
+            b: 3,
+            key: b"Boston, MA#0".to_vec(),
+            flag: 1,
+            text: b"money = 10\ng wall = 1 2\n".to_vec(),
+        };
+        let enc = m.encode();
+        assert_eq!(PlanMsg::decode(&enc), Some(m.clone()));
+        let mut cut = enc.clone();
+        cut.pop();
+        assert!(PlanMsg::decode(&cut).is_none());
+    }
+
+    #[test]
+    fn start_msg_roundtrip() {
+        let s = StartMsg { head: [1, 2, 3, 4, 5, 6, 7, 8], text: b"money = 1\ngmoney = 2\n".to_vec() };
+        assert_eq!(StartMsg::decode(&s.encode()), Some(s));
+        assert!(StartMsg::decode(&[0x07, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn money_bits_match_the_game() {
+        // The 3P grant seen live: shown as $1,556 on screen.
+        assert_eq!(money_from_text("1153593344"), Some(1555.5));
+        assert_eq!(money_to_text(1555.5), "1153593344");
+    }
+
+    #[test]
+    fn plan_rewrite_gives_each_guest_only_its_own_lines() {
+        let b = book();
+        let va = RecipientVals { ack: 3, refused: vec![2], gift: 12.5, ..Default::default() };
+        let a = rewrite_plan_text(&plan_text(), 1, &b, false, &va);
+        assert!(a.contains(&format!("g {}\n", &ZA[2..])));
+        assert!(a.contains(&format!("{ZB}\n"))); // B's zone is not A's
+        assert!(a.contains("wall = 1 2 3 4\n"));
+        assert!(a.contains("refused = 2\n") && !a.contains("refused = 4"));
+        assert!(a.contains(&format!("gift = {}\n", money_to_text(12.5))));
+        assert!(!a.contains("reprice"));
+        let bb = rewrite_plan_text(&plan_text(), 2, &b, false, &RecipientVals::default());
+        assert!(bb.contains(&format!("g {}\n", &ZB[2..])) && bb.contains(&format!("{ZA}\n")));
+        assert!(!bb.contains("refused") && !bb.contains("gift"));
+    }
+
+    #[test]
+    fn shared_mode_shows_every_guest_line_as_own_but_not_orphans() {
+        let mut b = book();
+        b.orphan_player(2);
+        let t = rewrite_plan_text(&plan_text(), 1, &b, true, &RecipientVals::default());
+        assert!(t.contains(&format!("g {}\n", &ZA[2..])));
+        assert!(t.contains(&format!("{ZB}\n"))); // orphaned: nobody edits it
+        let mut b2 = book();
+        b2.set(ZB, 2);
+        let t2 = rewrite_plan_text(&plan_text(), 1, &b2, true, &RecipientVals::default());
+        assert!(t2.contains(&format!("g {}\n", &ZB[2..])));
+    }
+
+    #[test]
+    fn restored_gmoney_is_per_guest() {
+        let t = "money = 1\ngmoney = 99\n";
+        let v = RecipientVals { restore_cash: Some(300.0), ..Default::default() };
+        assert_eq!(rewrite_plan_text(t, 1, &OwnerBook::default(), false, &v), format!("money = 1\ngmoney = {}\n", money_to_text(300.0)));
+        assert_eq!(rewrite_plan_text(t, 1, &OwnerBook::default(), false, &RecipientVals::default()), "money = 1\ngmoney = 99\n");
+    }
+
+    #[test]
+    fn start_rewrite_uses_the_recipients_loadout_and_cash() {
+        let mut l = [0u8; crate::game::LOADOUT_BYTES];
+        l[8..16].copy_from_slice(&3u64.to_le_bytes()); // item 1 = 3
+        let t = format!("money = 5\ng {}\ng {}\ngitem = 0 7\ngitem = 1 1\ngmoney = 42\n", &ZA[2..], &ZB[2..]);
+        let out = rewrite_start_text(&t, 2, &book(), false, Some(&l), Some(1556.0));
+        assert!(out.contains("gitem = 0 0\ngitem = 1 3\n"));
+        assert!(out.ends_with(&format!("gmoney = {}\n", money_to_text(1556.0))));
+        assert!(!out.contains("gmoney = 42"));
+        assert!(out.contains(&format!("g {}\n", &ZB[2..])) && out.contains(&format!("{ZA}\n")));
+        let none = rewrite_start_text(&t, 2, &book(), false, None, None);
+        assert!(none.contains("gitem = 0 7") && !none.contains("gmoney"));
+    }
+
+    #[test]
+    fn owner_book_tracks_adds_removes_and_moves() {
+        let mut b = OwnerBook::default();
+        let w1 = "p wall = 100.5 200.5 300.5 400.5".to_string();
+        assert_eq!(b.apply_change(&[], std::slice::from_ref(&w1), 1), vec![]);
+        assert_eq!(b.get(&w1), Some(1));
+        // B moves A's wall (shared mode): the moved wall keeps A as its builder.
+        let w1m = "p wall = 100.5 200.5 310.25 420.75".to_string();
+        let gone = b.apply_change(std::slice::from_ref(&w1), std::slice::from_ref(&w1m), 2);
+        assert_eq!(gone, vec![(w1.clone(), Some(1))]);
+        assert_eq!(b.get(&w1m), Some(1));
+        assert_eq!(b.get(&w1), None);
+        // B's own new zone next to it is B's.
+        let z = ZB.to_string();
+        b.apply_change(std::slice::from_ref(&w1m), &[w1m.clone(), z.clone()], 2);
+        assert_eq!(b.get(&z), Some(2));
+        assert_eq!(b.lines_of(1), vec![w1m.clone()]);
+        assert_eq!(b.orphan_player(1), 1);
+        assert_eq!(b.get(&w1m), Some(ORPHAN));
+    }
+
+    #[test]
+    fn edit_parse_and_transfers() {
+        let b = book();
+        let text = format!("money = {}\nitem = 0 0\n- {ZA}\n", money_to_text(400.0));
+        let e = parse_edit_text(&text);
+        assert_eq!(e.money, Some(400.0));
+        assert_eq!(e.removed, vec![ZA.to_string()]);
+        // per_player: no owed, no transfer (vanilla's guard should not even allow it)
+        assert_eq!(plan_transfer(5, 2, &e, &b, Some(300.0), false), (None, false));
+        // shared: B sold A's zone for 100 -> B charged back 100, A credited 100
+        let (t, strip) = plan_transfer(5, 2, &e, &b, Some(300.0), true);
+        assert!(!strip);
+        assert_eq!(t, Some(Transfer { seq: 5, charge: Some((2, 100.0)), credit: vec![(1, 100.0)] }));
+        // own line: nothing moves
+        assert_eq!(plan_transfer(5, 1, &e, &b, Some(300.0), true), (None, false));
+        // owed for cutting another guest's zone goes to that guest
+        let cut = format!("money = 1\n- {ZA}\n+ p zone = 3 1 2 3 4 5 6 1 1 1\nowed = {}\n", money_to_text(30.0));
+        let e2 = parse_edit_text(&cut);
+        let (t2, strip2) = plan_transfer(6, 2, &e2, &b, None, false);
+        assert!(strip2);
+        assert_eq!(t2, Some(Transfer { seq: 6, charge: None, credit: vec![(1, 30.0)] }));
+        assert!(!strip_owed(&cut).contains("owed"));
+    }
+
+    #[test]
+    fn planner_slot_stage_reset_matches_vanilla() {
+        let mut s = PlannerSlot {
+            ack: 9,
+            gift: 5.0,
+            rgift: 5.0,
+            gtook: 5.0,
+            partner_gtook: 5.0,
+            cash_known: true,
+            reprice: 3.0,
+            ..Default::default()
+        };
+        s.add_refused(&[2, 2, 3]);
+        assert_eq!(s.refused, vec![2, 3]);
+        s.stage_reset();
+        assert_eq!((s.ack, s.cash_known, s.reprice, s.refused.len()), (9, false, 0.0, 0));
+        // The gift is not given twice after a retry.
+        assert_eq!((s.gift, s.rgift, s.gtook, s.partner_gtook), (0.0, 0.0, 0.0, 0.0));
+    }
+}

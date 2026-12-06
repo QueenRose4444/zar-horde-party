@@ -177,6 +177,23 @@ pub mod rva {
     pub const FN_CMD_LESS: usize = 0x4e4e80;
     /// `sub_140398670`: co-op planning/stage reset; clears both vanilla ready bytes (0x140398685).
     pub const FN_STAGE_RESET: usize = 0x398670;
+    /// `sub_1403a5930(force u8, ctx)`: this machine's planning tick: diffs the board, then the host
+    /// sends a Plan (and adds refunds of guest builds to gift/rgift, reprice), a guest sends an edit.
+    pub const FN_PLAN_LOCAL_TICK: usize = 0x3a5930;
+    /// `sub_140363e80(ctx)`: host battle start (checks, builds and sends START_BATTLE, runs it).
+    pub const FN_HOST_START: usize = 0x363e80;
+    /// `sub_14038ebe0(ctx)`: REFUND ALL; in co-op it then gives half the cash difference to the partner.
+    pub const FN_REFUND_ALL: usize = 0x38ebe0;
+    /// `sub_140328e40() -> u64`: hash of the rules/settings globals (contextless), compared with a
+    /// READY's `[1..9]` in case 2.
+    pub const FN_SETTINGS_HASH: usize = 0x328e40;
+    /// `sub_1401e7600(old f32, ctx)`: vanilla's money delta path: adds `calc_stage_money(now) - old`
+    /// to cash (and the stage totals) while planning.
+    pub const FN_MONEY_DELTA: usize = 0x1e7600;
+    /// `sub_140212680(ctx) -> f32`: the stage's starting cash. An inlined copy of
+    /// `calc_stage_money` that reads the share table (0.5 in co-op) itself, so the calc detour never
+    /// sees it; every stage start in co-op set the cash with vanilla's 0.5 split.
+    pub const FN_STAGE_CASH: usize = 0x212680;
 
     // Return addresses inside callers of swap_partner_stock & apply_battle_cmd
     pub const RET_BATTLE_START_SWAP_IN: usize = 0x36e7ef;
@@ -244,6 +261,46 @@ pub mod rva {
     pub const PARTNER_CHARGES: usize = 0x7343c8; // [f32; 39], PARTNER_STOCK + 0x98
     /// Host's single guest-loadout mirror (gitem source), filled from accepted guest edits.
     pub const GUEST_LOADOUT_MIRROR: usize = 0x734248; // [u8; 0x98]
+
+    // Planning sync (Track 2 report "How vanilla planning sync works").
+    /// Host: queued guest edits `[dynamic]{u32 seq, f32, string text}` (stride 0x18), appended by
+    /// `sub_14029efd0` from case 0xe, drained by the coop tick.
+    pub const EDIT_QUEUE: usize = 0x734128; // OdinDynArray<EditEntry>
+    /// Refused edit seqs (`[dynamic]u32`), written into every Plan as `refused = %d`.
+    pub const REFUSED_LIST: usize = 0x734150; // OdinDynArray<u32>
+    /// Guest-owned board lines (`[dynamic]string`): on the host every guest line, on a guest its own.
+    pub const OWNED_LINES: usize = 0x7341a8; // OdinDynArray<OdinSlice<u8>>
+    /// Host: guest cash mirror (f32) + "known" flag; `gmoney` source at battle start.
+    pub const GUEST_CASH_MIRROR: usize = 0x7342e0; // f32
+    pub const GUEST_CASH_KNOWN: usize = 0x7342e4; // u8
+    /// Cumulative refunds owed to the partner (`gift`), and how much of the partner's gift was taken.
+    pub const COOP_GIFT: usize = 0x7342f4; // f32
+    pub const COOP_GTOOK: usize = 0x7342f8; // f32
+    /// Partner's reported `gtook` (max), compared with `gift` at battle start.
+    pub const COOP_PARTNER_GTOOK: usize = 0x7342fc; // f32
+    pub const COOP_RGIFT: usize = 0x734308; // f32
+    pub const COOP_RGIFT_TOOK: usize = 0x73430c; // f32
+    /// Host: cumulative reprice charged to the guest; guest: reprice applied (`rtook`) + flag.
+    pub const COOP_REPRICE: usize = 0x73431c; // f32
+    pub const COOP_RTOOK: usize = 0x734320; // f32
+    pub const COOP_RTOOK_SET: usize = 0x734324; // u8
+    /// Host: the guest's acknowledged reprice (`rtook` from its edits); must equal `COOP_REPRICE` to start.
+    pub const COOP_REPRICE_ACK: usize = 0x734328; // f32
+    /// Set when the edit queue has entries to process (host) / a Plan arrived (guest).
+    pub const COOP_EDITS_PENDING: usize = 0x7345a8; // u8
+    /// Host: the partner's settings hash from its READY (`sub_140328e40` value).
+    pub const COOP_PEER_SETTINGS: usize = 0x7345e0; // u64
+    /// Host: resend the Plan at the end of the next coop tick (set by PLAN_WANT).
+    pub const COOP_RESEND_PLAN: usize = 0x7345aa; // u8
+    /// The once-per-stage `coop_share` check already ran.
+    pub const COOP_SHARE_DONE: usize = 0x73432c; // u8
+    /// Carried money was earned in co-op (set at stage clear); vanilla passes carry 0.5 only if 0.
+    pub const COOP_CARRY_FROM_COOP: usize = 0x6bea69; // u8
+    /// Constants: lowest cash a player may start a battle with, and the gift-taken tolerance.
+    pub const CONST_MIN_START_CASH: usize = 0x66c254; // f32
+    pub const CONST_GIFT_EPS: usize = 0x66c328; // f32
+    /// `calc_stage_money` grant argument table `[solo, co-op]` = [1.0, 0.5].
+    pub const CONST_SHARE_TABLE: usize = 0x66c298; // [f32; 2]
     pub const COOP_IS_STEAM: usize = 0x7345e8; // u8
     pub const COOP_LOBBY_ID: usize = 0x7345f0; // u64
 
@@ -271,6 +328,19 @@ pub mod rva {
     pub const PING_COUNT: usize = 0x6bea58; // i64
     pub const COL_COOP_HOST: usize = 0x71b018; // [f32; 4]
     pub const COL_COOP_GUEST: usize = 0x71b028; // [f32; 4]
+}
+
+/// Read an Odin `[dynamic]string` (e.g. `OWNED_LINES`) into owned Rust strings.
+pub unsafe fn read_string_list(rva: usize) -> Vec<String> {
+    let arr = unsafe { &*ptr_at::<OdinDynArray<OdinSlice<u8>>>(rva) };
+    if arr.data.is_null() || arr.len <= 0 || arr.len > 100_000 {
+        return Vec::new();
+    }
+    let items = unsafe { std::slice::from_raw_parts(arr.data, arr.len as usize) };
+    items
+        .iter()
+        .map(|s| String::from_utf8_lossy(unsafe { s.as_slice() }).into_owned())
+        .collect()
 }
 
 /// Prologue byte signatures for startup safety verification (fail-safe on game updates).
@@ -386,6 +456,60 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         name: "stage_reset",
         rva: rva::FN_STAGE_RESET,
         prologue: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x58],
+    },
+    // Per-player planning hooks (bytes read from the v0.45.1 exe on 2026-12-06).
+    HookSpec {
+        name: "coop_tick",
+        rva: rva::FN_COOP_TICK,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8,
+            0x08, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "plan_local_tick",
+        rva: rva::FN_PLAN_LOCAL_TICK,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8,
+            0x05, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "host_start",
+        rva: rva::FN_HOST_START,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x78,
+            0x01, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "coop_share_check",
+        rva: rva::FN_COOP_SHARE_CHECK,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8,
+            0x02, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "refund_all",
+        rva: rva::FN_REFUND_ALL,
+        prologue: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x01, 0x00, 0x00],
+    },
+    // Called, not hooked: checked so an update that moves them disables the mod.
+    HookSpec {
+        name: "stage_cash",
+        rva: rva::FN_STAGE_CASH,
+        prologue: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x89, 0xCE],
+    },
+    HookSpec {
+        name: "settings_hash",
+        rva: rva::FN_SETTINGS_HASH,
+        prologue: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0x68, 0x07, 0x00, 0x00, 0x48, 0xBF, 0xCD, 0x8C, 0x55, 0xED],
+    },
+    HookSpec {
+        name: "money_delta",
+        rva: rva::FN_MONEY_DELTA,
+        prologue: &[0x48, 0x83, 0xEC, 0x38, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48, 0x8B, 0x05, 0xE0, 0xB2, 0x53, 0x00],
     },
 ];
 

@@ -62,7 +62,8 @@ fn is_host() -> bool {
 /// This machine's canonical player id.
 #[inline]
 pub fn local_player_id(st: &ModState) -> u8 {
-    if is_host() { 0 } else { st.my_player_id.max(1) }
+    // AssignSlot ids are range-checked at decode; the clamp only keeps indexing safe regardless.
+    if is_host() { 0 } else { st.my_player_id.clamp(1, (MAX_SUPPORTED_PLAYERS - 1) as u8) }
 }
 
 /// FNV-1a, for short log digests and the extra-player hash fold.
@@ -93,7 +94,7 @@ unsafe extern "C" fn detour_lockstep_runnable() -> i64 {
 
     let st = state::lock();
     let my_id = local_player_id(&st);
-    let mut limit = match st.min_remote_sealed_tick() {
+    let mut limit = match st.min_remote_sealed_tick(local_player_id(&st)) {
         Some(m) if m < sealed_local => m,
         _ => sealed_local,
     };
@@ -191,7 +192,7 @@ unsafe extern "C" fn detour_lockstep_push_rem(
                 st.peers[idx].menu_paused = true;
             }
         }
-        st.min_remote_sealed_tick()
+        st.min_remote_sealed_tick(local_player_id(&st))
     };
 
     unsafe {
@@ -458,7 +459,7 @@ unsafe extern "C" fn detour_tick_cooldowns() {
 
     let (in_partner_tick, remotes, n) = {
         let st = state::lock();
-        let (r, n) = st.remote_members();
+        let (r, n) = st.remote_members(local_player_id(&st));
         (st.in_tick_cooldowns_swap && st.battle_active, r, n)
     };
 
@@ -563,7 +564,9 @@ unsafe extern "C" fn detour_lockstep_reset(ctx: *mut c_void) {
             )
         });
         st.reset_battle(starting);
-        let cleared = st.clear_ready_all();
+        // Vanilla clears its ready bytes in the battle start (0x14036de08), not at battle end or
+        // leave (the stage reset clears them too, see planning::detour_stage_reset).
+        let cleared = starting && st.clear_ready_all();
         if cleared && host {
             st.roster_dirty = true;
         }

@@ -6,6 +6,7 @@ pub mod hashbook;
 pub mod hooks;
 pub mod logger;
 pub mod paths;
+pub mod plan;
 pub mod protocol;
 pub mod proxy;
 pub mod state;

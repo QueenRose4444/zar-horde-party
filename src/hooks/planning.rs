@@ -16,10 +16,13 @@ use crate::state;
 type FnCalcStageMoney = unsafe extern "C" fn(f32, f32, *mut c_void) -> f32;
 type FnCoopHandleMsg = unsafe extern "C" fn(*const OdinSlice<u8>, *mut c_void);
 type FnStageReset = unsafe extern "C" fn(*mut c_void);
+type FnMoneyDelta = unsafe extern "C" fn(f32, *mut c_void);
+type FnStageCash = unsafe extern "C" fn(*mut c_void) -> f32;
 
 static ORIG_CALC_STAGE_MONEY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_COOP_HANDLE_MSG: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STAGE_RESET: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STAGE_CASH: AtomicUsize = AtomicUsize::new(0);
 
 /// Announce our current planning loadout (`0x98` bytes at `0x723510`). Guests send it right before
 /// every READY (see `transport::detour_link_send`), so the host's battle table always holds the
@@ -44,31 +47,136 @@ pub unsafe fn broadcast_local_loadout() {
     }
 }
 
+fn is_vanilla_half(x: f32) -> bool {
+    (x - 0.5).abs() < 0.01
+}
+
 /// Detour for `sub_1401cea90` (`calc_stage_money`).
 /// Replaces vanilla's hardcoded `0.5f` 2-player split with our configurable N-player formula!
 unsafe extern "C" fn detour_calc_stage_money(a0: f32, a1: f32, ctx: *mut c_void) -> f32 {
     let phase = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) };
     let (new_a0, new_a1) = if phase == 2 {
-        let st = state::lock();
+        let mut st = state::lock();
         let n = st.active_player_count();
-        let eff_a0 = if (a0 - 0.5).abs() < 0.01 {
-            st.session_config.per_player_grant_share(n)
-        } else {
-            a0
-        };
-        let eff_a1 = if (a1 - 0.5).abs() < 0.01 {
-            st.session_config.per_player_carry_share(n)
-        } else {
-            a1
-        };
-        (eff_a0, eff_a1)
+        let grant = st.session_config.per_player_grant_share(n);
+        let carry = st.session_config.per_player_carry_share(n);
+        st.last_coop_shares = Some((grant, carry));
+        (
+            if is_vanilla_half(a0) { grant } else { a0 },
+            if is_vanilla_half(a1) { carry } else { a1 },
+        )
+    } else if is_vanilla_half(a0) {
+        // Co-op just ended (phase is no longer 2): vanilla removes the old co-op share by calling
+        // calc(0.5) before granting calc(1.0). Remove the share that was actually granted (T2-10).
+        let mut st = state::lock();
+        match st.last_coop_shares.take() {
+            Some((grant, carry)) => {
+                mod_log!("Co-op ended: removing the granted share {grant:.3} (not vanilla's 0.5).");
+                (grant, if is_vanilla_half(a1) { carry } else { a1 })
+            }
+            None => (a0, a1),
+        }
     } else {
         (a0, a1)
     };
 
     let orig: FnCalcStageMoney =
         unsafe { std::mem::transmute(ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed)) };
-    unsafe { orig(new_a0, new_a1, ctx) }
+    let r = unsafe { orig(new_a0, new_a1, ctx) };
+    if crate::logger::verbose() {
+        static SEEN: std::sync::Mutex<Vec<(u8, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        let key = (phase, a0.to_bits(), a1.to_bits(), r.to_bits());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&key) {
+            seen.push(key);
+            mod_log!("DBG calc_stage_money(phase {phase}, {a0}, {a1}) -> ({new_a0}, {new_a1}) = {r}");
+        }
+    }
+    r
+}
+
+/// Detour for `sub_140212680` (the stage's starting cash, an inlined copy of `calc_stage_money` with
+/// the vanilla 0.5 co-op share). In co-op, swap vanilla's share for the mod's: the difference of
+/// two `calc_stage_money` calls cancels everything but the grant and carry terms.
+unsafe extern "C" fn detour_stage_cash(ctx: *mut c_void) -> f32 {
+    let orig: FnStageCash = unsafe { std::mem::transmute(ORIG_STAGE_CASH.load(Ordering::Relaxed)) };
+    let r = unsafe { orig(ctx) };
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 2 {
+        return r;
+    }
+    let (grant, carry, n) = {
+        let mut st = state::lock();
+        let n = st.active_player_count();
+        let g = st.session_config.per_player_grant_share(n);
+        let c = st.session_config.per_player_carry_share(n);
+        st.last_coop_shares = Some((g, c));
+        (g, c, n)
+    };
+    let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
+    let carry_solo = unsafe { *game::ptr_at::<u8>(rva::COOP_CARRY_FROM_COOP) } == 0;
+    let (a1_van, a1_mod) = if side == 0 && carry_solo { (0.5, carry) } else { (1.0, 1.0) };
+    let calc: FnCalcStageMoney = unsafe { std::mem::transmute(ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed)) };
+    let adj = unsafe { calc(grant, a1_mod, ctx) - calc(0.5, a1_van, ctx) };
+    let out = r + adj;
+    if crate::logger::verbose() {
+        mod_log!("Stage cash ({n} players): vanilla {r} -> {out} (grant share {grant:.3}, carry {a1_mod}).");
+    }
+    out
+}
+
+/// Every machine, every coop tick: when the player count changes during planning, rescale this
+/// player's stage money to the new count through vanilla's own delta path (`sub_1401e7600`, which
+/// also updates the stage totals), so the team total matches the formula (T2-09).
+pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
+    let in_battle = unsafe { *game::ptr_at::<u8>(rva::COOP_IN_BATTLE) } != 0;
+    let (n_now, prev, mode, cfg) = {
+        let st = state::lock();
+        (st.active_player_count(), st.money_n, st.session_config.money_rescale, st.session_config.clone())
+    };
+    let Some(n_old) = prev else {
+        state::lock().money_n = Some(n_now);
+        return;
+    };
+    if n_old == n_now || in_battle {
+        return;
+    }
+    if mode == crate::config::MoneyRescale::Recompute {
+        // The arguments vanilla's call sites pass in co-op (T2-14): grant 0.5, carry 0.5 only on the
+        // host when the carry was earned solo.
+        let side = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) };
+        let carry_solo = unsafe { *game::ptr_at::<u8>(rva::COOP_CARRY_FROM_COOP) } == 0;
+        let a1_old = if side == 0 && carry_solo { cfg.per_player_carry_share(n_old) } else { 1.0 };
+        let calc: FnCalcStageMoney =
+            unsafe { std::mem::transmute(ORIG_CALC_STAGE_MONEY.load(Ordering::Relaxed)) };
+        let old = unsafe { calc(cfg.per_player_grant_share(n_old), a1_old, ctx) };
+        let before = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        let delta: FnMoneyDelta = unsafe { std::mem::transmute(game::base() + rva::FN_MONEY_DELTA) };
+        unsafe { delta(old, ctx) };
+        let after = unsafe { *game::ptr_at::<f32>(rva::LOCAL_MONEY) };
+        mod_log!(
+            "Player count {n_old} -> {n_now} during planning: stage money rescaled ({:.3} -> {:.3} of the grant), cash {before} -> {after}.",
+            cfg.per_player_grant_share(n_old),
+            cfg.per_player_grant_share(n_now)
+        );
+    } else {
+        mod_log!("Player count {n_old} -> {n_now}: money_rescale = keep, cash unchanged.");
+    }
+    state::lock().money_n = Some(n_now);
+}
+
+/// Call vanilla's `coop_handle_msg` directly (used to feed held-back guest edits to case 0xe).
+pub unsafe fn call_orig_handle_msg(payload: &mut [u8], ctx: *mut c_void) {
+    let orig_addr = ORIG_COOP_HANDLE_MSG.load(Ordering::Acquire);
+    if orig_addr == 0 || payload.is_empty() {
+        return;
+    }
+    let slice = OdinSlice { data: payload.as_mut_ptr(), len: payload.len() as isize };
+    let orig: FnCoopHandleMsg = unsafe { std::mem::transmute(orig_addr) };
+    unsafe {
+        crate::hooks::ui::restore_hud_peer_name();
+        orig(&slice, ctx);
+        crate::hooks::ui::reapply_hud_peer_name();
+    }
 }
 
 /// Dispatch a vanilla message received from `sender_id` directly into `coop_handle_msg`.
@@ -83,6 +191,19 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
     {
         let mut st = state::lock();
         st.current_msg_sender = sender_id;
+    }
+
+    if crate::logger::verbose() && matches!(kind, vanilla_msg::PLAN | vanilla_msg::PLAN_EDIT) {
+        if let Some(m) = crate::plan::PlanMsg::decode(payload) {
+            mod_log!(
+                "{} #{} (ack {}, refused flag {}) from player {sender_id}: {}",
+                if kind == vanilla_msg::PLAN { "Plan" } else { "Edit" },
+                m.a,
+                m.b,
+                m.flag,
+                crate::plan::oneline(&m.text_str())
+            );
+        }
     }
 
     match kind {
@@ -105,23 +226,38 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
             if payload.len() >= 18 {
                 let ready_flag = payload[17] != 0;
                 if is_host {
+                    // T2-08: every guest's READY gets vanilla's settings check, not only the last
+                    // one. A mismatch goes to vanilla, which shows "settings differ" and un-readies.
+                    let theirs = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                    let settings_ok = !ready_flag || theirs == crate::hooks::plan_host::settings_hash();
                     let all_ready = {
                         let mut st = state::lock();
                         if (sender_id as usize) < MAX_SUPPORTED_PLAYERS {
-                            st.peers[sender_id as usize].ready = ready_flag;
+                            st.peers[sender_id as usize].ready = ready_flag && settings_ok;
+                            st.planners[sender_id as usize].settings_hash = Some(theirs);
                         }
                         st.all_guests_ready()
                     };
                     mod_log!(
-                        "Host received Ready={ready_flag} from player {sender_id} (all_guests_ready={all_ready})"
+                        "Host received Ready={ready_flag} from player {sender_id} (settings match={settings_ok}, all_guests_ready={all_ready})"
                     );
                     unsafe { transport::host_broadcast_roster() };
-                    if ready_flag && !all_ready {
+                    if ready_flag && settings_ok && !all_ready {
                         // Still waiting on other guests to press READY: do not trip vanilla's `peer_ready = 1` yet!
                         return;
                     }
                 }
             }
+        }
+
+        // Host: guest edits are held back and handed to vanilla one sender per coop tick, with that
+        // sender's planning values swapped in (plan_host).
+        vanilla_msg::PLAN_EDIT if is_host => {
+            crate::hooks::plan_host::queue_edit(sender_id, payload);
+            return;
+        }
+        vanilla_msg::PLAN_WANT if is_host => {
+            crate::hooks::plan_host::on_plan_want(sender_id);
         }
 
         vanilla_msg::SEAL => {
@@ -139,7 +275,10 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
                             p.them_at = them_at;
                         }
                     }
-                    (st.min_remote_sealed_tick(), st.min_remote_them_at())
+                    {
+                        let me = lockstep::local_player_id(&st);
+                        (st.min_remote_sealed_tick(me), st.min_remote_them_at(me))
+                    }
                 };
                 // Feed the minimum over all remote battle members into vanilla (it keeps a running max of
                 // both fields: 0x733ec8 sealed, 0x733ed0 remote tick for the catch-up speed sub_140427b80).
@@ -175,13 +314,6 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
 
         vanilla_msg::START_BATTLE => {
             mod_log!("Battle starting (START_BATTLE received).");
-        }
-
-        vanilla_msg::RETRY_OR_CONTINUE => {
-            let mut st = state::lock();
-            if st.clear_ready_all() && is_host {
-                st.roster_dirty = true;
-            }
         }
 
         vanilla_msg::CURSOR => {
@@ -259,18 +391,6 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
             }
         }
 
-        vanilla_msg::PLAN => {
-            // On Guest: if Host broadcast a Plan because *another* guest edited the board,
-            // keep our local ack aligned if our own edits were already acked so we don't roll back cleanly.
-            if !is_host && payload.len() >= 9 {
-                let local_edit = unsafe { *game::ptr_at::<i32>(rva::COOP_EDIT_SEQ) };
-                let pkt_ack = i32::from_le_bytes(payload[5..9].try_into().unwrap());
-                if pkt_ack > local_edit {
-                    payload[5..9].copy_from_slice(&local_edit.to_le_bytes());
-                }
-            }
-        }
-
         _ => {}
     }
 
@@ -299,7 +419,17 @@ unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
     let orig: FnStageReset = unsafe { std::mem::transmute(ORIG_STAGE_RESET.load(Ordering::Relaxed)) };
     unsafe { orig(ctx) };
     let is_host = unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) == 0 };
+    if is_host {
+        // Vanilla keeps the gift while the guest's took count goes to 0, so a retry would hand the
+        // same gift out again (see PlannerSlot::stage_reset); the resident guest's live copy too.
+        unsafe {
+            *game::ptr_at::<f32>(rva::COOP_GIFT) = 0.0;
+            *game::ptr_at::<f32>(rva::COOP_RGIFT) = 0.0;
+            *game::ptr_at::<f32>(rva::COOP_PARTNER_GTOOK) = 0.0;
+        }
+    }
     let mut st = state::lock();
+    st.stage_reset_planning();
     if st.clear_ready_all() {
         if is_host {
             st.roster_dirty = true;
@@ -344,5 +474,12 @@ pub unsafe fn install() -> Result<usize, String> {
     };
     ORIG_STAGE_RESET.store(orig_reset as usize, Ordering::SeqCst);
 
-    Ok(3)
+    let t_cash = unsafe { game::ptr_at::<c_void>(rva::FN_STAGE_CASH) };
+    let orig_cash = unsafe {
+        MinHook::create_hook(t_cash, detour_stage_cash as *mut c_void)
+            .map_err(|e| format!("stage_cash hook: {e:?}"))?
+    };
+    ORIG_STAGE_CASH.store(orig_cash as usize, Ordering::SeqCst);
+
+    Ok(4)
 }

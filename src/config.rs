@@ -23,6 +23,27 @@ pub enum OwnershipMode {
     Shared,
 }
 
+/// What happens to everyone's stage money when a player joins or leaves during planning (T2-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoneyRescale {
+    /// Every player's share is recomputed for the new player count through vanilla's own money
+    /// delta path, so the team total always matches the formula.
+    Recompute,
+    /// Players keep the share they started the stage with; a joiner gets the share for the new count.
+    Keep,
+}
+
+/// How much of the host's carried solo savings the host keeps when a co-op stage starts (T2-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarryShare {
+    /// Vanilla 2-player behaviour: the host keeps half.
+    VanillaHalf,
+    /// The host keeps 1/N.
+    OneOverN,
+    /// The host keeps all of it.
+    KeepAll,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
@@ -52,6 +73,8 @@ pub struct ModConfig {
     pub extra_player_bonus: f32,
     pub fixed_per_player_share: f32,
     pub money_multiplier: f32,
+    pub money_rescale: MoneyRescale,
+    pub carry_share: CarryShare,
     pub ownership_mode: OwnershipMode,
     pub debug_log: bool,
     pub allow_unknown_build: bool,
@@ -71,6 +94,8 @@ impl Default for ModConfig {
             extra_player_bonus: 0.50,
             fixed_per_player_share: 0.50,
             money_multiplier: 1.0,
+            money_rescale: MoneyRescale::Recompute,
+            carry_share: CarryShare::VanillaHalf,
             ownership_mode: OwnershipMode::PerPlayer,
             debug_log: true,
             allow_unknown_build: false,
@@ -100,8 +125,10 @@ pub const DEFAULT_CONFIG_INI: &str = r#"# Zombies Aren't Real -- More Players Co
 max_players = 4
 
 # Ownership mode during planning:
-#   per_player = each player owns their own walls/zones/units (like vanilla 2P)
-#   shared     = any player can edit or refund any placement
+#   per_player = each player owns their own walls/zones/units (like vanilla 2P): only the builder
+#                can move or sell them, and each player's money is their own
+#   shared     = guests can also move or sell each other's builds; a sale's refund always goes
+#                back to the player who paid for it (no money moves between wallets)
 ownership_mode = per_player
 
 [economy]
@@ -122,6 +149,18 @@ fixed_per_player_share = 0.50
 
 # Global multiplier applied on top of co-op stage money (1.0 = normal, 1.25 = +25% more)
 money_multiplier = 1.00
+
+# When a player joins or leaves during planning:
+#   recompute = everyone's stage money is rescaled to the new player count (the team total always
+#               matches the formula above; someone who already spent can go below zero)
+#   keep      = players keep what they started with; only the new player gets the new share
+money_rescale = recompute
+
+# Host's carried savings from solo play when a co-op stage starts:
+#   vanilla_half = the host keeps half (like vanilla 2-player)
+#   one_over_n   = the host keeps 1/N
+#   keep_all     = the host keeps all of it
+carry_share = vanilla_half
 
 [colors]
 # Player colors (R G B, 0-255) for cursors, pings, and Ownership View (Shift+V)
@@ -171,10 +210,14 @@ impl ModConfig {
         (base_share * self.money_multiplier.clamp(0.05, 10.0)).max(0.01)
     }
 
-    /// Carried unspent money split across N players (always divides carried savings evenly).
+    /// Share of the host's solo-earned carried money the host keeps in co-op (vanilla passes 0.5).
     pub fn per_player_carry_share(&self, player_count: usize) -> f32 {
         let n = player_count.clamp(1, MAX_SUPPORTED_PLAYERS) as f32;
-        1.0 / n
+        match self.carry_share {
+            CarryShare::VanillaHalf => 0.5,
+            CarryShare::OneOverN => 1.0 / n,
+            CarryShare::KeepAll => 1.0,
+        }
     }
 
     pub fn load_or_create(game_dir: &Path) -> Self {
@@ -240,6 +283,19 @@ impl ModConfig {
                         cfg.money_multiplier = f.clamp(0.05, 10.0);
                     }
                 }
+                ("economy", "money_rescale") => {
+                    cfg.money_rescale = match val.to_ascii_lowercase().as_str() {
+                        "keep" => MoneyRescale::Keep,
+                        _ => MoneyRescale::Recompute,
+                    };
+                }
+                ("economy", "carry_share") => {
+                    cfg.carry_share = match val.to_ascii_lowercase().as_str() {
+                        "one_over_n" | "1/n" => CarryShare::OneOverN,
+                        "keep_all" => CarryShare::KeepAll,
+                        _ => CarryShare::VanillaHalf,
+                    };
+                }
                 ("advanced", "allow_unknown_build") => {
                     cfg.allow_unknown_build = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
@@ -304,5 +360,26 @@ mod tests {
         assert_eq!(cfg.max_players, 6);
         assert_eq!(cfg.ownership_mode, OwnershipMode::Shared);
         assert!((cfg.per_player_grant_share(3) - 0.50).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rescale_and_carry_settings() {
+        let d = ModConfig::default();
+        assert_eq!(d.money_rescale, MoneyRescale::Recompute);
+        assert!((d.per_player_carry_share(3) - 0.5).abs() < 1e-6);
+        let c = ModConfig::parse("[economy]
+money_rescale = keep
+carry_share = one_over_n
+");
+        assert_eq!(c.money_rescale, MoneyRescale::Keep);
+        assert!((c.per_player_carry_share(4) - 0.25).abs() < 1e-6);
+        let k = ModConfig::parse("[economy]
+carry_share = keep_all
+");
+        assert!((k.per_player_carry_share(4) - 1.0).abs() < 1e-6);
+        // the shipped ini parses back to the defaults
+        let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
+        assert_eq!(shipped.money_rescale, MoneyRescale::Recompute);
+        assert_eq!(shipped.carry_share, CarryShare::VanillaHalf);
     }
 }

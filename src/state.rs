@@ -5,7 +5,19 @@ use std::time::SystemTime;
 use crate::config::{ModConfig, MAX_SUPPORTED_PLAYERS};
 use crate::game::{PlayerStockSnapshot, LOADOUT_BYTES};
 use crate::hashbook::HashBook;
+use crate::plan::{OwnerBook, PlannerSlot, Transfer};
 use crate::protocol::{BattleTable, RosterEntry};
+use std::collections::VecDeque;
+
+/// Host: the vanilla partner-slot values and owned list just before the host's own planning tick
+/// (`sub_1403a5930`); whatever that tick adds to gift/rgift/reprice is given to the right guest.
+#[derive(Debug, Clone)]
+pub struct HostTickSnap {
+    pub gift: f32,
+    pub rgift: f32,
+    pub reprice: f32,
+    pub owned: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PeerSlot {
@@ -147,6 +159,31 @@ pub struct ModState {
     /// paired with saved original `peer_name` Odin slice so `coop_leave` frees Odin's own memory cleanly.
     pub roster_display_buf: Vec<u8>,
     pub saved_vanilla_peer_name: Option<(usize, isize)>,
+
+    // ---- Per-player planning (host side, T2-02..T2-05, T2-11, T2-16) ----
+    /// Each guest's copy of vanilla's single "partner" planning slots.
+    pub planners: [PlannerSlot; MAX_SUPPORTED_PLAYERS],
+    /// Guest edits (PLAN_EDIT payloads) held back so vanilla processes one sender's batch per tick.
+    pub plan_edits: VecDeque<(u8, Vec<u8>)>,
+    /// Guest whose values are in vanilla's partner slots right now.
+    pub plan_resident: Option<u8>,
+    /// Guest whose batch vanilla is processing (inside the coop tick).
+    pub plan_processing: Option<u8>,
+    /// Money moves decided for the batch being processed (applied when the edit is accepted).
+    pub plan_transfers: Vec<Transfer>,
+    /// Who built each guest-side board line.
+    pub owners: OwnerBook,
+    /// Set while the host's own planning tick runs (see `HostTickSnap`).
+    pub host_tick_snap: Option<HostTickSnap>,
+
+    // ---- Money scaling across player-count changes (T2-09, T2-10), every machine ----
+    /// Player count the current stage money was granted for (None = take the next tick's count).
+    pub money_n: Option<usize>,
+    /// (grant share, carry share) of the last co-op money calculation. Kept across `reset_session`:
+    /// vanilla removes the old co-op share after leaving co-op (T2-10).
+    pub last_coop_shares: Option<(f32, f32)>,
+    /// Log-once flags.
+    pub logged_share_skip: bool,
 }
 
 impl ModState {
@@ -183,6 +220,16 @@ impl ModState {
             roster_dirty: false,
             roster_display_buf: Vec::new(),
             saved_vanilla_peer_name: None,
+            planners: std::array::from_fn(|_| PlannerSlot::default()),
+            plan_edits: VecDeque::new(),
+            plan_resident: None,
+            plan_processing: None,
+            plan_transfers: Vec::new(),
+            owners: OwnerBook::default(),
+            host_tick_snap: None,
+            money_n: None,
+            last_coop_shares: None,
+            logged_share_skip: false,
         }
     }
 
@@ -209,6 +256,55 @@ impl ModState {
         self.hash_book.clear();
         self.desync_reported = 0;
         self.roster_dirty = false;
+        self.reset_planning();
+        self.money_n = None;
+    }
+
+    /// Forget every guest's planning state (session end).
+    pub fn reset_planning(&mut self) {
+        for p in &mut self.planners {
+            *p = PlannerSlot::default();
+        }
+        self.plan_edits.clear();
+        self.plan_resident = None;
+        self.plan_processing = None;
+        self.plan_transfers.clear();
+        self.owners.clear();
+        self.host_tick_snap = None;
+        self.logged_share_skip = false;
+    }
+
+    /// Vanilla's stage reset (`sub_140398670`) cleared its partner slots and edit queue: do the same
+    /// for every guest's copy. Ownership is kept (a retry restores the same board) and pruned later.
+    pub fn stage_reset_planning(&mut self) {
+        for p in &mut self.planners {
+            p.stage_reset();
+        }
+        self.plan_edits.clear();
+        self.plan_transfers.clear();
+        self.money_n = None;
+        self.logged_share_skip = false;
+    }
+
+    /// A guest's planning state goes away with them: their queued edits are dropped and their builds
+    /// stay on the board as nobody's (`ORPHAN`).
+    pub fn forget_planner(&mut self, pid: u8) {
+        let idx = pid as usize;
+        if idx == 0 || idx >= MAX_SUPPORTED_PLAYERS {
+            return;
+        }
+        self.planners[idx] = PlannerSlot::default();
+        self.plan_edits.retain(|(s, _)| *s != pid);
+        self.owners.orphan_player(pid);
+        if self.plan_resident == Some(pid) {
+            // Its live values are discarded; the next guest made resident overwrites them.
+            self.plan_resident = None;
+        }
+    }
+
+    /// Active guests (not the host), in player-id order.
+    pub fn active_guests(&self) -> Vec<u8> {
+        self.peers[1..].iter().filter(|p| p.active).map(|p| p.player_id).collect()
     }
 
     /// Mirror of vanilla's lockstep reset (`sub_1400685e0`), run on every machine right after it.
@@ -266,12 +362,13 @@ impl ModState {
         self.peers.iter().filter(|p| p.battle_member).map(|p| p.player_id).collect()
     }
 
-    /// Battle members other than this machine's player that still run cooldown ticks and commands.
-    pub fn remote_members(&self) -> ([u8; MAX_SUPPORTED_PLAYERS], usize) {
+    /// Battle members other than this machine's player (`my_id` = `lockstep::local_player_id`) that
+    /// still run cooldown ticks and commands.
+    pub fn remote_members(&self, my_id: u8) -> ([u8; MAX_SUPPORTED_PLAYERS], usize) {
         let mut out = [0u8; MAX_SUPPORTED_PLAYERS];
         let mut n = 0;
         for p in &self.peers {
-            if p.battle_member && p.player_id != self.my_player_id {
+            if p.battle_member && p.player_id != my_id {
                 out[n] = p.player_id;
                 n += 1;
             }
@@ -292,6 +389,7 @@ impl ModState {
                 self.peers[i] = PeerSlot::empty(i as u8);
                 self.peers[i].active = true;
                 self.peers[i].steam_id = steam_id;
+                self.forget_planner(i as u8);
                 return Some((i as u8, true));
             }
         }
@@ -306,6 +404,7 @@ impl ModState {
                 self.peers[i] = PeerSlot::empty(i as u8);
                 self.peers[i].active = true;
                 self.peers[i].tcp_socket = sock;
+                self.forget_planner(i as u8);
                 return Some(i as u8);
             }
         }
@@ -322,6 +421,7 @@ impl ModState {
             return None;
         }
         let keep = in_battle && self.battle_active && self.peers[idx].battle_member;
+        self.forget_planner(pid);
         if !keep {
             self.peers[idx] = PeerSlot::empty(pid);
             return None;
@@ -363,19 +463,19 @@ impl ModState {
 
     /// Minimum `sealed_tick` across the remote battle members that still limit this machine.
     /// `None` = nobody limits it (every other member left and all their seals arrived).
-    pub fn min_remote_sealed_tick(&self) -> Option<i64> {
+    pub fn min_remote_sealed_tick(&self, my_id: u8) -> Option<i64> {
         self.peers
             .iter()
-            .filter(|p| p.battle_member && p.player_id != self.my_player_id && !p.finished_leaving())
+            .filter(|p| p.battle_member && p.player_id != my_id && !p.finished_leaving())
             .map(|p| p.sealed_tick)
             .min()
     }
 
     /// Slowest remote member's reported current tick (for vanilla's catch-up speed, `sub_140427b80`).
-    pub fn min_remote_them_at(&self) -> Option<i64> {
+    pub fn min_remote_them_at(&self, my_id: u8) -> Option<i64> {
         self.peers
             .iter()
-            .filter(|p| p.battle_member && p.player_id != self.my_player_id && p.left_final.is_none())
+            .filter(|p| p.battle_member && p.player_id != my_id && p.left_final.is_none())
             .map(|p| p.them_at)
             .min()
     }
@@ -432,7 +532,7 @@ mod tests {
         st.peers[2].sealed_tick = 30;
         st.peers[3].active = true; // joined mid-battle: spectator, ignored
         st.peers[3].sealed_tick = -1;
-        assert_eq!(st.min_remote_sealed_tick(), Some(30));
+        assert_eq!(st.min_remote_sealed_tick(st.my_player_id), Some(30));
     }
 
     #[test]
@@ -442,9 +542,9 @@ mod tests {
         st.peers[2].sealed_tick = 20;
         assert_eq!(st.mark_departed(2, Some(26), true), Some(26));
         assert!(!st.peers[2].active && st.peers[2].battle_member);
-        assert_eq!(st.min_remote_sealed_tick(), Some(20)); // still waiting for seals up to 26
+        assert_eq!(st.min_remote_sealed_tick(st.my_player_id), Some(20)); // still waiting for seals up to 26
         st.peers[2].sealed_tick = 26;
-        assert_eq!(st.min_remote_sealed_tick(), Some(50));
+        assert_eq!(st.min_remote_sealed_tick(st.my_player_id), Some(50));
         assert_eq!(st.alloc_tcp_guest(99), Some(3)); // the kept slot is not reused mid-battle
         st.reset_battle(false); // battle end
         assert!(!st.peers[2].battle_member && st.peers[2].left_final.is_none());
@@ -456,7 +556,7 @@ mod tests {
         let mut st = state(0, &[0, 1]);
         st.peers[1].sealed_tick = 12;
         st.mark_departed(1, Some(12), true);
-        assert_eq!(st.min_remote_sealed_tick(), None);
+        assert_eq!(st.min_remote_sealed_tick(st.my_player_id), None);
     }
 
     #[test]

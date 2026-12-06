@@ -12,7 +12,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use crate::config::MAX_SUPPORTED_PLAYERS;
 use crate::game::{self, rva, OdinSlice, LOADOUT_BYTES};
-use crate::hooks::{lockstep, planning, steam_lobby, ui};
+use crate::hooks::{lockstep, plan_host, planning, steam_lobby, ui};
 use crate::mod_log;
 use crate::protocol::{
     self, decode_player_left, decode_player_loadout, decode_roster, encode_player_left,
@@ -340,7 +340,7 @@ unsafe fn host_onboard_new_guest(pid: u8) {
             host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &r));
         }
         if let Some(p) = cached_plan {
-            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &p));
+            host_send_raw_to_peer(pid, &wrap_envelope(0, 0, &plan_host::plan_for_new_guest(&p, pid)));
         }
     }
 }
@@ -391,13 +391,6 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
         let hash = u64::from_le_bytes(payload[9..17].try_into().unwrap());
         lockstep::record_local_hash(tick, hash);
     }
-    // Retry / Continue starts a new round: nobody is ready for it yet (T2-07).
-    if msg_kind == vanilla_msg::RETRY_OR_CONTINUE {
-        let mut st = state::lock();
-        if st.clear_ready_all() && is_host {
-            st.roster_dirty = true;
-        }
-    }
 
     if is_host {
         // Cache key Host initialization messages for late-joining guests (Player 3, 4...).
@@ -425,7 +418,10 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
 
         let wrapped = wrap_envelope(0, 0, payload);
         if msg_kind == vanilla_msg::START_BATTLE {
-            unsafe { host_start_battle(&wrapped) };
+            unsafe { host_start_battle(payload) };
+        } else if msg_kind == vanilla_msg::PLAN {
+            // Every guest gets its own Plan: own lines, ack, refused list, gift, reprice (T2-02..05).
+            unsafe { plan_host::host_send_plan(payload, target_override) };
         } else if let Some(pid) = target_override {
             unsafe { host_send_raw_to_peer(pid, &wrapped) };
         } else {
@@ -451,7 +447,7 @@ unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_v
 /// loadout from its pre-READY announcement), keep it for the local start, and send table then
 /// START_BATTLE to each battle member only. Active guests who are not ready (joined after the others
 /// readied) sit this battle out as spectators on every machine (B3, B9).
-unsafe fn host_start_battle(start_wrapped: &[u8]) {
+unsafe fn host_start_battle(start_payload: &[u8]) {
     let (table, targets, spectators) = {
         let mut st = state::lock();
         st.battle_seq = st.battle_seq.wrapping_add(1);
@@ -475,13 +471,10 @@ unsafe fn host_start_battle(start_wrapped: &[u8]) {
             let l = if p.loadout_known {
                 p.loadout
             } else {
-                // A guest that never announced a loadout (older mod): vanilla's own guest mirror.
-                mod_log!("WARN: no loadout announced by player {}; using the host's guest-loadout mirror.", p.player_id);
-                let mut m = [0u8; LOADOUT_BYTES];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(game::ptr_at::<u8>(rva::GUEST_LOADOUT_MIRROR), m.as_mut_ptr(), LOADOUT_BYTES);
-                }
-                m
+                // A guest that never announced a loadout (older mod): its own loadout mirror from
+                // its plan edits (vanilla's single mirror holds only one guest's).
+                mod_log!("WARN: no loadout announced by player {}; using its loadout from its plan edits.", p.player_id);
+                st.planners[p.player_id as usize].loadout
             };
             entries.push((p.player_id, l));
             targets.push(p.player_id);
@@ -498,9 +491,11 @@ unsafe fn host_start_battle(start_wrapped: &[u8]) {
     );
     let table_pkt = wrap_envelope(0, 0, &table.encode());
     for pid in targets {
+        // Each member's START carries its own cash and loadout, not the last editor's (T2-04).
+        let start = wrap_envelope(0, 0, &plan_host::start_for(start_payload, pid, &table));
         unsafe {
             host_send_raw_to_peer(pid, &table_pkt);
-            host_send_raw_to_peer(pid, start_wrapped);
+            host_send_raw_to_peer(pid, &start);
         }
     }
 }
@@ -712,6 +707,10 @@ unsafe fn process_incoming_packet(
     // Handle mod-only control messages (0x80+).
     if kind >= 0x80 {
         match kind {
+            // Only the host assigns slots: a guest must never change the host's id.
+            mod_msg::ASSIGN_SLOT if is_host => {
+                mod_log!("WARN: AssignSlot from player {sender_id} ignored on the host.");
+            }
             mod_msg::ASSIGN_SLOT => {
                 if let Some(msg) = AssignSlotMsg::decode(&payload) {
                     mod_log!(
@@ -731,6 +730,7 @@ unsafe fn process_incoming_packet(
                     st.session_config.fixed_per_player_share = msg.fixed_per_player_share;
                     st.session_config.money_multiplier = msg.money_multiplier;
                     st.session_config.ownership_mode = msg.ownership_mode;
+                    st.session_config.money_rescale = msg.money_rescale;
                     st.peers[0].active = true;
                     if (msg.your_player_id as usize) < MAX_SUPPORTED_PLAYERS {
                         st.peers[msg.your_player_id as usize].active = true;
@@ -854,6 +854,11 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
                 let new_cfg = crate::config::ModConfig::parse(&txt);
                 st.local_config = new_cfg.clone();
                 if is_host {
+                    if st.session_config.ownership_mode != new_cfg.ownership_mode {
+                        // Each guest's Plan shows other guests' builds as its own (shared) or not:
+                        // send a fresh Plan so the new mode takes effect during this planning.
+                        unsafe { *game::ptr_at::<u8>(rva::COOP_RESEND_PLAN) = 1 };
+                    }
                     st.session_config = new_cfg.clone();
                 }
                 new_cfg

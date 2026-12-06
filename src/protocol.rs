@@ -1,7 +1,7 @@
 //! Pure-Rust wire protocol framing, mod control messages, and multi-player lockstep math.
 //! Fully unit-tested with `cargo test`.
 
-use crate::config::{ModConfig, MoneyMode, OwnershipMode};
+use crate::config::{ModConfig, MoneyMode, MoneyRescale, OwnershipMode};
 
 /// Magic 2-byte prefix for mod-framed packets: `'Z', 'M'` (0x5A, 0x4D).
 /// Vanilla Zombies Aren't Real packets always begin with Msg_Kind `0x01..=0x19`,
@@ -88,6 +88,8 @@ pub struct AssignSlotMsg {
     pub fixed_per_player_share: f32,
     pub money_multiplier: f32,
     pub ownership_mode: OwnershipMode,
+    /// Byte 18 (added in 0.1.2; older hosts omit it: recompute).
+    pub money_rescale: MoneyRescale,
 }
 
 impl AssignSlotMsg {
@@ -101,6 +103,7 @@ impl AssignSlotMsg {
             fixed_per_player_share: cfg.fixed_per_player_share,
             money_multiplier: cfg.money_multiplier,
             ownership_mode: cfg.ownership_mode,
+            money_rescale: cfg.money_rescale,
         }
     }
 
@@ -122,11 +125,19 @@ impl AssignSlotMsg {
         out.extend_from_slice(&self.extra_player_bonus.to_le_bytes());
         out.extend_from_slice(&self.fixed_per_player_share.to_le_bytes());
         out.extend_from_slice(&self.money_multiplier.to_le_bytes());
+        out.push(match self.money_rescale {
+            MoneyRescale::Recompute => 0,
+            MoneyRescale::Keep => 1,
+        });
         out
     }
 
+    /// `None` also for a player id outside `1..MAX_SUPPORTED_PLAYERS` (only guests get one).
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < 18 || data[0] != mod_msg::ASSIGN_SLOT {
+            return None;
+        }
+        if data[2] == 0 || data[2] as usize >= crate::config::MAX_SUPPORTED_PLAYERS {
             return None;
         }
         let money_mode = match data[4] {
@@ -141,6 +152,10 @@ impl AssignSlotMsg {
         let extra_player_bonus = f32::from_le_bytes(data[6..10].try_into().ok()?);
         let fixed_per_player_share = f32::from_le_bytes(data[10..14].try_into().ok()?);
         let money_multiplier = f32::from_le_bytes(data[14..18].try_into().ok()?);
+        let money_rescale = match data.get(18) {
+            Some(1) => MoneyRescale::Keep,
+            _ => MoneyRescale::Recompute,
+        };
         Some(Self {
             proto_version: data[1],
             your_player_id: data[2],
@@ -150,6 +165,7 @@ impl AssignSlotMsg {
             fixed_per_player_share,
             money_multiplier,
             ownership_mode,
+            money_rescale,
         })
     }
 }
@@ -370,6 +386,18 @@ mod tests {
         let enc = msg.encode();
         let dec = AssignSlotMsg::decode(&enc).expect("decode assign_slot");
         assert_eq!(dec, msg);
+        // An older host's 18-byte AssignSlot still decodes (recompute).
+        let old = AssignSlotMsg::decode(&enc[..18]).expect("decode legacy");
+        assert_eq!(old.money_rescale, MoneyRescale::Recompute);
+        // Player ids outside 1..8 are refused (they index the slot table).
+        let mut bad = enc.clone();
+        bad[2] = 8;
+        assert!(AssignSlotMsg::decode(&bad).is_none());
+        bad[2] = 0;
+        assert!(AssignSlotMsg::decode(&bad).is_none());
+        let keep = ModConfig { money_rescale: MoneyRescale::Keep, ..ModConfig::default() };
+        let k = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &keep).encode()).unwrap();
+        assert_eq!(k.money_rescale, MoneyRescale::Keep);
     }
 
     #[test]

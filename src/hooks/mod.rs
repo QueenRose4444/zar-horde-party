@@ -1,4 +1,5 @@
 pub mod lockstep;
+pub mod plan_host;
 pub mod planning;
 pub mod steam_lobby;
 pub mod transport;
@@ -11,6 +12,7 @@ pub unsafe fn install_all() -> Result<usize, String> {
     total += unsafe { steam_lobby::install()? };
     total += unsafe { planning::install()? };
     total += unsafe { lockstep::install()? };
+    total += unsafe { plan_host::install()? };
     total += unsafe { transport::install()? };
 
     // Phase B: atomically enable all hooks at once.

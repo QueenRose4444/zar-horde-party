@@ -22,6 +22,14 @@ pub fn init(game_dir: &Path, enabled: bool) {
     });
 }
 
+/// Whether the debug log is on (for logging whole plan texts, which is chatty).
+pub fn verbose() -> bool {
+    LOG_FILE
+        .get()
+        .and_then(|l| l.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false)
+}
+
 pub fn log_line(msg: &str) {
     let Some(lock) = LOG_FILE.get() else {
         return;
