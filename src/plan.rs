@@ -194,11 +194,32 @@ pub struct PlannerSlot {
     /// a stage reset: the guest's money stays in that count (review finding 2).
     pub money_n: Option<usize>,
     /// B-DUP: this guest's exact copies the host refused (`RefusedCopy`), remembered until the
-    /// guest must have seen a Plan that refuses them. Cleared by a stage reset and when it leaves.
+    /// guest has applied a Plan that refuses them (its PLAN_APPLIED, `plan_applied`). Cleared by a
+    /// stage reset and when it leaves (a new slot).
     pub dup_refused: Vec<RefusedCopy>,
     /// The highest PLAN_EDIT seq the host has received from this guest (`queue_edit`).
     pub last_edit_seq: u32,
+    /// The highest PLAN_EDIT seq of this guest the host has judged (`preprocess_batch`).
+    pub judged_seq: u32,
+    /// This guest has sent PLAN_APPLIED (it runs a mod that does): its refused copies are
+    /// forgotten on its reports only, never by `DUP_REFUSED_FALLBACK_MS`. Kept across a stage reset.
+    pub reports_applied: bool,
+    /// Plans sent to this guest since it joined (`plan_sent`). The guest counts the Plans its
+    /// vanilla takes the same way; PLAN_APPLIED names one by this number. Not the Plan's version:
+    /// vanilla sends a Plan again with the same version (the resend at 0x14039c4f0, a batch it was
+    /// fed nothing of, such as one whose only edit B-DUP refused). Kept across a stage reset, as
+    /// the guest's count is.
+    pub plans_sent: u32,
 }
+
+/// B-DUP fallback: a refused copy (`RefusedCopy`) of a guest that has never sent PLAN_APPLIED is
+/// forgotten this long after its last refusal (`PlannerSlot::forget_stale_dup`). Every guest of a
+/// modded game runs a mod that reports each Plan it applies, so this is only for a guest on an
+/// older mod version with the same protocol (the handshake checks the protocol, not the mod
+/// version). A refusing Plan reaches a guest within a round trip; 10 s is far past that while
+/// still short enough that a later legitimate edit of the line (an owed cut, a snap, a zone refund
+/// taking a partner's gate) is not refused for long.
+pub const DUP_REFUSED_FALLBACK_MS: u64 = 10_000;
 
 impl Default for PlannerSlot {
     fn default() -> Self {
@@ -225,6 +246,9 @@ impl Default for PlannerSlot {
             money_n: None,
             dup_refused: Vec::new(),
             last_edit_seq: 0,
+            judged_seq: 0,
+            reports_applied: false,
+            plans_sent: 0,
         }
     }
 }
@@ -252,9 +276,11 @@ impl PlannerSlot {
         self.sale_base = None;
         self.seen_gtook = 0.0;
         self.seen_rtook = 0.0;
-        // Every board is sent again after a reset: no guest still sees a refused copy.
+        // Every board is sent again after a reset and vanilla's edit seqs start again (the guest's
+        // 0x14073411c is zeroed there too): no guest still sees a refused copy.
         self.dup_refused.clear();
         self.last_edit_seq = 0;
+        self.judged_seq = 0;
     }
 
     /// The host received PLAN_EDIT `seq` from this guest.
@@ -262,18 +288,74 @@ impl PlannerSlot {
         self.last_edit_seq = self.last_edit_seq.max(seq);
     }
 
-    /// The host sent this guest a Plan with `ack`. Vanilla's guest applies a Plan once its own edit
-    /// seq is at most the Plan's ack, and it never tells the host which Plan it applied (its
-    /// PLAN_EDIT `b` is 0). A Plan that acks every edit the host has received from the guest is the
-    /// one the guest applies, unless an edit of its own was already on the way: the refused copies
-    /// not yet tied to a Plan are tied to this one (`RefusedCopy::guards`).
-    pub fn plan_sent(&mut self, ack: u32) {
-        if ack < self.last_edit_seq {
-            return;
+    /// After one of this guest's batches: `memory` = its refused copies as the batch left them
+    /// (`DupGuard::into_memory`), `judged` = the highest edit seq of the batch. A copy refused in
+    /// the batch (`at_ms` 0) is stamped `now_ms`.
+    pub fn remember_dup(&mut self, memory: Vec<RefusedCopy>, judged: Option<u32>, now_ms: u64) {
+        self.dup_refused = memory;
+        for r in self.dup_refused.iter_mut().filter(|r| r.at_ms == 0) {
+            r.at_ms = now_ms.max(1);
         }
-        for r in self.dup_refused.iter_mut().filter(|r| r.plan_ack.is_none() && ack >= r.seq) {
-            r.plan_ack = Some(ack);
+        if let Some(j) = judged {
+            self.judged_seq = self.judged_seq.max(j);
         }
+        self.prune_dup();
+    }
+
+    /// The host sent this guest a Plan (`host_send_plan`, `plan_for_new_guest`); returns its
+    /// number (`plans_sent`). It is built from the host's board after every refusal so far, so it
+    /// shows none of the refused copies: those not tied to a Plan yet are tied to this one.
+    pub fn plan_sent(&mut self) -> u32 {
+        self.plans_sent = self.plans_sent.wrapping_add(1);
+        let no = self.plans_sent;
+        for r in self.dup_refused.iter_mut().filter(|r| r.plan_no.is_none()) {
+            r.plan_no = Some(no);
+        }
+        no
+    }
+
+    /// The guest's PLAN_APPLIED: vanilla applied its Plan number `plan_no` (`plans_sent`) when its
+    /// own edit seq was `edit_seq`. Every copy tied to that Plan or an earlier one is off its board
+    /// from then on: its edits after `edit_seq` were made without it (`RefusedCopy::until_seq`).
+    /// Returns how many refused copies were forgotten.
+    pub fn plan_applied(&mut self, plan_no: u32, edit_seq: u32) -> usize {
+        self.reports_applied = true;
+        for r in self.dup_refused.iter_mut().filter(|r| r.plan_no.is_some_and(|n| n <= plan_no)) {
+            r.until_seq = Some(r.until_seq.map_or(edit_seq, |u| u.min(edit_seq)));
+        }
+        self.prune_dup()
+    }
+
+    /// The guest asked for the whole plan (PLAN_WANT). Vanilla's guest sends it instead of its
+    /// edits while 0x140734578 is clear (`sub_1403a5930`: the check at 0x1403a5975, kind 0xf at
+    /// 0x1403a59d5), and the coop tick then applies the next Plan as it comes, whatever its ack
+    /// (0x14039941e): every edit it sends after the one the host has last received is made on
+    /// that Plan's board.
+    pub fn plan_wanted(&mut self) -> usize {
+        let seq = self.last_edit_seq;
+        for r in &mut self.dup_refused {
+            r.until_seq = Some(r.until_seq.map_or(seq, |u| u.min(seq)));
+        }
+        self.prune_dup()
+    }
+
+    /// Forget the refused copies whose window has closed: every edit up to `until_seq` has been
+    /// judged. Returns how many were forgotten.
+    fn prune_dup(&mut self) -> usize {
+        let (n, judged) = (self.dup_refused.len(), self.judged_seq);
+        self.dup_refused.retain(|r| !r.until_seq.is_some_and(|u| u <= judged));
+        n - self.dup_refused.len()
+    }
+
+    /// Fallback for a guest that has never sent PLAN_APPLIED: forget refused copies older than
+    /// `DUP_REFUSED_FALLBACK_MS`. Returns how many were forgotten.
+    pub fn forget_stale_dup(&mut self, now_ms: u64) -> usize {
+        if self.reports_applied || self.dup_refused.is_empty() {
+            return 0;
+        }
+        let n = self.dup_refused.len();
+        self.dup_refused.retain(|r| now_ms.saturating_sub(r.at_ms) < DUP_REFUSED_FALLBACK_MS);
+        n - self.dup_refused.len()
     }
 
     pub fn add_refused(&mut self, seqs: &[u32]) {
@@ -1218,7 +1300,8 @@ impl OwnerBook {
         }
         for (_, new, o) in &out.parked_updated {
             self.add(new, *o);
-            if !owned_after.contains(new) {
+            // Copies counted, as for the kept entries above (Gemini review of cce1899, nit).
+            if count_of(owned_after, new) < self.count(new) {
                 self.board_tracked.insert(new.clone());
             }
         }
@@ -1266,8 +1349,16 @@ pub enum DupRefusal {
 /// host would take another player's. While remembered, a removal of `line` by that guest beyond
 /// the copies it holds is refused (`DupRefusal::RemovesRefused`). Nothing else is: vanilla's own
 /// removals of another player's lines with no `owed` (a guest refunding its zone takes a partner's
-/// `p gate` or `p pick` on it, `sub_1403c48a0`) pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `p gate` or `p pick` on it, `sub_1403c48a0`) pass, and so does any removal in an edit with
+/// `owed` (`DupGuard::check`).
+///
+/// The window is exact: the first Plan sent to the guest after the refusal (`plan_no`,
+/// `PlannerSlot::plan_sent`) shows the board without the copy. The guest's mod reports each Plan
+/// vanilla applies and its own edit seq then (PLAN_APPLIED, `PlannerSlot::plan_applied`): its
+/// edits after that seq (`until_seq`) were made on a board without the copy, and once the host
+/// has judged every edit up to it the copy is forgotten. A guest that never reports falls back to
+/// `DUP_REFUSED_FALLBACK_MS`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RefusedCopy {
     /// Canonical `p ...` line.
     pub line: String,
@@ -1275,17 +1366,26 @@ pub struct RefusedCopy {
     pub copies: usize,
     /// The seq of the last edit refused for this line.
     pub seq: u32,
-    /// The ack of the first Plan sent after that refusal that acked every edit the host had
-    /// received from the guest (`PlannerSlot::plan_sent`); None while there was none.
-    pub plan_ack: Option<u32>,
+    /// Host time (`transport::now_ms`) of the last refusal; 0 until the batch is over
+    /// (`PlannerSlot::remember_dup` stamps it). For `DUP_REFUSED_FALLBACK_MS`.
+    pub at_ms: u64,
+    /// The number (`PlannerSlot::plans_sent`) of the first Plan sent to the guest after the last
+    /// refusal; None while there was none.
+    pub plan_no: Option<u32>,
+    /// The guest's edit seq when it applied that Plan or a later one (PLAN_APPLIED); None while it
+    /// has not said so.
+    pub until_seq: Option<u32>,
 }
 
 impl RefusedCopy {
+    /// A copy just refused in edit `seq`.
+    pub fn new(line: &str, copies: usize, seq: u32) -> Self {
+        Self { line: line.to_string(), copies, seq, ..Self::default() }
+    }
+
     /// Whether the guest's edit `seq` may still have been made on a board that shows the copy.
-    /// The first edit after the Plan (`plan_ack + 1`) still counts: it may have left before the
-    /// Plan arrived, and then the guest did not apply that Plan.
     pub fn guards(&self, seq: u32) -> bool {
-        self.plan_ack.is_none_or(|a| seq <= a.saturating_add(1))
+        self.until_seq.is_none_or(|u| seq <= u)
     }
 }
 
@@ -1366,11 +1466,16 @@ impl<'a> DupGuard<'a> {
     /// A removal is judged only for a line whose copy by the sender was refused (`RefusedCopy`):
     /// every build of the stage is a `p ` line in an edit, whoever built it, and vanilla sends
     /// removals of other players' lines itself (cuts with `owed`, snap rewrites, and with no
-    /// `owed` the gates and picks of a refunded zone).
+    /// `owed` the gates and picks of a refunded zone). An edit with `owed` is not judged for its
+    /// removals at all (Gemini review of 0ab1699, finding 2b): `owed` is what the sender's own
+    /// vanilla charged it for cutting lines its board shows as another player's, and the refused
+    /// copy is on its board as its own (`g `), for which vanilla never counts `owed`; a sale never
+    /// carries `owed`. So `owed` says the removal is a paid cut of a partner's line.
     pub fn check(&mut self, sender: u8, info: &EditInfo) -> Option<DupRefusal> {
         let removed: Vec<String> = info.removed.iter().map(|r| canonical_p_line(r)).collect();
         let mut seen: HashSet<&str> = HashSet::new();
-        for key in &removed {
+        let paid_cut = info.owed.is_some_and(|v| v > 0.0);
+        for key in removed.iter().filter(|_| !paid_cut) {
             if !seen.insert(key.as_str()) || !self.refused.iter().any(|r| r.line == *key) {
                 continue;
             }
@@ -1378,31 +1483,51 @@ impl<'a> DupGuard<'a> {
                 return Some(DupRefusal::RemovesRefused { line: key.clone() });
             }
         }
+        self.copied_lines(sender, info).into_iter().next().map(|(line, owner)| DupRefusal::Copies { line, owner })
+    }
+
+    /// Every distinct board line `info` from `sender` adds that is an exact copy of a line someone
+    /// else holds (after the edit's own removals), with that copy's builder, in the edit's order.
+    fn copied_lines(&mut self, sender: u8, info: &EditInfo) -> Vec<(String, Option<u8>)> {
+        let mut out: Vec<(String, Option<u8>)> = Vec::new();
         for a in info.added.iter().filter(|a| crate::players::is_board_line(a)) {
             let key = canonical_p_line(a);
+            if out.iter().any(|(l, _)| *l == key) {
+                continue;
+            }
             let mut v = self.copies_of(&key).clone();
             for _ in info.removed.iter().filter(|r| canonical_p_line(r) == key) {
                 Self::take_one(&mut v, sender);
             }
             if let Some(o) = v.iter().find(|o| **o != Some(sender)) {
-                return Some(DupRefusal::Copies { line: key, owner: *o });
+                out.push((key, *o));
             }
         }
-        None
+        out
     }
 
-    /// The host refused edit `seq` (`info`) for `why`: a copy is remembered (`RefusedCopy`), so a
-    /// later removal of that line, in this batch or a later one, is judged by `check`.
-    pub fn refuse(&mut self, why: &DupRefusal, seq: u32, info: &EditInfo) {
+    /// The host refused edit `seq` (`info`, from `sender`) for `why`: every copy it adds is
+    /// remembered (`RefusedCopy`; all of them, not only the one `why` names: Gemini review of
+    /// 0ab1699, nit), so a later removal of such a line, in this batch or a later one, is judged by
+    /// `check`. A copy refused again starts a new window.
+    pub fn refuse(&mut self, why: &DupRefusal, sender: u8, seq: u32, info: &EditInfo) {
         let DupRefusal::Copies { line, .. } = why else { return };
-        let n = info.added.iter().filter(|a| canonical_p_line(a) == *line).count().max(1);
-        match self.refused.iter_mut().find(|r| r.line == *line) {
-            Some(r) => {
-                r.copies += n;
-                r.seq = r.seq.max(seq);
-                r.plan_ack = None;
+        let mut lines: Vec<String> = self.copied_lines(sender, info).into_iter().map(|(l, _)| l).collect();
+        if !lines.contains(line) {
+            lines.insert(0, line.clone());
+        }
+        for line in lines {
+            let n = info.added.iter().filter(|a| canonical_p_line(a) == line).count().max(1);
+            match self.refused.iter_mut().find(|r| r.line == line) {
+                Some(r) => {
+                    r.copies += n;
+                    r.seq = r.seq.max(seq);
+                    r.at_ms = 0;
+                    r.plan_no = None;
+                    r.until_seq = None;
+                }
+                None => self.refused.push(RefusedCopy::new(&line, n, seq)),
             }
-            None => self.refused.push(RefusedCopy { line: line.clone(), copies: n, seq, plan_ack: None }),
         }
     }
 
@@ -4663,11 +4788,11 @@ mod tests {
         let mut g = DupGuard::new(&board, &owned, &b);
         let add = edit_info(&format!("+ {L8}\n"));
         let why = g.check(2, &add).unwrap();
-        g.refuse(&why, 5, &add);
+        g.refuse(&why, 2, 5, &add);
         assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesRefused { line: L8.to_string() }));
         assert_eq!(
             g.into_memory(),
-            vec![RefusedCopy { line: L8.to_string(), copies: 1, seq: 5, plan_ack: None }],
+            vec![RefusedCopy::new(L8, 1, 5)],
             "remembered past the batch"
         );
         // Two copies of its own in one batch are fine.
@@ -4684,7 +4809,7 @@ mod tests {
     }
 
     fn remembered(line: &str) -> Vec<RefusedCopy> {
-        vec![RefusedCopy { line: line.to_string(), copies: 1, seq: 4, plan_ack: None }]
+        vec![RefusedCopy::new(line, 1, 4)]
     }
 
     #[test]
@@ -4732,60 +4857,159 @@ mod tests {
         assert_eq!(g.check(2, &edit_info("- p zone = 2 9.5 9.5 8.5 8.5\n")), None);
     }
 
-    #[test]
-    fn bdup_review4_refused_copies_are_remembered_until_a_plan_acks_every_edit() {
-        let mut s = PlannerSlot::default();
+    /// One batch of player 2's in which edit `seq` (a copy of `L8`) is refused: the slot's memory
+    /// after it, as `detour_coop_tick` keeps it.
+    fn refuse_copy_in_batch(s: &mut PlannerSlot, seq: u32, now: u64) {
         let mut b = OwnerBook::default();
         b.set(L8, 1);
         let (owned, board) = (lines(&[L8]), lines(&[L8]));
         let add = edit_info(&format!("+ {L8}\n"));
-        // Batch N: edits 3 and 4, the copy (4) refused.
-        s.note_edit_seq(3);
-        s.note_edit_seq(4);
         let mut g = DupGuard::new(&board, &owned, &b).remembering(s.dup_refused.clone());
-        g.at_edit(4);
+        g.at_edit(seq);
         let why = g.check(2, &add).unwrap();
-        g.refuse(&why, 4, &add);
-        s.dup_refused = g.into_memory();
-        assert_eq!(s.dup_refused[0].plan_ack, None);
-        // Edit 5 had reached the host when batch N's Plan (ack 4) went out: the guest does not apply
-        // that Plan (its seq is past the ack), so nothing is tied to it.
-        s.note_edit_seq(5);
-        s.plan_sent(4);
-        assert_eq!(s.dup_refused[0].plan_ack, None);
-        // The Plan for batch N+1 acks 5, every edit the host has: the guest applies it.
-        s.plan_sent(5);
-        assert_eq!(s.dup_refused[0].plan_ack, Some(5));
-        // A later Plan does not move it on.
-        s.plan_sent(5);
-        assert_eq!(s.dup_refused[0].plan_ack, Some(5));
-        let r = &s.dup_refused[0];
-        assert!(r.guards(5));
-        assert!(r.guards(6), "edit 6 may have left before that Plan arrived");
-        assert!(!r.guards(7));
-        let mut g = DupGuard::new(&board, &owned, &b).remembering(s.dup_refused.clone());
+        g.refuse(&why, 2, seq, &add);
+        s.note_edit_seq(seq);
+        s.remember_dup(g.into_memory(), Some(seq), now);
+    }
+
+    #[test]
+    fn bdup_review5_refused_copies_are_remembered_until_the_guest_applies_a_plan_after_them() {
+        // Gemini review of 0ab1699, findings 1 and 2: the guest's PLAN_APPLIED says exactly which
+        // Plan it applied and when, so the memory neither ends early nor outlives the stale window.
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        let (owned, board) = (lines(&[L8]), lines(&[L8]));
         let sell = edit_info(&format!("- {L8}\n"));
-        g.at_edit(6);
-        assert!(g.check(2, &sell).is_some());
-        g.at_edit(7);
-        assert_eq!(g.check(2, &sell), None);
-        s.dup_refused = g.into_memory();
-        assert!(s.dup_refused.is_empty(), "forgotten");
-        // A new refusal of the same line starts again.
+        let mut s = PlannerSlot::default();
+        for _ in 0..9 {
+            s.plan_sent();
+        }
+        refuse_copy_in_batch(&mut s, 4, 1000);
+        assert_eq!(s.dup_refused.len(), 1);
+        assert_eq!((s.dup_refused[0].at_ms, s.dup_refused[0].plan_no, s.dup_refused[0].until_seq), (1000, None, None));
+        // A Plan applied before any Plan was sent after the refusal changes nothing.
+        assert_eq!(s.plan_applied(9, 4), 0);
+        assert_eq!(s.dup_refused[0].until_seq, None);
+        // The batch's Plan (no. 10; vanilla may give it the version of no. 9, a resend) goes out; a
+        // later one does not move the tie on.
+        assert_eq!(s.plan_sent(), 10);
+        assert_eq!(s.plan_sent(), 11);
+        assert_eq!(s.dup_refused[0].plan_no, Some(10));
+        // An older Plan applied (no. 9, still waiting when no. 10 left) is not the refusing one.
+        assert_eq!(s.plan_applied(9, 4), 0);
+        assert_eq!(s.dup_refused.len(), 1);
+        // No. 10 applied at edit seq 4, every edit of which the host has judged: forgotten at once,
+        // and so the next legitimate edit (edit 5) is judged with no memory.
+        assert_eq!(s.plan_applied(10, 4), 1);
+        assert!(s.dup_refused.is_empty());
+        assert!(s.reports_applied);
         let mut g = DupGuard::new(&board, &owned, &b).remembering(s.dup_refused.clone());
-        g.refuse(&DupRefusal::Copies { line: L8.to_string(), owner: Some(1) }, 9, &add);
-        g.refuse(&DupRefusal::RemovesRefused { line: L8.to_string() }, 10, &add);
-        s.dup_refused = g.into_memory();
-        assert_eq!(s.dup_refused, vec![RefusedCopy { line: L8.to_string(), copies: 1, seq: 9, plan_ack: None }]);
-        let mut again = s.dup_refused.clone();
-        again[0].plan_ack = Some(9);
-        let mut g = DupGuard::new(&board, &owned, &b).remembering(again);
-        g.refuse(&DupRefusal::Copies { line: L8.to_string(), owner: Some(1) }, 11, &add);
-        assert_eq!(g.into_memory(), vec![RefusedCopy { line: L8.to_string(), copies: 2, seq: 11, plan_ack: None }]);
-        // A stage reset forgets it (every board is sent again), as does the guest leaving (a new slot).
+        g.at_edit(5);
+        assert_eq!(g.check(2, &sell), None);
+        // A later Plan applied also covers it.
+        refuse_copy_in_batch(&mut s, 6, 2000);
+        assert_eq!(s.plan_sent(), 12);
+        s.plan_sent();
+        assert_eq!(s.plan_applied(13, 6), 1);
+
+        // Vanilla's guest also applies a Plan whose ack is behind its own edits once it has waited
+        // long enough (0x140734124 against 0x14066c38c, 0x14039941e): its edits 8 and 9 were on the
+        // way then, made on the board that showed the copy. Still judged; edit 10 is not.
+        refuse_copy_in_batch(&mut s, 7, 3000);
+        assert_eq!(s.plan_sent(), 14);
+        assert_eq!(s.plan_applied(14, 9), 0);
+        assert_eq!(s.dup_refused[0].until_seq, Some(9));
+        let mut g = DupGuard::new(&board, &owned, &b).remembering(s.dup_refused.clone());
+        g.at_edit(8);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesRefused { line: L8.to_string() }));
+        g.at_edit(9);
+        assert!(g.check(2, &sell).is_some());
+        let kept = g.into_memory();
+        assert_eq!(kept.len(), 1);
+        let mut g2 = DupGuard::new(&board, &owned, &b).remembering(kept.clone());
+        g2.at_edit(10);
+        assert_eq!(g2.check(2, &sell), None);
+        // Once edit 9 is judged the memory is gone even if no later edit comes.
+        s.remember_dup(kept, Some(9), 4000);
+        assert!(s.dup_refused.is_empty());
+
+        // A copy refused again after its Plan was sent starts a new window.
+        refuse_copy_in_batch(&mut s, 11, 5000);
+        assert_eq!(s.plan_sent(), 15);
+        refuse_copy_in_batch(&mut s, 12, 6000);
+        assert_eq!(s.dup_refused.len(), 1);
+        let r = &s.dup_refused[0];
+        assert_eq!((r.copies, r.seq, r.at_ms, r.plan_no, r.until_seq), (2, 12, 6000, None, None));
+        assert_eq!(s.plan_applied(15, 12), 0, "no. 15 left before the second refusal");
+        assert_eq!(s.plan_sent(), 16);
+        assert_eq!(s.plan_applied(16, 12), 1);
+
+        // A stage reset forgets everything (every board is sent again; edit seqs start again).
+        refuse_copy_in_batch(&mut s, 13, 7000);
         s.stage_reset();
         assert!(s.dup_refused.is_empty());
-        assert_eq!(s.last_edit_seq, 0);
+        assert_eq!((s.last_edit_seq, s.judged_seq), (0, 0));
+        assert!(s.reports_applied, "still a guest that reports");
+        assert_eq!(s.plans_sent, 16, "counted as the guest counts: not reset");
+    }
+
+    #[test]
+    fn bdup_review5_plan_want_and_the_fallback_forget_refused_copies() {
+        // PLAN_WANT: the guest builds on the next Plan it gets; edits it sends from now on are made
+        // on that board. Edits the host already has are still judged.
+        let mut s = PlannerSlot::default();
+        refuse_copy_in_batch(&mut s, 4, 1000);
+        s.note_edit_seq(6);
+        assert_eq!(s.plan_wanted(), 0, "edits 5 and 6 are held back, not judged yet");
+        assert_eq!(s.dup_refused[0].until_seq, Some(6));
+        let memory = s.dup_refused.clone();
+        s.remember_dup(memory, Some(6), 2000);
+        assert!(s.dup_refused.is_empty());
+        refuse_copy_in_batch(&mut s, 7, 3000);
+        assert_eq!(s.plan_wanted(), 1);
+
+        // Fallback, for a guest that never sends PLAN_APPLIED (an older mod with the same protocol).
+        let mut s = PlannerSlot::default();
+        refuse_copy_in_batch(&mut s, 4, 1000);
+        assert_eq!(s.forget_stale_dup(1000 + DUP_REFUSED_FALLBACK_MS - 1), 0);
+        assert_eq!(s.forget_stale_dup(1000 + DUP_REFUSED_FALLBACK_MS), 1);
+        assert!(s.dup_refused.is_empty());
+        // A guest that reports is never timed out: its reports are exact.
+        refuse_copy_in_batch(&mut s, 5, 2000);
+        s.plan_sent();
+        s.plan_applied(0, 5);
+        assert!(s.reports_applied);
+        assert_eq!(s.forget_stale_dup(2000 + 10 * DUP_REFUSED_FALLBACK_MS), 0);
+        assert_eq!(s.dup_refused.len(), 1);
+    }
+
+    #[test]
+    fn bdup_review5_owed_cuts_pass_and_every_copied_line_is_remembered() {
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        b.set(W4C, 3);
+        let (owned, board) = (lines(&[L8, W4C]), lines(&[L8, W4C]));
+        // Finding 2b: with the copy remembered, an edit with `owed` (a paid cut of player 1's L8)
+        // passes; a sale (no `owed`, or `owed = 0`) does not.
+        let mut g = DupGuard::new(&board, &owned, &b).remembering(remembered(L8));
+        let piece = "p zone = 4 14504.617 9823.671 14700.000 9823.671 14700.000 9625.251 14504.617 9625.251 1 1 1 1";
+        assert_eq!(g.check(2, &edit_info(&format!("- {L8}\n+ {piece}\nowed = {}\n", money_to_text(50.0)))), None);
+        assert_eq!(g.check(2, &edit_info(&format!("- {L8}\nowed = {}\n", money_to_text(50.0)))), None);
+        assert!(g.check(2, &edit_info(&format!("- {L8}\nowed = 0\n"))).is_some());
+        assert!(g.check(2, &edit_info(&format!("- {L8}\n"))).is_some());
+        // Nit: one edit that copies two lines of other players has both remembered.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        let both = edit_info(&format!("+ {L8}\n+ {W4C}\n"));
+        let why = g.check(2, &both).unwrap();
+        assert_eq!(why, DupRefusal::Copies { line: L8.to_string(), owner: Some(1) });
+        g.refuse(&why, 2, 4, &both);
+        assert_eq!(g.check(2, &edit_info(&format!("- {W4C}\n"))), Some(DupRefusal::RemovesRefused { line: W4C.to_string() }));
+        let mem = g.into_memory();
+        assert_eq!(mem.iter().map(|r| r.line.as_str()).collect::<Vec<_>>(), vec![L8, W4C]);
+        // A `RemovesRefused` refusal adds nothing to the memory.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        g.refuse(&DupRefusal::RemovesRefused { line: L8.to_string() }, 2, 5, &edit_info(&format!("- {L8}\n")));
+        assert!(g.into_memory().is_empty());
     }
 
     #[test]

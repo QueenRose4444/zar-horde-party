@@ -260,6 +260,61 @@ pub unsafe fn money_rescale_tick(ctx: *mut c_void) {
     mod_log!("Told the host: my stage money is now for {n} players.");
 }
 
+/// Guest, every coop tick after vanilla's: tell the host which of its Plans vanilla applied
+/// (PLAN_APPLIED), once per newer Plan, so it knows exactly when this guest's board stopped
+/// showing a copy it refused (B-DUP, `plan::RefusedCopy`).
+///
+/// Vanilla's Plan handler (case 0xd of `sub_14033e2e0`) stores a Plan and sets
+/// `COOP_EDITS_PENDING` (0x1407345a8, at 0x14033fefd); the coop tick (`sub_1403991b0`) applies the
+/// waiting Plan and clears the flag (0x140399454) once this guest's edit seq (`COOP_EDIT_SEQ`,
+/// 0x14073411c) is within the Plan's ack, it has waited long enough, or it has no Plan to build on
+/// (checks from 0x14039941e). A newer Plan overwrites a waiting one. So with the flag clear the
+/// last Plan vanilla took (`plans_taken`, `note_plan_stored`) is the one applied, and
+/// `COOP_EDIT_SEQ` read now is at least the seq it was applied at (an edit sent later in the same
+/// tick only makes the host judge one more edit with the copy remembered).
+///
+/// # Safety
+/// Game thread only (the coop tick), after the hooks are installed.
+pub unsafe fn report_plan_applied() {
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_SIDE) } == 0 || state::vanilla_session() {
+        return;
+    }
+    if unsafe { *game::ptr_at::<u8>(rva::COOP_EDITS_PENDING) } != 0 {
+        return;
+    }
+    let seq = unsafe { *game::ptr_at::<u32>(rva::COOP_EDIT_SEQ) };
+    let (no, my_id) = {
+        let mut st = state::lock();
+        if st.host_modded != Some(true) || st.plans_taken == st.plan_applied_sent {
+            return;
+        }
+        st.plan_applied_sent = st.plans_taken;
+        (st.plans_taken, lockstep::local_player_id(&st))
+    };
+    let pkt = wrap_envelope(my_id, 0, &crate::protocol::encode_plan_applied(no, seq));
+    unsafe { transport::guest_send_raw_to_host(&pkt) };
+    if crate::logger::verbose() {
+        mod_log!("Told the host: its Plan no. {no} applied at my edit #{seq}.");
+    }
+}
+
+/// Guest: vanilla's handler has just been given the host's Plan `msg`: count it if vanilla took it
+/// (it stores the Plan's `a` and `b` in `COOP_PLAN_VER` / `COOP_ACK_EDIT` at 0x14033fe9a and
+/// 0x14033fea0 and sets `COOP_EDITS_PENDING` at 0x14033fefd; one whose session key does not match
+/// is dropped, 0x14033ff09). Counted the way the host counts the Plans it sends this guest
+/// (`PlannerSlot::plans_sent`).
+unsafe fn note_plan_stored(msg: &crate::plan::PlanMsg) {
+    let stored = unsafe {
+        *game::ptr_at::<u8>(rva::COOP_EDITS_PENDING) != 0
+            && *game::ptr_at::<u32>(rva::COOP_PLAN_VER) == msg.a
+            && *game::ptr_at::<u32>(rva::COOP_ACK_EDIT) == msg.b
+    };
+    if stored {
+        let mut st = state::lock();
+        st.plans_taken = st.plans_taken.wrapping_add(1);
+    }
+}
+
 /// Every machine, every coop tick: when the player count changes during planning, rescale this
 /// player's stage money to the new count through vanilla's own delta path (`sub_1401e7600`, which
 /// also updates the stage totals), so the team total matches the formula (T2-09).
@@ -658,10 +713,15 @@ pub unsafe fn dispatch_vanilla_msg(sender_id: u8, payload: &mut [u8], ctx: *mut 
         // Anything vanilla says about "the partner" while handling this message is about its
         // sender ("{name} is ready", "{name} pressed RETRY"), not the whole roster (T2-19).
         let name = state::lock().name_of(sender_id);
+        let plan = (!is_host && kind == vanilla_msg::PLAN).then(|| crate::plan::PlanMsg::decode(payload)).flatten();
         unsafe {
             crate::hooks::ui::begin_name_override(&name);
             orig(&slice, ctx);
             crate::hooks::ui::end_name_override();
+        }
+        // B-DUP: a Plan vanilla took, for PLAN_APPLIED (`report_plan_applied`).
+        if let Some(m) = plan.as_ref() {
+            unsafe { note_plan_stored(m) };
         }
         // A ping (MARK) vanilla just added: record who sent it, for its colour (cosmetic).
         if kind == vanilla_msg::MARK {
@@ -690,6 +750,10 @@ unsafe extern "C" fn detour_stage_reset(ctx: *mut c_void) {
     }
     let mut st = state::lock();
     st.stage_reset_planning();
+    if !is_host {
+        // Vanilla dropped a waiting Plan here without applying it (0x140398713): not one to report.
+        st.plan_applied_sent = st.plans_taken;
+    }
     if st.clear_ready_all() {
         if is_host {
             st.roster_dirty = true;

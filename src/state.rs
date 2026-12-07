@@ -359,6 +359,12 @@ pub struct ModState {
     pub stage_cash_n: Option<usize>,
     /// Guest: the `money_n` last sent to the host as MONEY_FRAME (review finding 2).
     pub money_frame_sent: Option<usize>,
+    /// Guest: Plans from the host its vanilla took since this session began (B-DUP; counted the
+    /// way the host counts them, `PlannerSlot::plans_sent`; `planning::note_plan_stored`).
+    pub plans_taken: u32,
+    /// Guest: the last of those reported to the host as applied (PLAN_APPLIED,
+    /// `planning::report_plan_applied`).
+    pub plan_applied_sent: u32,
     /// The money is this stage's money for `money_n` players: a stage's cash was worked out since
     /// the game last left a stage. Rescales wait for it (T-32).
     pub money_live: bool,
@@ -478,6 +484,8 @@ impl ModState {
             money_n: None,
             stage_cash_n: None,
             money_frame_sent: None,
+            plans_taken: 0,
+            plan_applied_sent: 0,
             money_live: false,
             last_coop_shares: None,
             logged_share_skip: false,
@@ -523,6 +531,8 @@ impl ModState {
         self.money_n = None;
         self.stage_cash_n = None;
         self.money_frame_sent = None;
+        self.plans_taken = 0;
+        self.plan_applied_sent = 0;
         self.money_live = false;
         self.host_modded = None;
         self.departed_sids.clear();

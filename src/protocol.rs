@@ -74,6 +74,13 @@ pub mod mod_msg {
     /// host moves the money of this guest's later edits into its own count (review finding 2).
     /// An older host ignores it.
     pub const MONEY_FRAME: u8 = 0x86;
+    /// Guest -> host, when vanilla has applied a newer Plan: `[0x87, u32 plan_no, u32 edit_seq]`
+    /// = "vanilla applied the `plan_no`th Plan you sent me (counted from my join); my edit seq was
+    /// `edit_seq` then", so the host knows exactly when this guest's board stopped showing a copy
+    /// the host refused (B-DUP, `plan::RefusedCopy`). Plans are counted, not named by version:
+    /// vanilla resends a Plan with the same version. An older host ignores it; a host that never
+    /// gets one forgets refused copies after `plan::DUP_REFUSED_FALLBACK_MS`.
+    pub const PLAN_APPLIED: u8 = 0x87;
     pub const PLAYER_LEFT: u8 = 0x88;
     /// Each player's own colour (cosmetic, T-10): a guest sends its own entry to the host when it
     /// learns its slot and whenever it changes; the host sends everyone the whole table.
@@ -384,6 +391,23 @@ pub fn decode_money_frame(data: &[u8]) -> Option<usize> {
         [mod_msg::MONEY_FRAME, n, ..] if *n >= 1 => Some(*n as usize),
         _ => None,
     }
+}
+
+/// `PLAN_APPLIED{plan_no, edit_seq}` (unwrapped form; it travels in an envelope).
+pub fn encode_plan_applied(plan_no: u32, edit_seq: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(mod_msg::PLAN_APPLIED);
+    out.extend_from_slice(&plan_no.to_le_bytes());
+    out.extend_from_slice(&edit_seq.to_le_bytes());
+    out
+}
+
+/// `(plan_no, edit_seq)` of a PLAN_APPLIED.
+pub fn decode_plan_applied(data: &[u8]) -> Option<(u32, u32)> {
+    if data.first() != Some(&mod_msg::PLAN_APPLIED) || data.len() < 9 {
+        return None;
+    }
+    Some((u32::from_le_bytes(data[1..5].try_into().ok()?), u32::from_le_bytes(data[5..9].try_into().ok()?)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1012,6 +1036,25 @@ mod tests {
         assert!(is_vanilla_packet(&[vanilla_msg::HELLO]));
         assert!(is_vanilla_packet(&[vanilla_msg::MAP_ACK]));
         assert!(!is_vanilla_packet(&[0x1a]));
+    }
+
+    #[test]
+    fn plan_applied_roundtrip() {
+        let enc = encode_plan_applied(0x0102_0304, 77);
+        assert_eq!(enc.len(), 9);
+        assert_eq!(enc[0], mod_msg::PLAN_APPLIED);
+        assert_eq!(decode_plan_applied(&enc), Some((0x0102_0304, 77)));
+        assert_eq!(decode_plan_applied(&encode_plan_applied(u32::MAX, 0)), Some((u32::MAX, 0)));
+        // A cut message or another kind is refused.
+        assert!(decode_plan_applied(&enc[..8]).is_none());
+        assert!(decode_plan_applied(&encode_money_frame(3)).is_none());
+        assert!(decode_money_frame(&enc).is_none());
+        // Inside an envelope, as it travels; an unmodded game never takes it for its own.
+        let w = wrap_envelope(2, 0, &enc);
+        let env = unwrap_envelope(&w).unwrap();
+        assert_eq!(env.sender_id, 2);
+        assert_eq!(decode_plan_applied(env.payload), Some((0x0102_0304, 77)));
+        assert!(!is_vanilla_packet(&w) && !is_vanilla_packet(&enc));
     }
 
     #[test]

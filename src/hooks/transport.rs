@@ -1317,6 +1317,13 @@ unsafe fn process_incoming_packet(
                     save_hooks::on_cash_report(sender_id, r);
                 }
             }
+            // B-DUP: handled at once; it carries the guest's edit seq, so its order against the
+            // guest's held-back edits does not matter (`PlannerSlot::plan_applied`).
+            mod_msg::PLAN_APPLIED if is_host => {
+                if let Some((no, seq)) = protocol::decode_plan_applied(&payload) {
+                    plan_host::on_plan_applied(sender_id, no, seq);
+                }
+            }
             mod_msg::CASH_ADJUST if !is_host && sender_id == 0 => {
                 if let Some((serial, delta)) = protocol::decode_cash_adjust(&payload) {
                     unsafe { save_hooks::on_cash_adjust(serial, delta) };
