@@ -117,12 +117,21 @@ pub fn line_hash(line: &str) -> u64 {
 
 /// Digest of an owner map (to send it only when it changed): independent of the order of lines,
 /// but not of the order of one line's copies (T-106 review: `[1, 2]` -> `[2, 1]` must re-send).
+/// Each `(line, builder, copy number)` is mixed whole (splitmix64) before the sum: XOR-ing the
+/// copy number into one bit collided on half of all lines (Gemini review of v0.1.8, finding 8).
+/// Host-only (never sent), so the formula can change between versions.
 pub fn owner_map_digest(entries: &[(u64, u8)]) -> u64 {
+    fn mix(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
     let mut d = entries.len() as u64;
     let mut copy_no: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     for (h, p) in entries {
         let k = copy_no.entry(*h).or_insert(0);
-        d = d.wrapping_add(h.rotate_left(u32::from(*p) % 64) ^ (u64::from(*p) << 56) ^ (*k << 48));
+        d = d.wrapping_add(mix(mix(mix(*h) ^ u64::from(*p)) ^ *k));
         *k += 1;
     }
     d
@@ -1007,6 +1016,18 @@ mod tests {
         assert_eq!(owner_map_digest(&a), owner_map_digest(&b));
         assert_ne!(owner_map_digest(&a), owner_map_digest(&[(1, 2), (2, 1)]));
         assert_ne!(owner_map_digest(&a), owner_map_digest(&a[..1]));
+    }
+
+    #[test]
+    fn review3_digest_sees_every_copy_order_swap() {
+        // Gemini review v0.1.8 finding 8: `[1, 2]` -> `[2, 1]` on one line collided whenever bit 48
+        // of both copies' terms was equal (about half of all lines).
+        for i in 0..64 {
+            let h = line_hash(&format!("p zone = 2 {i}.5 1.5 2.5 2.5"));
+            for (p, q) in [(1u8, 2u8), (1, 3), (2, 5), (0, 7)] {
+                assert_ne!(owner_map_digest(&[(h, p), (h, q)]), owner_map_digest(&[(h, q), (h, p)]), "line {i}, {p}/{q}");
+            }
+        }
     }
 
     #[test]

@@ -195,22 +195,16 @@ pub unsafe fn sync_owned_lines_if_needed(ctx: *mut c_void) {
     if !lost.is_empty() {
         mod_log!("WARN: D-24: OWNED_LINES sync dropped {} owned line(s): {:?}", lost.len(), lost);
     }
-    let new_in_after: Vec<String> = after
-        .iter()
-        .filter(|a| !owned_now.iter().any(|o| o == *a))
-        .cloned()
-        .collect();
+    let new_in_after: Vec<String> = plan::multiset_minus(&after, &owned_now).into_iter().cloned().collect();
     let remaining_tracked = {
         let mut st = state::lock();
         st.owners.clear_board_tracked_in(&after);
         // If a guest edit batch is open while a host-upgraded away line was synced back into real
-        // `OWNED_LINES`, add it to `b.before` so `finish_batch` does not attribute it to the batch.
+        // `OWNED_LINES`, add it to `b.before` so `finish_batch` does not attribute it to the batch
+        // (copies counted).
         if let Some(b) = st.plan_batch.as_mut() {
-            for l in &new_in_after {
-                if !b.before.contains(l) {
-                    b.before.push(l.clone());
-                }
-            }
+            let add = plan::synced_base_additions(&b.before, &owned_now, &after);
+            b.before.extend(add);
         }
         st.owners.board_tracked_len()
     };
@@ -694,6 +688,10 @@ type Frames<'a> = Option<(usize, &'a dyn Fn(usize) -> f32)>;
 fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames, board: &[String], owned: &[String]) -> PreBatch {
     let shared = shared(st);
     let mut dups = plan::DupGuard::new(board, owned, &st.owners).per_player(!shared);
+    // The book as the batch's accepted edits leave it: a later edit's removals are judged after
+    // the earlier ones (Gemini review of v0.1.8 finding 6: a second sale of `[1, 2]` was taken as
+    // the seller's own again).
+    let mut book = st.owners.clone();
     let present_guests = st.active_guests();
     let slot = &st.planners[sender as usize];
     let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
@@ -772,12 +770,15 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
                 dups.refuse(&why);
                 EditDecision::Refuse(reason)
             }
-            None => plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared, &present_guests),
+            None => plan::decide_edit(m.a, sender, &info, &text, &book, base, shared, &present_guests),
         };
         if !matches!(decision, EditDecision::Refuse(_)) {
             out.adds.extend(info.added.iter().cloned());
             out.removes.extend(info.removed.iter().cloned());
             dups.apply(sender, &info);
+            // Only removals: a new line's builder is `finish_batch`'s to work out (a cut piece keeps
+            // the cut line's builder), and a line the book does not know is judged as before.
+            book.take_removals(&info.removed, sender);
         }
         match decision {
             EditDecision::Plain => out.fed.push(e),
@@ -2240,5 +2241,94 @@ mod tests {
         let pre = preprocess_batch(&st, 1, vec![sell], None, &board, &owned);
         assert!(pre.mod_refused.is_empty());
         assert_eq!(pre.removes, vec![zone.to_string()]);
+    }
+
+    /// Player 1's zone (the live step 8 zone): a square, right edge at x = 14759.729.
+    const P1_ZONE: &str = "p zone = 4 14504.617 9823.671 14759.729 9823.671 14759.729 9625.251 14504.617 9625.251 1 1 1 1";
+    /// The host's wall, built this stage (a `p ` line in no owned list).
+    const HOST_WALL: &str = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
+
+    fn per_player_with_p1_zone() -> (ModState, Vec<String>, Vec<String>) {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.owners.set(P1_ZONE, 1);
+        let board = vec![P1_ZONE.to_string(), HOST_WALL.to_string()];
+        let owned = vec![P1_ZONE.to_string()];
+        (st, board, owned)
+    }
+
+    #[test]
+    fn bdup_review3_owed_cut_of_another_guests_zone_is_allowed() {
+        // Gemini review v0.1.8 finding 1: every build of the stage is a `p ` line, whoever built it,
+        // so player 2's zone cutting player 1's sends `- p <P1's zone>` with `owed`. Not a stale sale.
+        let (st, board, owned) = per_player_with_p1_zone();
+        let piece = "p zone = 4 14504.617 9823.671 14700.000 9823.671 14700.000 9625.251 14504.617 9625.251 1 1 1 1";
+        let mine = "p zone = 4 14700.000 9823.671 14900.000 9823.671 14900.000 9625.251 14700.000 9625.251 1 1 1 1";
+        let cut = edit(4, 900.0, &format!("- {P1_ZONE}\n+ {piece}\n+ {mine}\nowed = {}\n", plan::money_to_text(120.0)));
+        let pre = preprocess_batch(&st, 2, vec![cut], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.fed.len(), 1);
+        assert_eq!(pre.transfers.len(), 1, "the owed goes to player 1");
+        assert_eq!(pre.transfers[0].credit, vec![(1, 120.0)]);
+    }
+
+    #[test]
+    fn bdup_review3_owed_cut_of_the_hosts_wall_is_allowed() {
+        let (st, board, owned) = per_player_with_p1_zone();
+        let piece = "p zone = 2 13719.676 10811.434 13900.000 10811.434";
+        let mine = "p zone = 4 13900.000 10900.000 14000.000 10900.000 14000.000 10700.000 13900.000 10700.000 1 1 1 1";
+        let cut = edit(5, 900.0, &format!("- {HOST_WALL}\n+ {piece}\n+ {mine}\nowed = {}\n", plan::money_to_text(15.0)));
+        let pre = preprocess_batch(&st, 2, vec![cut], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.fed.len(), 1);
+        // The host's own line: its owed stays in the edit for the host.
+        assert!(pre.transfers.is_empty());
+    }
+
+    #[test]
+    fn bdup_review3_mid_edge_snap_onto_another_players_zone_is_allowed() {
+        // Player 2's new zone snaps onto the middle of player 1's right edge: vanilla inserts the
+        // collinear vertex, `- p zone = 4 ...` / `+ p zone = 5 ...`, same footprint, no `owed`.
+        let (st, board, owned) = per_player_with_p1_zone();
+        let snapped = "p zone = 5 14504.617 9823.671 14759.729 9823.671 14759.729 9724.461 14759.729 9625.251 14504.617 9625.251 1 1 1 1 1";
+        let mine = "p zone = 4 14759.729 9724.461 14900.000 9724.461 14900.000 9625.251 14759.729 9625.251 1 1 1 1";
+        let snap = edit(6, 900.0, &format!("- {P1_ZONE}\n+ {snapped}\n+ {mine}\n"));
+        let pre = preprocess_batch(&st, 2, vec![snap], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.fed.len(), 1);
+        // The same onto the host's wall (a point snapped in along it).
+        let wall_snapped = "p zone = 3 13719.676 10811.434 13950.552 10811.434 14181.428 10811.434";
+        let mine = "p zone = 4 13950.552 10811.434 14000.000 10811.434 14000.000 10700.000 13950.552 10700.000 1 1 1 1";
+        let snap = edit(7, 900.0, &format!("- {HOST_WALL}\n+ {wall_snapped}\n+ {mine}\n"));
+        let pre = preprocess_batch(&st, 2, vec![snap], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        // A stale sale of a copy it does not hold is still refused, and so is one sent with an
+        // unrelated new build (no `owed`, nothing that reshapes the removed line).
+        let sell = edit(8, 1000.0, &format!("- {P1_ZONE}\n"));
+        assert_eq!(preprocess_batch(&st, 2, vec![sell], None, &board, &owned).mod_refused, vec![8]);
+        let far = "p garrison = 1000.5 1000.5 1";
+        let sell = edit(9, 1000.0, &format!("- {P1_ZONE}\n+ {far}\n"));
+        assert_eq!(preprocess_batch(&st, 2, vec![sell], None, &board, &owned).mod_refused, vec![9]);
+    }
+
+    #[test]
+    fn review3_shared_batch_sees_its_own_earlier_removals() {
+        // Gemini review v0.1.8 finding 6: shared mode, two identical copies [player 1, player 2].
+        // Player 2 sells its own copy, then the other one in the same batch: the second sale is of
+        // player 1's copy, so player 2's refund goes to player 1.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.session_config.ownership_mode = OwnershipMode::Shared;
+        st.owners.add(P1_ZONE, 1);
+        st.owners.add(P1_ZONE, 2);
+        st.planners[2].sale_base = Some(1000.0);
+        let board = vec![P1_ZONE.to_string(), P1_ZONE.to_string()];
+        let owned = board.clone();
+        let one = edit(10, 1100.0, &format!("- {P1_ZONE}\n"));
+        let two = edit(11, 1200.0, &format!("- {P1_ZONE}\n"));
+        let pre = preprocess_batch(&st, 2, vec![one, two], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.transfers.len(), 1, "{:?}", pre.transfers);
+        assert_eq!(pre.transfers[0].seq, 11);
+        assert_eq!(pre.transfers[0].charge, Some((2, 100.0)));
+        assert_eq!(pre.transfers[0].credit, vec![(1, 100.0)]);
     }
 }

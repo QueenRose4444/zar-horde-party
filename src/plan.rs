@@ -438,7 +438,9 @@ impl OwnerBook {
 
     /// The builder of each copy that `removed` takes away when `actor` removes those lines, in
     /// order (None: the book holds no copy left): `actor`'s own copy when it has one (a guest's
-    /// refund removes its own copy), else the first copy left.
+    /// refund removes its own copy), else a group copy (every guest's `g `, before another
+    /// player's private copy: Gemini review of v0.1.8 finding 7), else the first copy that is not
+    /// away (an away copy is `p ` to everyone and the host's lists leave it out), else the first.
     pub fn removal_owners<S: AsRef<str>>(&self, removed: &[S], actor: u8) -> Vec<Option<u8>> {
         let mut left: HashMap<&str, Vec<u8>> = HashMap::new();
         removed
@@ -449,10 +451,25 @@ impl OwnerBook {
                 if v.is_empty() {
                     return None;
                 }
-                let i = v.iter().position(|&o| o == actor).unwrap_or(0);
+                let i = v
+                    .iter()
+                    .position(|&o| o == actor)
+                    .or_else(|| v.iter().position(|&o| o == GROUP))
+                    .or_else(|| v.iter().position(|&o| parked_slot(o).is_none()))
+                    .unwrap_or(0);
                 Some(v.remove(i))
             })
             .collect()
+    }
+
+    /// Take the copies `removed` (by `actor`) takes away out of the book, as `removal_owners` picks
+    /// them: a batch's later edits see the earlier ones (Gemini review of v0.1.8 finding 6).
+    pub fn take_removals<S: AsRef<str>>(&mut self, removed: &[S], actor: u8) {
+        for (l, o) in removed.iter().zip(self.removal_owners(removed, actor)) {
+            if let Some(o) = o {
+                self.remove_copy(l.as_ref(), o);
+            }
+        }
     }
 
     /// Copies in the book (identical lines counted).
@@ -516,9 +533,14 @@ impl OwnerBook {
         self.board_tracked.len()
     }
 
-    /// Clear `board_tracked` for every line that is now present in vanilla's real `OWNED_LINES`.
+    /// Clear `board_tracked` for every line whose copies are all in vanilla's real `OWNED_LINES`
+    /// (copies counted: Gemini review of v0.1.8, nit).
     pub fn clear_board_tracked_in(&mut self, owned: &[String]) {
-        self.board_tracked.retain(|l| !owned.iter().any(|x| x == l));
+        let map = &self.map;
+        self.board_tracked.retain(|l| {
+            let n = count_of(owned, l);
+            n == 0 || n < map.get(l).map_or(0, Vec::len)
+        });
     }
 
     /// Compute the full list to pass to vanilla's `sub_1403b9fa0` when syncing real `OWNED_LINES`
@@ -533,9 +555,7 @@ impl OwnerBook {
         if board_live.is_empty() {
             return None;
         }
-        let mut added: Vec<String> = self
-            .missing_copies(owned_now, |_| true, |l| board_live.iter().any(|b| b == l))
-            .collect();
+        let mut added: Vec<String> = self.missing_copies(owned_now, |_| true, |l| count_of(board_live, l)).collect();
         if added.is_empty() {
             return None;
         }
@@ -581,34 +601,39 @@ impl OwnerBook {
                 !(hide_parked && self.nth(l, k).is_some_and(|o| parked_slot(o).is_some()))
             })
             .collect();
+        // Missing from what is kept, not from the whole list: a hidden away copy 0 does not stand
+        // in for the active copy 1 (Gemini review of v0.1.8 finding 5).
+        let kept: Vec<String> = owned_now.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| l.clone()).collect();
         let mut extra: Vec<String> = self
-            .missing_copies(
-                owned_now,
-                |o| !(hide_parked && parked_slot(o).is_some()),
-                |l| {
-                    if board_live.is_empty() {
-                        self.board_tracked.contains(l)
-                    } else {
-                        board_live.iter().any(|b| b == l)
-                    }
-                },
-            )
+            .missing_copies(&kept, |o| !(hide_parked && parked_slot(o).is_some()), |l| self.board_cap(board_live, l))
             .collect();
         extra.sort();
         (keep, extra)
     }
 
+    /// How many copies of `l` the board can hold for `missing_copies`: its copies on `board_live`,
+    /// or with no board read (`board_live` empty) any number of a `board_tracked` line.
+    fn board_cap(&self, board_live: &[String], l: &str) -> usize {
+        if board_live.is_empty() {
+            if self.board_tracked.contains(l) { usize::MAX } else { 0 }
+        } else {
+            count_of(board_live, l)
+        }
+    }
+
     /// The book's non-host copies (those `want` accepts) that `owned_now` does not hold, counting
-    /// identical lines, for lines `on_board` accepts: one item per missing copy.
+    /// identical lines, for lines `on_board` gives room for (the board's copies of the line, 0 for
+    /// none): one item per missing copy, never more than the board holds (Gemini review of v0.1.8
+    /// finding 2: a book with two copies of a line the board holds once made a phantom copy).
     fn missing_copies<'a>(
         &'a self,
         owned_now: &'a [String],
         want: impl Fn(u8) -> bool + 'a,
-        on_board: impl Fn(&str) -> bool + 'a,
+        on_board: impl Fn(&str) -> usize + 'a,
     ) -> impl Iterator<Item = String> + 'a {
         self.map.iter().flat_map(move |(l, v)| {
             let n = v.iter().filter(|&&o| o != HOST && want(o)).count();
-            let missing = if n == 0 || !on_board(l) { 0 } else { n.saturating_sub(count_of(owned_now, l)) };
+            let missing = if n == 0 { 0 } else { n.min(on_board(l)).saturating_sub(count_of(owned_now, l)) };
             std::iter::repeat_n(l.clone(), missing)
         })
     }
@@ -622,19 +647,8 @@ impl OwnerBook {
     ///   while keeping `OWNED_LINES` intact): any non-host `board_tracked` line missing from
     ///   `owned_now` (untracked stale entries are still omitted).
     pub fn snapshot_extra_owned(&self, owned_now: &[String], board_live: &[String]) -> Vec<String> {
-        let mut extra: Vec<String> = self
-            .missing_copies(
-                owned_now,
-                |_| true,
-                |l| {
-                    if board_live.is_empty() {
-                        self.board_tracked.contains(l)
-                    } else {
-                        board_live.iter().any(|b| b == l)
-                    }
-                },
-            )
-            .collect();
+        let mut extra: Vec<String> =
+            self.missing_copies(owned_now, |_| true, |l| self.board_cap(board_live, l)).collect();
         extra.sort();
         extra
     }
@@ -778,7 +792,10 @@ impl OwnerBook {
         }
         // Drop copies of lines no longer in the owned list (beyond the copies it still holds),
         // keeping `board_tracked` lines (D-24 host-upgraded/moved parked builds, even after their
-        // owner returns) and unremoved parked lines intact across guest batches.
+        // owner returns) and parked copies intact across guest batches. A removed parked copy was
+        // taken out above (`remove_copy`); the parked copies left are not removed, even when
+        // another copy of the same text was (Gemini review of v0.1.8 finding 4: an active player's
+        // sale of its copy dropped the away copies beside it).
         let mut in_after: HashMap<&str, usize> = HashMap::new();
         for l in after {
             *in_after.entry(l.as_str()).or_insert(0) += 1;
@@ -788,10 +805,9 @@ impl OwnerBook {
             if tracked.contains(l) {
                 continue;
             }
-            let parked_kept = !removed_out.iter().any(|(r, _)| r == l);
             let mut room = in_after.get(l.as_str()).copied().unwrap_or(0);
             v.retain(|o| {
-                if parked_kept && parked_slot(*o).is_some() {
+                if parked_slot(*o).is_some() {
                     true
                 } else if room > 0 {
                     room -= 1;
@@ -893,18 +909,32 @@ impl OwnerBook {
                 *c -= 1;
                 continue;
             }
-            // Don't match a line already owned by an active guest or group.
-            if self.get(l).is_some_and(|o| parked_slot(o).is_none()) {
+            // Don't match a line already owned by an active guest or group (any copy of it).
+            if self.owners_of(l).iter().any(|&o| parked_slot(o).is_none()) {
                 continue;
             }
             b_added.push(l.clone());
         }
 
+        // The book's active (not parked) copies of each line, before this change: they are in
+        // the owned lists (`desired_vanilla_owned_lines` syncs them in), the parked ones may not be.
+        let active_n = |book: &Self, l: &str| book.owners_of(l).iter().filter(|&&o| parked_slot(o).is_none()).count();
+        let active_before: HashMap<String, usize> =
+            parked_entries.iter().map(|(l, _)| (l.clone(), active_n(self, l))).collect();
+
         // A parked copy stays while the board still holds a copy of its line for it (T-106: when
         // the host deletes one of two identical copies, the host's copy is the one that went).
+        // The board's copies that active players still hold in the list are theirs, not the
+        // parked copy's (Gemini review of v0.1.8 finding 3: the host deleting the away copy of
+        // `[player 1, away]` counted player 1's copy as the away one kept).
         let mut kept_parked: Vec<(String, u8)> = Vec::new();
         let mut gone_parked: Vec<(String, u8)> = Vec::new();
         let mut on_board = after_counts.clone();
+        for (l, n) in on_board.iter_mut() {
+            if let Some(&a) = active_before.get(*l) {
+                *n = n.saturating_sub(a.min(count_of(owned_after, l)));
+            }
+        }
         for (line, owner) in parked_entries {
             match on_board.get_mut(line.as_str()) {
                 Some(n) if *n > 0 => {
@@ -1084,19 +1114,24 @@ impl OwnerBook {
         let mut out = HostChange { board_changed, ..HostChange::default() };
         // The parked copies (and their replacements) are taken out of the lists `apply_change` sees,
         // one copy per parked entry: an active player's identical copy stays in (review of T-106:
-        // filtering by text dropped it, and the parked copy took its place).
-        let mut parked_excluded: Vec<String> = Vec::new();
+        // filtering by text dropped it, and the parked copy took its place). A gone copy is taken
+        // out of `before` only, its replacement out of `after` only, and never more copies than
+        // the list holds beyond the active players' copies (Gemini review of v0.1.8 finding 3: an
+        // away copy that was not in the list, or had left it, took the active copy out instead).
+        let mut excl_before: Vec<String> = Vec::new();
+        let mut excl_after: Vec<String> = Vec::new();
         for (l, _) in &kept_parked {
-            parked_excluded.push(l.clone());
+            excl_before.push(l.clone());
+            excl_after.push(l.clone());
         }
         for (((old, owner), m), extras) in gone_parked.into_iter().zip(matched).zip(split_extras) {
-            parked_excluded.push(old.clone());
+            excl_before.push(old.clone());
             self.remove_copy(&old, owner);
             match m {
                 Some(new) => {
-                    parked_excluded.push(new.clone());
+                    excl_after.push(new.clone());
                     for e in &extras {
-                        parked_excluded.push(e.clone());
+                        excl_after.push(e.clone());
                     }
                     // A cut/reshaped zone that shrank lost area and generated a partial refund.
                     if base_kind(&old) == "zone"
@@ -1121,16 +1156,34 @@ impl OwnerBook {
         }
 
         // Run normal `apply_change` for non-parked lines in `OWNED_LINES`.
-        let np_before: Vec<String> = multiset_minus(owned_before, &parked_excluded).into_iter().cloned().collect();
-        let np_after: Vec<String> = multiset_minus(owned_after, &parked_excluded).into_iter().cloned().collect();
+        let active = |l: &str| active_before.get(l).copied().unwrap_or_else(|| active_n(self, l));
+        let capped = |list: &[String], excl: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: HashSet<&str> = HashSet::new();
+            for l in excl {
+                if seen.insert(l.as_str()) {
+                    let n = count_of(excl, l).min(count_of(list, l).saturating_sub(active(l)));
+                    out.extend(std::iter::repeat_n(l.clone(), n));
+                }
+            }
+            out
+        };
+        let (excl_before, excl_after) = (capped(owned_before, &excl_before), capped(owned_after, &excl_after));
+        let np_before: Vec<String> = multiset_minus(owned_before, &excl_before).into_iter().cloned().collect();
+        let np_after: Vec<String> = multiset_minus(owned_after, &excl_after).into_iter().cloned().collect();
         out.owned_removed = self.apply_change(&np_before, &np_after, HOST);
 
-        // Restore kept and updated parked entries; mark board_tracked whenever absent from OWNED_LINES.
+        // Restore kept and updated parked entries (every kept copy: two of one slot stay two,
+        // Gemini review of v0.1.8 finding 4); mark board_tracked whenever the list holds fewer
+        // copies than the book.
+        let mut restored: HashMap<(String, u8), usize> = HashMap::new();
         for (l, o) in kept_parked {
-            if !self.owners_of(&l).contains(&o) {
+            let n = restored.entry((l.clone(), o)).or_insert(0);
+            *n += 1;
+            if self.owners_of(&l).iter().filter(|&&x| x == o).count() < *n {
                 self.add(&l, o);
             }
-            if !owned_after.contains(&l) {
+            if count_of(owned_after, &l) < self.count(&l) {
                 self.board_tracked.insert(l);
             }
         }
@@ -1174,8 +1227,8 @@ pub enum DupRefusal {
     /// It removes a copy of `line` that an earlier edit of the same batch tried to add and the host
     /// refused: the guest had not heard of the refusal yet, so the copy it removes is not its own.
     RemovesRefused { line: String },
-    /// `per_player` only: it removes, as its own (`- p `), a copy of `line` it does not hold; the
-    /// copy it would take is `owner`'s (None: not known). See `DupGuard::per_player`.
+    /// `per_player` only: it sells (a pure removal of a `p ` line) a copy of `line` it does not
+    /// hold; the copy it would take is `owner`'s (None: not known). See `DupGuard::per_player`.
     RemovesNotHeld { line: String, owner: Option<u8> },
 }
 
@@ -1203,14 +1256,18 @@ impl<'a> DupGuard<'a> {
         Self { board, owned, owners, copies: HashMap::new(), refused: Vec::new(), per_player: false }
     }
 
-    /// B-DUP review finding 2: in `per_player` mode (`on`) a removal the sender sends as its own
-    /// (`- p `) of a line it holds no copy of is refused (`DupRefusal::RemovesNotHeld`). Each Plan
-    /// shows a guest its own copies and `GROUP` lines as `g ` and every other copy as `p `
-    /// (`guest_line_prefix`), and vanilla's guard on the guest refuses edits of `p ` lines, so such a
-    /// removal only comes from a stale view: a guest whose copy was refused in one batch and whose
-    /// refusing Plan had not reached it yet sold that copy in the next batch, and the host would
-    /// remove the only copy left, another player's, while the seller kept the refund. `shared` mode
-    /// is left as it was: there a guest may sell other guests' builds (`decide_edit`).
+    /// B-DUP review finding 2: in `per_player` mode (`on`) a pure removal (a sale: no `owed`, no
+    /// new line that reshapes the removed one) of a `p ` line the sender holds no copy of is refused
+    /// (`DupRefusal::RemovesNotHeld`). Each Plan shows a guest its own copies and `GROUP` lines as
+    /// `g ` and every other copy as `p ` (`guest_line_prefix`), and vanilla's guard on the guest
+    /// refuses a sale of a line it was shown as `p `, so such a sale only comes from a stale view: a
+    /// guest whose copy was refused in one batch and whose refusing Plan had not reached it yet sold
+    /// that copy in the next batch, and the host would remove the only copy left, another player's,
+    /// while the seller kept the refund. Edits send every build of the stage as `p `, whoever built
+    /// it (Gemini review of v0.1.8, finding 1): a cut of a partner line (`owed`) and a snap vertex
+    /// put into one (`- p zone = 4 ...` / `+ p zone = 5 ...`, `build_edit_score`) are vanilla's
+    /// own rewrites and pass. `shared` mode is left as it was: there a guest may sell other
+    /// guests' builds (`decide_edit`).
     pub fn per_player(mut self, on: bool) -> Self {
         self.per_player = on;
         self
@@ -1233,10 +1290,16 @@ impl<'a> DupGuard<'a> {
         self.copies.entry(line.to_string()).or_insert_with(|| board_copy_owners(line, board, owned, owners))
     }
 
-    /// One copy of a line removed by `sender`: its own when it has one (`removal_owners`).
+    /// One copy of a line removed by `sender`: its own when it has one, else a group copy
+    /// (`removal_owners`, Gemini review of v0.1.8 finding 7).
     fn take_one(v: &mut Vec<Option<u8>>, sender: u8) {
         if !v.is_empty() {
-            let i = v.iter().position(|o| *o == Some(sender)).unwrap_or(0);
+            let i = v
+                .iter()
+                .position(|o| *o == Some(sender))
+                .or_else(|| v.iter().position(|o| *o == Some(GROUP)))
+                .or_else(|| v.iter().position(|o| !o.is_some_and(|o| parked_slot(o).is_some())))
+                .unwrap_or(0);
             v.remove(i);
         }
     }
@@ -1250,9 +1313,26 @@ impl<'a> DupGuard<'a> {
                 return Some(DupRefusal::RemovesRefused { line: key });
             }
         }
-        if self.per_player {
-            // Removals sent as the sender's own, counted per line (two `- p L` need two own copies).
-            let own: Vec<String> = info.removed.iter().filter(|r| r.starts_with("p ")).map(|r| canonical_p_line(r)).collect();
+        // Gemini review of v0.1.8, finding 1: every build of the stage is a `p ` line in an edit,
+        // whoever built it, so `- p ` alone does not say "the sender's own". A cut that vanilla
+        // counted in `owed` and a removal that comes back reshaped (a snap vertex, a cut piece) are
+        // vanilla's own rewrites of a partner line; only a pure removal is a sale.
+        if self.per_player && !info.owed.is_some_and(|v| v > 0.0) {
+            let reshaped = |r: &str| {
+                let r = canonical_p_line(r);
+                info.added
+                    .iter()
+                    .filter(|a| crate::players::is_board_line(a))
+                    .any(|a| build_edit_score(&r, &canonical_p_line(a)).is_some())
+            };
+            // Removals sent as `p ` lines with nothing in their place, counted per line (two
+            // `- p L` need two copies the sender holds).
+            let own: Vec<String> = info
+                .removed
+                .iter()
+                .filter(|r| r.starts_with("p ") && !reshaped(r))
+                .map(|r| canonical_p_line(r))
+                .collect();
             let mut seen: HashSet<&str> = HashSet::new();
             for key in &own {
                 if !seen.insert(key.as_str()) {
@@ -2298,17 +2378,23 @@ pub fn batch_base_after_host_tick(
         _ => false,
     };
     let (mut before_left, mut old_left) = (counts(host_before), counts(old_base));
-    host_after
-        .iter()
-        .filter(|l| {
-            if take(&mut before_left, l) {
-                take(&mut old_left, l)
-            } else {
-                owners.count(l) > 0 || piece_of_removed(l)
-            }
-        })
-        .cloned()
-        .collect()
+    // A new copy joins for its builder only while the book has a copy the base does not hold yet
+    // (Gemini review of v0.1.8, nit: a book copy the base held already does not let a second,
+    // unknown copy in).
+    let mut in_base: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<String> = Vec::new();
+    for l in host_after {
+        let keep = if take(&mut before_left, l) {
+            take(&mut old_left, l)
+        } else {
+            owners.count(l) > in_base.get(l.as_str()).copied().unwrap_or(0) || piece_of_removed(l)
+        };
+        if keep {
+            *in_base.entry(l.clone()).or_insert(0) += 1;
+            out.push(l.clone());
+        }
+    }
+    out
 }
 
 /// The owner book as an open batch's Plans must show it (`owners_for_plans`): what `finish_batch`
@@ -2326,13 +2412,29 @@ pub fn batch_plan_book(
     board: &[String],
     actor: u8,
 ) -> Option<OwnerBook> {
-    if multiset_minus(owned, before).is_empty() && multiset_minus(before, owned).is_empty() {
+    // The effective base first: a batch removal of a `board_tracked` line the list never held
+    // changes the book even when the list did not change (Gemini review of v0.1.8, nit).
+    let eff_before = owners.batch_effective_before(before, removes, board);
+    if multiset_minus(owned, &eff_before).is_empty() && multiset_minus(&eff_before, owned).is_empty() {
         return None;
     }
     let mut book = owners.clone();
-    let eff_before = book.batch_effective_before(before, removes, board);
     book.apply_change(&eff_before, owned, actor);
     Some(book)
+}
+
+/// The copies a D-24 sync of the owned list (`owned_now` -> `after`) brought in that an open
+/// batch's base (`base`) must take, so `finish_batch` does not count them as the batch's: each
+/// synced copy, while the base holds fewer copies of its line than `after` (copies counted:
+/// Gemini review of v0.1.8, nit; a second copy of a line the base held once was left out).
+pub fn synced_base_additions(base: &[String], owned_now: &[String], after: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in multiset_minus(after, owned_now) {
+        if count_of(base, l) + count_of(&out, l) < count_of(after, l) {
+            out.push(l.clone());
+        }
+    }
+    out
 }
 
 /// Replace the `money = ` value of an edit text.
@@ -4548,8 +4650,8 @@ mod tests {
         // guest's build there: `decide_edit`), are not refused here.
         assert_eq!(g.check(1, &sell), None);
         assert_eq!(DupGuard::new(&board, &owned, &b).check(2, &sell), None);
-        // A removal of a line shown to the sender as its partner's (no `p `: an `owed` cut) is
-        // left to `decide_edit`.
+        // A removal of a carried line (no `p `: built in an earlier stage) is left to
+        // `decide_edit`. (Cuts of `p ` lines: `review3_f1_per_player_allows_owed_cuts_and_snaps_of_p_lines`.)
         assert_eq!(g.check(2, &edit_info(&format!("- {}\n", &L8[2..]))), None);
         // The host's line, an away (parked) player's, a departed one's and one of unknown builder.
         let host_line = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
@@ -4733,5 +4835,174 @@ mod tests {
         let shown = batch_plan_book(&b, &before, &[], &lines(&[G4C, L4C, L8]), &board, 3).unwrap();
         assert_eq!(shown.get(L8), Some(3));
         assert!(batch_plan_book(&b, &before, &[], &before, &board, 3).is_none());
+    }
+
+    // ---- Gemini review of v0.1.8 (docs/handoff/research/review-v018-gemini.md) ----
+
+    #[test]
+    fn review3_f1_per_player_allows_owed_cuts_and_snaps_of_p_lines() {
+        // Finding 1: every build of the stage is a `p ` line, so a cut (with `owed`) or a snap
+        // rewrite of another player's line is sent as `- p `. Only a pure removal is a stale sale.
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        let (owned, board) = (lines(&[L8]), lines(&[L8, W4C]));
+        let mut g = DupGuard::new(&board, &owned, &b).per_player(true);
+        let piece = "p zone = 4 14504.617 9823.671 14700.000 9823.671 14700.000 9625.251 14504.617 9625.251 1 1 1 1";
+        assert_eq!(g.check(2, &edit_info(&format!("- {L8}\n+ {piece}\nowed = {}\n", money_to_text(50.0)))), None);
+        // `owed` alone (the whole line went): vanilla counted it as the partner's.
+        assert_eq!(g.check(2, &edit_info(&format!("- {L8}\nowed = {}\n", money_to_text(50.0)))), None);
+        let snapped = "p zone = 5 14504.617 9823.671 14759.729 9823.671 14759.729 9724.461 14759.729 9625.251 14504.617 9625.251 1 1 1 1 1";
+        assert_eq!(g.check(2, &edit_info(&format!("- {L8}\n+ {snapped}\n"))), None);
+        assert_eq!(g.check(2, &edit_info(&format!("- {W4C}\n+ p zone = 2 13719.676 10811.434 13900.000 10811.434\nowed = {}\n", money_to_text(9.0)))), None);
+        // A pure removal, or one with `owed = 0` and an unrelated new build, is still refused.
+        let sell = edit_info(&format!("- {L8}\n"));
+        assert!(matches!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { .. })));
+        let sell_build = edit_info(&format!("- {L8}\n+ {G4C}\nowed = 0\n"));
+        assert!(matches!(g.check(2, &sell_build), Some(DupRefusal::RemovesNotHeld { .. })));
+    }
+
+    #[test]
+    fn review3_f2_missing_copies_never_exceed_the_board() {
+        // Finding 2b: the book has two guest copies, the board one: one copy is missing, not two.
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, 2);
+        assert_eq!(b.snapshot_extra_owned(&[], &lines(&[L8])), lines(&[L8]));
+        assert_eq!(b.desired_vanilla_owned_lines(&[], &lines(&[L8])).unwrap().1, lines(&[L8]));
+        assert_eq!(b.effective_vanilla_owned_lines(&[], &lines(&[L8]), false).1, lines(&[L8]));
+        // With no board read, the board_tracked copies all count, as before.
+        b.board_tracked.insert(L8.to_string());
+        assert_eq!(b.snapshot_extra_owned(&[], &[]), lines(&[L8, L8]));
+    }
+
+    #[test]
+    fn review3_f3_host_deleting_an_away_copy_leaves_the_active_copy() {
+        // Finding 3: active player 1 and away slot 3 hold identical copies; under host_controls the
+        // host deletes the away copy (vanilla credits the host directly).
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, parked_owner(3));
+        let two = lines(&[L8, L8]);
+        let one = lines(&[L8]);
+        let hc = b.apply_host_change(&two, &one, &two, &one, &[], true, false);
+        assert_eq!(b.owners_of(L8), &[1], "player 1 keeps its copy");
+        assert_eq!(hc.parked_removed, vec![(L8.to_string(), parked_owner(3))], "the away refund is split");
+        assert!(hc.owned_removed.is_empty(), "{:?}", hc.owned_removed);
+    }
+
+    #[test]
+    fn review3_f3_hidden_away_copy_does_not_take_the_active_copy_out_of_the_lists() {
+        // The away copies are not in the owned list (only player 1's is): an unrelated host build
+        // must leave every copy where it is.
+        let mut b = OwnerBook::default();
+        b.add(L8, parked_owner(3));
+        b.add(L8, parked_owner(3));
+        b.add(L8, 1);
+        let owned = lines(&[L8]);
+        let board = lines(&[L8, L8, L8]);
+        let board_after = lines(&[L8, L8, L8, G4C]);
+        let hc = b.apply_host_change(&owned, &owned, &board, &board_after, &[], true, true);
+        assert!(hc.owned_removed.is_empty() && hc.parked_removed.is_empty(), "{hc:?}");
+        let mut o = b.owners_of(L8).to_vec();
+        o.sort_unstable();
+        assert_eq!(o, vec![1, parked_owner(3), parked_owner(3)]);
+    }
+
+    #[test]
+    fn review3_f4_a_sale_of_the_active_copy_keeps_the_away_copies() {
+        // Finding 4: only player 1's copy is in the owned list; player 1 sells it. The away copies
+        // (one or two of slot 3) stay slot 3's.
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, parked_owner(3));
+        assert_eq!(b.apply_change(&lines(&[L8]), &[], 1), vec![(L8.to_string(), Some(1))]);
+        assert_eq!(b.owners_of(L8), &[parked_owner(3)]);
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, parked_owner(3));
+        b.add(L8, parked_owner(3));
+        b.apply_change(&lines(&[L8]), &[], 1);
+        assert_eq!(b.owners_of(L8), &[parked_owner(3), parked_owner(3)]);
+        // A removal the book cannot tell apart takes a list copy, not an away one.
+        let mut b = OwnerBook::default();
+        b.add(L8, parked_owner(3));
+        b.add(L8, 1);
+        assert_eq!(b.removal_owners(&lines(&[L8]), HOST), vec![Some(1)]);
+    }
+
+    #[test]
+    fn review3_f4_two_kept_away_copies_are_both_restored() {
+        // Finding 4.2: two kept away copies of one slot come back as two, and the line stays
+        // tracked against the board while the list holds fewer copies than the book.
+        let mut b = OwnerBook::default();
+        b.add(L8, parked_owner(3));
+        b.add(L8, parked_owner(3));
+        b.add(L8, 1);
+        let board = lines(&[L8, L8, L8]);
+        let before = lines(&[L8, L8, L8]);
+        let after = lines(&[L8, L8]);
+        // A host tick where the list loses a copy while the board keeps all three (vanilla
+        // re-derived its list): the away copies are neither taken nor reported sold.
+        let hc = b.apply_host_change(&before, &after, &board, &board, &[], true, false);
+        assert_eq!(hc.parked_removed, vec![]);
+        assert_eq!(b.owners_of(L8).iter().filter(|&&o| o == parked_owner(3)).count(), 2, "{:?}", b.owners_of(L8));
+    }
+
+    #[test]
+    fn review3_f5_hidden_away_copy_first_does_not_hide_the_active_copy() {
+        // Finding 5: copy 0 of the book is away, the owned list holds one copy: the active copy
+        // must still be in the effective list.
+        let mut b = OwnerBook::default();
+        b.add(L8, parked_owner(3));
+        b.add(L8, 1);
+        let (keep, extra) = b.effective_vanilla_owned_lines(&lines(&[L8]), &lines(&[L8, L8]), true);
+        let n = keep.iter().filter(|k| **k).count() + extra.len();
+        assert_eq!(n, 1, "keep {keep:?}, extra {extra:?}");
+    }
+
+    #[test]
+    fn review3_f7_a_group_copy_goes_before_another_players_private_copy() {
+        // Finding 7: [player 1, GROUP]; player 2 sells "its" `g ` copy (the group one).
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, GROUP);
+        assert_eq!(b.removal_owners(&lines(&[L8]), 2), vec![Some(GROUP)]);
+        let two = lines(&[L8, L8]);
+        let mut c = b.clone();
+        assert_eq!(c.apply_change(&two, &lines(&[L8]), 2), vec![(L8.to_string(), Some(GROUP))]);
+        assert_eq!(c.owners_of(L8), &[1]);
+        // B-DUP per_player: one group copy lets player 2 remove one copy, not player 1's too.
+        let mut g = DupGuard::new(&two, &two, &b).per_player(true);
+        let sell = edit_info(&format!("- {L8}\n"));
+        assert_eq!(g.check(2, &sell), None);
+        g.apply(2, &sell);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: Some(1) }));
+    }
+
+    #[test]
+    fn review3_f9_copy_counted_nits() {
+        // clear_board_tracked_in: one of two copies in the list keeps the line tracked.
+        let mut b = OwnerBook::default();
+        b.add(L8, 1);
+        b.add(L8, parked_owner(3));
+        b.board_tracked.insert(L8.to_string());
+        b.clear_board_tracked_in(&lines(&[L8]));
+        assert!(b.is_board_tracked(L8));
+        b.clear_board_tracked_in(&lines(&[L8, L8]));
+        assert!(!b.is_board_tracked(L8));
+        // batch_base_after_host_tick: the book's one copy is the one the base held already; a
+        // second copy the host's change brought in is not known to be anyone's.
+        let mut one = OwnerBook::default();
+        one.set(L8, 1);
+        assert_eq!(batch_base_after_host_tick(&lines(&[L8]), &lines(&[L8]), &lines(&[L8, L8]), &one), lines(&[L8]));
+        // batch_plan_book: an unchanged list with a batch removal of a board_tracked line.
+        let mut t = OwnerBook::default();
+        t.set(L8, 1);
+        t.board_tracked.insert(L8.to_string());
+        let shown = batch_plan_book(&t, &[], &lines(&[L8]), &[], &[], 1).expect("the removal is shown");
+        assert_eq!(shown.count(L8), 0);
+        // A synced copy of a line the base holds once joins the base as a second copy.
+        assert_eq!(synced_base_additions(&lines(&[L8]), &lines(&[L8]), &lines(&[L8, L8])), lines(&[L8]));
+        assert!(synced_base_additions(&lines(&[L8, L8]), &lines(&[L8]), &lines(&[L8, L8])).is_empty());
     }
 }

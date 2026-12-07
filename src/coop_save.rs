@@ -1090,11 +1090,9 @@ pub fn partition_snapshot_lines(
     let extra_owned = owners.snapshot_extra_owned(owned_now, board_live);
     let mut all_owned: Vec<String> = Vec::with_capacity(owned_now.len() + extra_owned.len());
     all_owned.extend(owned_now.iter().cloned());
-    for l in &extra_owned {
-        if !owned_now.iter().any(|x| x == l) {
-            all_owned.push(l.clone());
-        }
-    }
+    // `extra_owned` holds only the copies beyond `owned_now` already (copies counted), and vanilla
+    // writes every one of them: each is saved in a slot (Gemini review of v0.1.8, finding 2).
+    all_owned.extend(extra_owned.iter().cloned());
     let mut active: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     let mut parked: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     let mut group: Vec<String> = Vec::new();
@@ -1808,6 +1806,24 @@ mod tests {
         // ... but never with plan_key_mismatch, and never after an in-session stage advance (B1).
         assert!(!guest_cash_report_ready(None, 2, None, 0, 1000 + GUEST_STAGE_CASH_MISSING_MS, 0, true, Some(1000)));
         assert!(!guest_cash_report_ready(Some(1), 2, Some(1), 0, 99_000, 0, false, Some(1000)));
+    }
+
+    #[test]
+    fn review3_snapshot_keeps_an_extra_copy_of_a_line_the_owned_list_holds() {
+        // Gemini review v0.1.8 finding 2: active player 1 and away slot 3 hold identical copies;
+        // the owned list has one. `.progress` gets both copies (owned + extra), so the slots must too.
+        use crate::plan::{parked_owner, OwnerBook};
+        let l = "p zone = 4 1.5 1.5 2.5 1.5 2.5 2.5 1.5 2.5 1 1 1 1".to_string();
+        let mut owners = OwnerBook::default();
+        owners.add(&l, 1);
+        owners.add(&l, parked_owner(3));
+        let owned_now = vec![l.clone()];
+        let board = vec![l.clone(), l.clone()];
+        let snap = partition_snapshot_lines(&owners, &owned_now, &board, &[1], &[3]);
+        assert_eq!(snap.extra_owned, vec![l.clone()]);
+        assert_eq!(snap.total_guest_builds(), owned_now.len() + snap.extra_owned.len());
+        assert_eq!(snap.active.get(&1), Some(&vec![l.clone()]));
+        assert_eq!(snap.parked.get(&3), Some(&vec![l.clone()]));
     }
 
     #[test]
