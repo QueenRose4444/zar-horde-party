@@ -62,6 +62,8 @@ type FnAcceptSessionWithUser =
 type FnCloseSessionWithUser =
     unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity) -> bool;
 type FnMessageRelease = unsafe extern "C" fn(*mut SteamNetworkingMessage);
+type FnNetUtilsAccessor = unsafe extern "C" fn() -> *mut c_void;
+type FnSetGlobalConfigInt32 = unsafe extern "C" fn(*mut c_void, i32, i32) -> bool;
 
 static ORIG_CREATE_LOBBY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ACCEPT_SESSION: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +82,13 @@ static FN_ID_GET64: AtomicUsize = AtomicUsize::new(0);
 static FN_SEND_MSG: AtomicUsize = AtomicUsize::new(0);
 static FN_RECV_MSG: AtomicUsize = AtomicUsize::new(0);
 static FN_MSG_RELEASE: AtomicUsize = AtomicUsize::new(0);
+static FN_NET_UTILS: AtomicUsize = AtomicUsize::new(0);
+static FN_SET_GLOBAL_I32: AtomicUsize = AtomicUsize::new(0);
+/// The `steam_connect_timeout_ms` last handed to Steam (usize::MAX = not yet).
+static APPLIED_CONNECT_TIMEOUT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// `k_ESteamNetworkingConfig_TimeoutInitial` (steamnetworkingtypes.h).
+const CONFIG_TIMEOUT_INITIAL: i32 = 24;
 
 /// Member limit to pass to `ISteamMatchmaking::CreateLobby`: only raises vanilla's 2-player cap
 /// to `configured_max` (`2..=MAX_SUPPORTED_PLAYERS`); any other limit passes through unchanged.
@@ -98,6 +107,7 @@ unsafe extern "C" fn detour_create_lobby(
         st.local_config.max_players
     };
     let patched = lobby_member_limit(max_members, configured);
+    unsafe { ensure_connect_timeout() };
     mod_log!(
         "Steam CreateLobby intercepted: lobby_type={lobby_type}, max_members {max_members} -> {patched}"
     );
@@ -169,6 +179,8 @@ pub unsafe fn install() -> Result<usize, String> {
     resolve!(FN_SEND_MSG, "SteamAPI_ISteamNetworkingMessages_SendMessageToUser");
     resolve!(FN_RECV_MSG, "SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel");
     resolve!(FN_MSG_RELEASE, "SteamAPI_SteamNetworkingMessage_t_Release");
+    resolve!(FN_NET_UTILS, "SteamAPI_SteamNetworkingUtils_SteamAPI_v004");
+    resolve!(FN_SET_GLOBAL_I32, "SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32");
 
     let mut installed = 0usize;
 
@@ -212,6 +224,33 @@ pub unsafe fn install() -> Result<usize, String> {
     }
 
     Ok(installed)
+}
+
+/// T-101: give a new Steam connection `[network] steam_connect_timeout_ms` to set up instead of
+/// Steam's 10 s (the guest's session request has taken up to 7.1 s to reach the host). Global, so
+/// it applies to every session made after it; called before vanilla's sends, at lobby creation
+/// and from the menu, and again only when the setting changes. 0 = leave Steam's value.
+pub unsafe fn ensure_connect_timeout() {
+    let Some(want) = state::try_lock().map(|st| st.local_config.steam_connect_timeout_ms as usize) else {
+        return;
+    };
+    if APPLIED_CONNECT_TIMEOUT.load(Ordering::Relaxed) == want || want == 0 {
+        return;
+    }
+    let (fu, fs) = (FN_NET_UTILS.load(Ordering::Relaxed), FN_SET_GLOBAL_I32.load(Ordering::Relaxed));
+    if fu == 0 || fs == 0 || !unsafe { steam_ready() } {
+        return;
+    }
+    let accessor: FnNetUtilsAccessor = unsafe { std::mem::transmute(fu) };
+    let utils = unsafe { accessor() };
+    if utils.is_null() {
+        return;
+    }
+    let set: FnSetGlobalConfigInt32 = unsafe { std::mem::transmute(fs) };
+    let ok = unsafe { set(utils, CONFIG_TIMEOUT_INITIAL, want as i32) };
+    // Mark it either way: a Steam that refuses it (an emulator) is not asked every frame.
+    APPLIED_CONNECT_TIMEOUT.store(want, Ordering::Relaxed);
+    mod_log!("Steam connect timeout (TimeoutInitial) set to {want} ms: ok={ok}.");
 }
 
 /// Same test vanilla makes at every Steam call site (e.g. 0x1400bbd2b): Steam up and the

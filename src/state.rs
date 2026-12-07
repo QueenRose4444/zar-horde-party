@@ -1186,6 +1186,16 @@ pub fn init(config: ModConfig, game_dir: PathBuf) {
     let _ = STATE.get_or_init(|| Mutex::new(ModState::new(config, game_dir)));
 }
 
+/// `lock` that never waits: None while the state is held (e.g. by this thread further up the
+/// stack). For callers inside vanilla functions the mod itself may call with the lock held.
+pub fn try_lock() -> Option<std::sync::MutexGuard<'static, ModState>> {
+    match STATE.get()?.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 pub fn lock() -> std::sync::MutexGuard<'static, ModState> {
     STATE
         .get()

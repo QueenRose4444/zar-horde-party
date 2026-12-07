@@ -628,6 +628,7 @@ unsafe fn host_ensure_steam_vanilla_peer() {
 
 /// Detour for `sub_1400608a0` (`link_send`).
 unsafe extern "C" fn detour_link_send(slice: *const OdinSlice<u8>, ctx: *mut c_void) {
+    unsafe { steam_lobby::ensure_connect_timeout() };
     let link_kind = unsafe { *game::ptr_at::<u8>(rva::LINK_KIND) };
     let link_state = unsafe { *game::ptr_at::<u8>(rva::LINK_STATE) };
 

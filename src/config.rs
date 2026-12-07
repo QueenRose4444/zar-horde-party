@@ -183,6 +183,11 @@ pub struct ModConfig {
     /// Host: a connection that took a player slot and has not said Hello after this long is
     /// dropped, so a stuck join does not keep the slot (0 = never). Review finding 7.
     pub hello_timeout_ms: u32,
+    /// Steam: how long a new Steam connection may take to set up before it fails
+    /// (`k_ESteamNetworkingConfig_TimeoutInitial`, Steam's default 10 000 ms). Real Steam took
+    /// up to 7.1 s to deliver a guest's session request (T-101), so the default is raised.
+    /// 0 = leave Steam's own value.
+    pub steam_connect_timeout_ms: u32,
     /// Co-op saves (v0.1.3, host setting): match players to their saved builds and money by a
     /// stable player ID (SteamID64 over Steam, `[identity] player_id` over direct IP). false =
     /// by join order, as before.
@@ -229,6 +234,7 @@ impl Default for ModConfig {
             battle_stall_timeout_ms: 30_000,
             battle_load_timeout_ms: 0,
             hello_timeout_ms: 120_000,
+            steam_connect_timeout_ms: 30_000,
             player_ids: true,
             unknown_players: crate::coop_book::UnknownPlayers::TakeOver,
             absent_builds: AbsentBuildsMode::HostControls,
@@ -332,6 +338,9 @@ battle_load_timeout_ms = 0
 # Host: a connection that has not finished joining (no Hello from its game) after this many ms is
 # dropped, so it does not keep a player slot. 0 = never.
 hello_timeout_ms = 120000
+# Steam co-op: how long a new connection may take to set up before it fails (Steam's own default
+# is 10000). Joining over Steam has taken up to 7 seconds. 0 = leave Steam's value.
+steam_connect_timeout_ms = 30000
 
 [saves]
 # Per-player co-op saves (the host's settings count). The mod keeps who built what and each
@@ -627,6 +636,11 @@ impl ModConfig {
                 ("network", "battle_load_timeout_ms") => {
                     if let Ok(n) = val.parse::<u32>() {
                         cfg.battle_load_timeout_ms = if n == 0 { 0 } else { n.clamp(30_000, 3_600_000) };
+                    }
+                }
+                ("network", "steam_connect_timeout_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.steam_connect_timeout_ms = if n == 0 { 0 } else { n.clamp(10_000, 120_000) };
                     }
                 }
                 ("network", "hello_timeout_ms") => {
@@ -992,6 +1006,13 @@ battle_load_timeout_ms = 5
 hello_timeout_ms = 5
 ");
         assert_eq!((c.battle_load_timeout_ms, c.hello_timeout_ms), (30_000, 10_000));
+    }
+
+    #[test]
+    fn steam_connect_timeout() {
+        assert_eq!(ModConfig::default().steam_connect_timeout_ms, 30_000);
+        let get = |v: &str| ModConfig::parse(&format!("[network]\nsteam_connect_timeout_ms = {v}\n")).steam_connect_timeout_ms;
+        assert_eq!((get("0"), get("5"), get("45000"), get("999999"), get("x")), (0, 10_000, 45_000, 120_000, 30_000));
     }
 
     #[test]

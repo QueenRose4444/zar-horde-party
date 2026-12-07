@@ -345,6 +345,7 @@ static ORIG_MAIN_MENU: AtomicUsize = AtomicUsize::new(0);
 /// Detour for the main menu's buttons: with three or more players the co-op button shows the
 /// player count ("3P  CONNECTED") instead of a roster label cut at 16 bytes.
 unsafe extern "C" fn detour_main_menu(ctx: *mut c_void) {
+    unsafe { crate::hooks::steam_lobby::ensure_connect_timeout() };
     type FnMenu = unsafe extern "C" fn(*mut c_void);
     let orig: FnMenu = unsafe { std::mem::transmute(ORIG_MAIN_MENU.load(Ordering::Relaxed)) };
     let in_coop = unsafe { *game::ptr_at::<u8>(rva::COOP_PHASE) } != 0 && !state::vanilla_session();
