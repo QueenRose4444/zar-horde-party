@@ -1071,18 +1071,21 @@ impl OwnerBook {
         }
 
         let mut out = HostChange { board_changed, ..HostChange::default() };
-        let mut parked_excluded: HashSet<String> = HashSet::new();
+        // The parked copies (and their replacements) are taken out of the lists `apply_change` sees,
+        // one copy per parked entry: an active player's identical copy stays in (review of T-106:
+        // filtering by text dropped it, and the parked copy took its place).
+        let mut parked_excluded: Vec<String> = Vec::new();
         for (l, _) in &kept_parked {
-            parked_excluded.insert(l.clone());
+            parked_excluded.push(l.clone());
         }
         for (((old, owner), m), extras) in gone_parked.into_iter().zip(matched).zip(split_extras) {
-            parked_excluded.insert(old.clone());
+            parked_excluded.push(old.clone());
             self.remove_copy(&old, owner);
             match m {
                 Some(new) => {
-                    parked_excluded.insert(new.clone());
+                    parked_excluded.push(new.clone());
                     for e in &extras {
-                        parked_excluded.insert(e.clone());
+                        parked_excluded.push(e.clone());
                     }
                     // A cut/reshaped zone that shrank lost area and generated a partial refund.
                     if base_kind(&old) == "zone"
@@ -1107,8 +1110,8 @@ impl OwnerBook {
         }
 
         // Run normal `apply_change` for non-parked lines in `OWNED_LINES`.
-        let np_before: Vec<String> = owned_before.iter().filter(|l| !parked_excluded.contains(*l)).cloned().collect();
-        let np_after: Vec<String> = owned_after.iter().filter(|l| !parked_excluded.contains(*l)).cloned().collect();
+        let np_before: Vec<String> = multiset_minus(owned_before, &parked_excluded).into_iter().cloned().collect();
+        let np_after: Vec<String> = multiset_minus(owned_after, &parked_excluded).into_iter().cloned().collect();
         out.owned_removed = self.apply_change(&np_before, &np_after, HOST);
 
         // Restore kept and updated parked entries; mark board_tracked whenever absent from OWNED_LINES.
@@ -4096,6 +4099,30 @@ mod tests {
         let hc = p.apply_host_change(&owned, &[], &one, &gone, &[], true, false);
         assert_eq!(hc.parked_removed, vec![(L4C.to_string(), parked_owner(3))]);
         assert_eq!(p.count(L4C), 0);
+    }
+
+    #[test]
+    fn t106_review_parked_copy_does_not_take_an_active_players_identical_copy() {
+        // Review finding 1: P2 (1) and P4 own identical lines, P4 left (parked). A host tick,
+        // even an unrelated one, must keep P2's copy: filtering the parked line by text dropped it.
+        let mut b = OwnerBook::default();
+        b.add(L4C, 1);
+        b.add(L4C, parked_owner(3));
+        let owned = lines(&[L4C, L4C]);
+        let board = lines(&[G4C, L4C, W4C, L4C]);
+        let hc = b.apply_host_change(&owned, &owned, &board, &board, &[], true, false);
+        assert!(hc.parked_removed.is_empty() && hc.parked_updated.is_empty(), "{hc:?}");
+        let mut o = b.owners_of(L4C).to_vec();
+        o.sort_unstable();
+        let mut want = vec![1, parked_owner(3)];
+        want.sort_unstable();
+        assert_eq!(o, want);
+        // And after an unrelated host build.
+        let board2 = lines(&[G4C, L4C, W4C, L4C, "p wall = 2 1 1 2 2"]);
+        let hc = b.apply_host_change(&owned, &owned, &board, &board2, &[], true, false);
+        assert!(hc.parked_removed.is_empty(), "{hc:?}");
+        assert_eq!(b.count(L4C), 2);
+        assert!(b.owners_of(L4C).contains(&1));
     }
 
     #[test]

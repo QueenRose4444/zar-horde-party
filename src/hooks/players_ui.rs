@@ -309,6 +309,11 @@ fn copy_owner(st: &ModState, is_host: bool, owned: &[String], me: u8, line: &str
         }
         return Some(plan::HOST);
     }
+    // The host's owner map names each copy (T-106 review: with map [1, 2] guest 2 must not show
+    // both copies as its own); `me` only for a line the map does not know yet.
+    if let Some(o) = st.owner_map.get(&crate::players::line_hash(line)).and_then(|v| v.get(k)) {
+        return Some(*o);
+    }
     if k < plan::count_of(owned, line) {
         Some(me)
     } else {

@@ -115,11 +115,15 @@ pub fn line_hash(line: &str) -> u64 {
     h
 }
 
-/// Order-independent digest of an owner map (to send it only when it changed).
+/// Digest of an owner map (to send it only when it changed): independent of the order of lines,
+/// but not of the order of one line's copies (T-106 review: `[1, 2]` -> `[2, 1]` must re-send).
 pub fn owner_map_digest(entries: &[(u64, u8)]) -> u64 {
     let mut d = entries.len() as u64;
+    let mut copy_no: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     for (h, p) in entries {
-        d = d.wrapping_add(h.rotate_left(u32::from(*p) % 64) ^ (u64::from(*p) << 56));
+        let k = copy_no.entry(*h).or_insert(0);
+        d = d.wrapping_add(h.rotate_left(u32::from(*p) % 64) ^ (u64::from(*p) << 56) ^ (*k << 48));
+        *k += 1;
     }
     d
 }
