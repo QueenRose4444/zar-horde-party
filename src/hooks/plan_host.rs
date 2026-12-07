@@ -557,6 +557,9 @@ fn guest_cash_term(cfg: &crate::config::ModConfig, n: usize, ctx: *mut c_void) -
 /// Host: hold a guest's PLAN_EDIT back; vanilla gets one sender's batch per coop tick.
 pub fn queue_edit(sender: u8, payload: &[u8]) {
     let mut st = state::lock();
+    if let (Some(m), Some(slot)) = (PlanMsg::decode(payload), st.planners.get_mut(sender as usize)) {
+        slot.note_edit_seq(m.a);
+    }
     st.plan_edits.push_back((sender, payload.to_vec()));
 }
 
@@ -671,6 +674,8 @@ struct PreBatch {
     converted: usize,
     /// B-DUP notices for the sender, sent once vanilla has answered the batch.
     notices: Vec<String>,
+    /// B-DUP: the sender's refused copies to remember after this batch (`plan::RefusedCopy`).
+    dup_refused: Vec<plan::RefusedCopy>,
 }
 
 /// The host's player count its guest cash mirrors are for, and the stage-cash term per count
@@ -682,18 +687,19 @@ type Frames<'a> = Option<(usize, &'a dyn Fn(usize) -> f32)>;
 /// MONEY_FRAME notes between its edits: each edit's money is moved into the host's count from the
 /// count the guest's money was for when it sent that edit (review finding 2).
 /// B-DUP: an edit that adds an exact copy of a line someone else owns on `board` (the host's board
-/// lines; `owned` = its owned list) is refused, with a notice for the sender (`plan::DupGuard`); in
-/// `per_player` mode so is a removal, as the sender's own, of a line it holds no copy of (review
-/// finding 2: a refused copy sold in the next batch).
+/// lines; `owned` = its owned list) is refused, with a notice for the sender (`plan::DupGuard`), and
+/// remembered (`PreBatch::dup_refused`); so is a removal of a refused copy's line beyond the copies
+/// the sender holds, sent before the sender can have seen the refusal (review finding 2: a refused
+/// copy sold in the next batch).
 fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames, board: &[String], owned: &[String]) -> PreBatch {
     let shared = shared(st);
-    let mut dups = plan::DupGuard::new(board, owned, &st.owners).per_player(!shared);
+    let slot = &st.planners[sender as usize];
+    let mut dups = plan::DupGuard::new(board, owned, &st.owners).remembering(slot.dup_refused.clone());
     // The book as the batch's accepted edits leave it: a later edit's removals are judged after
     // the earlier ones (Gemini review of v0.1.8 finding 6: a second sale of `[1, 2]` was taken as
     // the seller's own again).
     let mut book = st.owners.clone();
     let present_guests = st.active_guests();
-    let slot = &st.planners[sender as usize];
     let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
     let mut out = PreBatch {
         fed: Vec::new(),
@@ -706,6 +712,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
         frame: slot.money_n,
         converted: 0,
         notices: Vec::new(),
+        dup_refused: Vec::new(),
     };
     for e in edits {
         if let Some(n) = crate::protocol::decode_money_frame(&e) {
@@ -736,6 +743,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
             }
         }
         out.edit_bases.push((m.a, base));
+        dups.at_edit(m.a);
         let decision = match dups.check(sender, &info) {
             Some(why) => {
                 let reason = match &why {
@@ -751,23 +759,14 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
                     }
                     plan::DupRefusal::RemovesRefused { line } => {
                         mod_log!(
-                            "Plan: edit #{} from player {sender} removes the {} copy the host refused earlier in this batch: refused (B-DUP).",
+                            "Plan: edit #{} from player {sender} removes the {} copy the host refused before it can have heard so; the copy left is not its own: refused (B-DUP).",
                             m.a,
                             plan::line_kind(line)
                         );
                         "it removes a copy the host refused (B-DUP)"
                     }
-                    plan::DupRefusal::RemovesNotHeld { line, owner } => {
-                        let who = owner.map_or_else(|| "another player".to_string(), |o| st.name_of(o));
-                        mod_log!(
-                            "Plan: edit #{} from player {sender} removes, as its own, a {} it holds no copy of; the copy left is {who}'s (owner {owner:?}): refused (B-DUP).",
-                            m.a,
-                            plan::line_kind(line)
-                        );
-                        "it removes a copy it does not hold (B-DUP)"
-                    }
                 };
-                dups.refuse(&why);
+                dups.refuse(&why, m.a, &info);
                 EditDecision::Refuse(reason)
             }
             None => plan::decide_edit(m.a, sender, &info, &text, &book, base, shared, &present_guests),
@@ -802,6 +801,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
         base = SaleBase::after(&info);
     }
     out.last = base;
+    out.dup_refused = dups.into_memory();
     out
 }
 
@@ -1737,13 +1737,13 @@ fn owners_for_plans<'a>(st: &'a ModState, plan_board: &[String]) -> std::borrow:
     }
 }
 
-/// One guest's copy of a host Plan payload.
-unsafe fn plan_for(st: &ModState, msg: &PlanMsg, pid: u8) -> Vec<u8> {
+/// One guest's copy of a host Plan payload, and the ack it carries.
+unsafe fn plan_for(st: &ModState, msg: &PlanMsg, pid: u8) -> (Vec<u8>, u32) {
     let v = unsafe { recipient_vals(st, pid, msg.flag) };
     let owners = owners_for_plans(st, &plan::board_lines_of_text(&msg.text_str()));
     let text = plan::rewrite_plan_text(&msg.text_str(), pid, &owners, shared(st), &v);
     let m = PlanMsg { b: v.ack, flag: u8::from(v.batch_refused), text: text.into_bytes(), ..msg.clone() };
-    m.encode()
+    (m.encode(), v.ack)
 }
 
 /// Host: vanilla is sending a Plan. Send each guest (or only `target`) its own copy.
@@ -1770,24 +1770,27 @@ pub unsafe fn host_send_plan(payload: &[u8], target: Option<u8>) {
             Some(p) => vec![p],
             None => st.active_guests(),
         };
-        targets
-            .into_iter()
-            .map(|p| {
-                let body = unsafe { plan_for(&st, &msg, p) };
-                if crate::logger::verbose() {
-                    if let Some(m) = PlanMsg::decode(&body) {
-                        mod_log!(
-                            "Plan v{} -> player {p}: ack {} flag {}: {}",
-                            m.a,
-                            m.b,
-                            m.flag,
-                            plan::oneline(&m.text_str())
-                        );
-                    }
+        let mut pkts = Vec::with_capacity(targets.len());
+        for p in targets {
+            let (body, ack) = unsafe { plan_for(&st, &msg, p) };
+            if crate::logger::verbose() {
+                if let Some(m) = PlanMsg::decode(&body) {
+                    mod_log!(
+                        "Plan v{} -> player {p}: ack {} flag {}: {}",
+                        m.a,
+                        m.b,
+                        m.flag,
+                        plan::oneline(&m.text_str())
+                    );
                 }
-                (p, body)
-            })
-            .collect()
+            }
+            // B-DUP: the refused copies this Plan tells the guest about (`PlannerSlot::plan_sent`).
+            if let Some(slot) = st.planners.get_mut(p as usize) {
+                slot.plan_sent(ack);
+            }
+            pkts.push((p, body));
+        }
+        pkts
     };
     for (p, w) in pkts {
         unsafe { transport::host_send_raw_to_peer(p, &w) };
@@ -1798,7 +1801,7 @@ pub unsafe fn host_send_plan(payload: &[u8], target: Option<u8>) {
 pub unsafe fn plan_for_new_guest(cached: &[u8], pid: u8) -> Vec<u8> {
     let Some(msg) = PlanMsg::decode(cached) else { return cached.to_vec() };
     let st = state::lock();
-    unsafe { plan_for(&st, &msg, pid) }
+    unsafe { plan_for(&st, &msg, pid) }.0
 }
 
 /// Host: one battle member's copy of START_BATTLE: its own `gitem` (the battle table loadout) and
@@ -1884,6 +1887,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
                 let pre = preprocess_batch(&st, sender, edits, frames, &board, &owned);
                 st.planners[sender as usize].money_n = pre.frame;
+                st.planners[sender as usize].dup_refused = pre.dup_refused;
                 unsafe { clear_live_refused() };
                 // In the Plan vanilla sends for this batch (inside the tick) already.
                 st.planners[sender as usize].add_refused(&pre.mod_refused);
@@ -2226,21 +2230,46 @@ mod tests {
 
     #[test]
     fn bdup_review2_a_refused_copy_sold_in_the_next_batch_is_refused() {
-        // Player 2's copy of player 1's zone was refused in the batch before; its refusing Plan had
-        // not reached it, so it sells "its" copy: the only copy left is player 1's.
+        // Player 2's copy of player 1's zone is refused in batch N; its refusing Plan has not
+        // reached it, so in batch N+1 it sells "its" copy: the only copy left is player 1's.
         let zone = "p zone = 4 14504.617 9823.671 14759.729 9823.671 14759.729 9625.251 14504.617 9625.251 1 1 1 1";
         let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
         st.owners.set(zone, 1);
         let board = vec![zone.to_string()];
         let owned = board.clone();
+        let copy = edit(2, 900.0, &format!("+ {zone}\n"));
+        st.planners[2].note_edit_seq(2);
+        let pre = preprocess_batch(&st, 2, vec![copy], None, &board, &owned);
+        assert_eq!(pre.mod_refused, vec![2]);
+        st.planners[2].dup_refused = pre.dup_refused;
+        // Edit 3 had reached the host when batch N's Plan (ack 2) went out: the guest does not
+        // apply that Plan, so it ties nothing.
+        st.planners[2].note_edit_seq(3);
+        st.planners[2].plan_sent(2);
         let sell = edit(3, 1000.0, &format!("- {zone}\n"));
         let pre = preprocess_batch(&st, 2, vec![sell.clone()], None, &board, &owned);
         assert_eq!(pre.mod_refused, vec![3]);
         assert!(pre.fed.is_empty() && pre.removes.is_empty() && pre.notices.is_empty());
+        assert_eq!(pre.dup_refused.len(), 1, "still remembered");
         // Player 1 selling its own zone is fed.
         let pre = preprocess_batch(&st, 1, vec![sell], None, &board, &owned);
         assert!(pre.mod_refused.is_empty());
         assert_eq!(pre.removes, vec![zone.to_string()]);
+
+        // Batch N+1's Plan acks 3, every edit player 2 sent: it applies that Plan, and its board no
+        // longer shows the copy. Edit 4 is still judged (it may have left first); by edit 5 the
+        // memory is gone.
+        st.planners[2].plan_sent(3);
+        let sell4 = edit(4, 1000.0, &format!("- {zone}\n"));
+        assert_eq!(preprocess_batch(&st, 2, vec![sell4], None, &board, &owned).mod_refused, vec![4]);
+        let sell5 = edit(5, 1000.0, &format!("- {zone}\n"));
+        let pre = preprocess_batch(&st, 2, vec![sell5], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert!(pre.dup_refused.is_empty());
+        // The guest leaving forgets it too.
+        st.planners[2].dup_refused = vec![plan::RefusedCopy { line: zone.to_string(), copies: 1, seq: 2, plan_ack: None }];
+        st.forget_planner(2);
+        assert!(st.planners[2].dup_refused.is_empty());
     }
 
     /// Player 1's zone (the live step 8 zone): a square, right edge at x = 14759.729.
@@ -2301,13 +2330,43 @@ mod tests {
         let snap = edit(7, 900.0, &format!("- {HOST_WALL}\n+ {wall_snapped}\n+ {mine}\n"));
         let pre = preprocess_batch(&st, 2, vec![snap], None, &board, &owned);
         assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
-        // A stale sale of a copy it does not hold is still refused, and so is one sent with an
-        // unrelated new build (no `owed`, nothing that reshapes the removed line).
+        // Without a refused copy remembered, a removal of player 1's zone is vanilla's to judge.
         let sell = edit(8, 1000.0, &format!("- {P1_ZONE}\n"));
+        assert!(preprocess_batch(&st, 2, vec![sell.clone()], None, &board, &owned).mod_refused.is_empty());
+        // A stale sale of a copy the host refused player 2 is still refused, and so is one sent
+        // with an unrelated new build (no `owed`, nothing that reshapes the removed line).
+        let mut st = st;
+        st.planners[2].dup_refused = vec![plan::RefusedCopy { line: P1_ZONE.to_string(), copies: 1, seq: 7, plan_ack: None }];
         assert_eq!(preprocess_batch(&st, 2, vec![sell], None, &board, &owned).mod_refused, vec![8]);
         let far = "p garrison = 1000.5 1000.5 1";
         let sell = edit(9, 1000.0, &format!("- {P1_ZONE}\n+ {far}\n"));
         assert_eq!(preprocess_batch(&st, 2, vec![sell], None, &board, &owned).mod_refused, vec![9]);
+    }
+
+    #[test]
+    fn bdup_review4_refunding_a_zone_takes_a_partners_gate_and_pick_with_no_owed() {
+        // Vanilla's host check (`sub_1403c48a0`) lets a guest's edit remove another player's
+        // `p gate` near a removed zone and `p pick` when a zone was removed, with no `owed`:
+        // player 2 refunds its own zone, and player 1's gate and pick on it go with it.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        let zone = "p zone = 4 14759.729 9823.671 14900.000 9823.671 14900.000 9625.251 14759.729 9625.251 1 1 1 1";
+        let gate = "p gate = 14830.000 9823.671 1";
+        let pick = "p pick = 14830.000 9700.000 3";
+        st.owners.set(zone, 2);
+        st.owners.set(gate, 1);
+        st.owners.set(pick, 1);
+        let board = vec![P1_ZONE.to_string(), zone.to_string(), gate.to_string(), pick.to_string()];
+        let owned = board.clone();
+        let refund = edit(12, 1400.0, &format!("- {zone}\n- {gate}\n- {pick}\n"));
+        let pre = preprocess_batch(&st, 2, vec![refund.clone()], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.fed.len(), 1);
+        assert_eq!(pre.removes.len(), 3);
+        // A refused copy of another line remembered for player 2 changes nothing.
+        st.planners[2].dup_refused = vec![plan::RefusedCopy { line: P1_ZONE.to_string(), copies: 1, seq: 11, plan_ack: None }];
+        let pre = preprocess_batch(&st, 2, vec![refund], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty(), "refused: {:?}", pre.mod_refused);
+        assert_eq!(pre.dup_refused.len(), 1, "kept: no Plan has been sent since");
     }
 
     #[test]
