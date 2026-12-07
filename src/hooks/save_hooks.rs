@@ -111,6 +111,7 @@ struct PendingApply {
     refund_share: f64,
     takeovers: Vec<(u8, u8)>,
     failed: Vec<u8>,
+    invalid_absent: Vec<String>,
     book_n: u32,
     n_now: u32,
     host_carry: Option<f64>,
@@ -759,6 +760,7 @@ pub unsafe fn load_if_pending(_ctx: *mut c_void, why: &str) {
             refund_share: plan.refund_share,
             takeovers: plan.takeovers.clone(),
             failed: plan.failed.clone(),
+            invalid_absent: plan.invalid_absent.clone(),
             book_n,
             n_now,
             host_carry,
@@ -893,13 +895,16 @@ unsafe fn apply_after_resume() {
             let builds = count.get(pid).copied().unwrap_or(0);
             tell_all.push(coop_save::takeover_notice(&st.name_of(*pid), &session.slot_label(*slot), builds));
         }
-        if !a.failed.is_empty() {
+        if !a.failed.is_empty() || !a.invalid_absent.is_empty() {
             if let Some(s) = st.saves.as_mut()
                 && !s.fail_told
             {
                 s.fail_told = true;
                 for pid in &a.failed {
                     tell_host.push(coop_save::invariant_notice(&st.name_of(*pid)));
+                }
+                for label in &a.invalid_absent {
+                    tell_host.push(coop_save::invalid_absent_notice(label));
                 }
             }
         }

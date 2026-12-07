@@ -530,6 +530,7 @@ fn empty_book(stem: &str) -> CoopBook {
         money_players: 0,
         slots: Vec::new(),
         group_lines: Vec::new(),
+        invalid_slots: Vec::new(),
     }
 }
 
@@ -611,6 +612,9 @@ pub struct LoadPlan {
     pub log: Vec<String>,
     /// Session players made fresh because a money or build check failed.
     pub failed: Vec<u8>,
+    /// Display labels of invalid save slots whose players are not present in this session (T-88),
+    /// for notices to the host (their builds were moved to the shared group).
+    pub invalid_absent: Vec<String>,
     /// (session player, slot) of every takeover, for the notice.
     pub takeovers: Vec<(u8, u8)>,
     /// Saved lines per owner key (slot, or `plan::GROUP`), to match against the owned list.
@@ -618,14 +622,16 @@ pub struct LoadPlan {
 }
 
 /// One joiner's outcome applied to the book on its own, checked against the money and builds
-/// invariant (`coop_book::check_invariant`). On a failure the joiner is made fresh instead.
+/// invariant (`coop_book::check_invariant`). On a failure the joiner is made fresh instead; the
+/// host slot (`HOST_SLOT`) is never moved to `absent` or parked.
 fn checked_steps(before: &CoopBook, a: &Assignment, fresh_cash: f64, log: &mut Vec<String>, failed: &mut Vec<u8>) -> (CoopBook, Assignment) {
     let mut working = before.clone();
     let mut out = a.clone();
     for i in 0..a.per_joiner.len() {
+        let pid = a.per_joiner[i].0;
         let j = a.joiners.get(i).cloned();
         let one = |outcome: Outcome| Assignment {
-            per_joiner: vec![(a.per_joiner[i].0, outcome)],
+            per_joiner: vec![(pid, outcome)],
             absent: Vec::new(),
             log: Vec::new(),
             joiners: j.clone().into_iter().collect(),
@@ -634,10 +640,16 @@ fn checked_steps(before: &CoopBook, a: &Assignment, fresh_cash: f64, log: &mut V
         match coop_book::check_invariant(&working, &next, fresh) {
             Ok(()) => working = next,
             Err(e) => {
-                let pid = a.per_joiner[i].0;
                 log.push(format!("{e} (session {pid}: made fresh)"));
-                failed.push(pid);
+                if !failed.contains(&pid) {
+                    failed.push(pid);
+                }
+                if pid == HOST_SLOT {
+                    // The host's slot must never be parked or unassigned.
+                    continue;
+                }
                 if let Outcome::Known { original } | Outcome::TakeOver { original, .. } = a.per_joiner[i].1
+                    && original != HOST_SLOT
                     && !out.absent.contains(&original)
                 {
                     out.absent.push(original);
@@ -692,6 +704,7 @@ pub fn refund_money_to_team(book: &mut CoopBook, absent: &[u8], present: &[u8], 
 pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
     let mut log = Vec::new();
     let mut failed = Vec::new();
+    let mut invalid_absent = Vec::new();
     let host = input.joiners.first().cloned().unwrap_or(Joiner { session_slot: 0, id: None, name: String::new(), provisional: false });
     let p = input.progress;
     let kind_now = if p.resume_board { ResumeKind::Board } else { ResumeKind::Start };
@@ -723,9 +736,70 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
             }
         }
     };
+    // T-88: validate every slot individually (covers books built in memory as well as from_ini).
+    // Invalid slots have their builds moved to `group_lines` and are isolated from valid slots.
+    if source == Source::Sidecar {
+        book.sanitize_slots();
+        for inv in &book.invalid_slots {
+            let label = if inv.name.trim().is_empty() {
+                format!("Player {}", u32::from(inv.slot) + 1)
+            } else {
+                inv.name.clone()
+            };
+            log.push(format!(
+                "INVARIANT FAIL: slot {} ({label}) has invalid money ({}); builds moved to shared group and player starts fresh.",
+                inv.slot, inv.reason
+            ));
+        }
+    }
     if book.slot(HOST_SLOT).is_none() {
         let host_granted = book.resume_kind == ResumeKind::Board;
         book.slots.insert(0, slot_record(HOST_SLOT, &host, host_granted));
+    }
+    // T-88: record which present joiners belong to an invalid slot (so they get a host notice)
+    // and which invalid slots have no present player here.
+    let mut matched_invalid_slots: Vec<u8> = Vec::new();
+    if source == Source::Sidecar && !book.invalid_slots.is_empty() {
+        for j in &input.joiners {
+            let hit = if j.session_slot == HOST_SLOT {
+                book.invalid_slots.iter().find(|inv| inv.slot == HOST_SLOT).map(|inv| inv.slot)
+            } else if input.cfg.player_ids {
+                let valid_known = j.id.is_some_and(|id| book.slots.iter().any(|s| s.ids.contains(&id)));
+                if valid_known {
+                    None
+                } else {
+                    j.id.and_then(|id| {
+                        book.invalid_slots
+                            .iter()
+                            .find(|inv| inv.slot != HOST_SLOT && inv.ids.contains(&id))
+                            .map(|inv| inv.slot)
+                    })
+                }
+            } else {
+                book.invalid_slots
+                    .iter()
+                    .find(|inv| inv.slot != HOST_SLOT && inv.slot == j.session_slot)
+                    .map(|inv| inv.slot)
+            };
+            if let Some(inv_slot) = hit {
+                if !failed.contains(&j.session_slot) {
+                    failed.push(j.session_slot);
+                }
+                if !matched_invalid_slots.contains(&inv_slot) {
+                    matched_invalid_slots.push(inv_slot);
+                }
+            }
+        }
+        for inv in &book.invalid_slots {
+            if !matched_invalid_slots.contains(&inv.slot) {
+                let label = if inv.name.trim().is_empty() {
+                    format!("Player {}", u32::from(inv.slot) + 1)
+                } else {
+                    inv.name.clone()
+                };
+                invalid_absent.push(label);
+            }
+        }
     }
     let guests_here: Vec<&Joiner> = input.joiners.iter().filter(|j| j.session_slot != 0).collect();
     // Option B: the guests' money is shared out evenly; each guest is a fresh slot holding its share.
@@ -783,8 +857,20 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
             holder.insert(s, *pid);
         }
     }
+    // Resolved invalid slots whose player is present now hold a fresh slot: drop them from
+    // `invalid_slots` so only still-away invalid slots remain remembered for late joins.
+    if !matched_invalid_slots.is_empty() {
+        after.invalid_slots.retain(|inv| !matched_invalid_slots.contains(&inv.slot));
+    }
+    // The host slot is always held by session 0 and must never be parked (T-88).
+    holder.entry(HOST_SLOT).or_insert(host.session_slot);
     // Absent slots: their builds stay (host_controls or locked); their money waits or is shared.
-    let absent: Vec<u8> = after.slots.iter().map(|s| s.slot).filter(|s| !holder.contains_key(s)).collect();
+    let absent: Vec<u8> = after
+        .slots
+        .iter()
+        .map(|s| s.slot)
+        .filter(|s| *s != HOST_SLOT && !holder.contains_key(s))
+        .collect();
     // F6: fresh Board slots keep their own stage cash rather than `gmoney`, so leave them out of
     // `present` when sharing absent money to avoid dropping their share.
     let present: Vec<u8> = holder
@@ -902,7 +988,7 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         loaded_kind,
         fail_told: false,
     };
-    LoadPlan { session, restore, refund_share, log, failed, takeovers, saved_lines }
+    LoadPlan { session, restore, refund_share, log, failed, invalid_absent, takeovers, saved_lines }
 }
 
 // ---------------------------------------------------------------- save
@@ -1015,6 +1101,7 @@ pub fn build_save_book(stem: &str, stage: u32, kind: ResumeKind, money_players: 
             })
             .collect(),
         group_lines,
+        invalid_slots: Vec::new(),
     }
 }
 
@@ -1101,6 +1188,10 @@ pub fn invariant_notice(name: &str) -> String {
     format!("Co-op save: a money check failed for {name}, who starts fresh (see the mod log)")
 }
 
+pub fn invalid_absent_notice(name: &str) -> String {
+    format!("Co-op save: a money check failed for {name} (away); their builds are shared (see the mod log)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +1242,7 @@ mod tests {
                 rec(3, STEAM_P4, 4581.75, 0.0, &["p garrison = 13707.162 9996.553 1"]),
             ],
             group_lines: vec![],
+            invalid_slots: vec![],
         }
     }
 
@@ -1350,17 +1442,26 @@ mod tests {
 
     #[test]
     fn invariant_failures_make_the_player_fresh_and_never_reacquire_corrupt_slot() {
-        // F14: a book whose money is not finite cannot pass the check, and the downgraded joiner
-        // must NOT re-acquire its old NaN slot from `before`.
+        // F14 / T-88: a slot whose money is not finite is isolated on its own:
+        // - only that slot fails (session 1 = STEAM_P3), NEVER the host (session 0);
+        // - the host keeps slot 0 and is never parked;
+        // - slot 2's build moves to the shared group (never lost);
+        // - P3 starts fresh (own stage cash, carry 0) and never gets the corrupt NaN slot.
         let p = parse_progress(MIDPLAN);
         let mut b = sidecar_for(&p);
         b.slots[2].cash = f64::NAN;
         let plan = plan_load(input(&p, Some(b), vec![j(0, STEAM_HOST, "Rose"), j(1, STEAM_P3, "C")], AbsentMoneyMode::Wait));
-        assert_eq!(plan.failed, vec![0, 1]);
+        assert_eq!(plan.failed, vec![1]);
         assert!(plan.log.iter().any(|l| l.contains("INVARIANT FAIL")));
-        assert_eq!(plan.session.slot_of(1), None);
+        assert_eq!(plan.session.slot_of(0), Some(0));
+        assert!(!plan.session.parked.contains_key(&0));
+        assert!(plan.saved_lines.iter().any(|(k, ls)| *k == GROUP && ls.iter().any(|l| l.contains("13598.103"))));
         let r1 = plan.restore.iter().find(|(pid, _)| *pid == 1).unwrap().1;
         assert_eq!(r1, GuestRestore::default());
+        if let Some(s) = plan.session.slot_of(1) {
+            let rec = plan.session.book.slot(s).unwrap();
+            assert!(rec.cash.is_finite() && rec.carry.is_finite());
+        }
     }
 
     #[test]
@@ -1751,5 +1852,144 @@ mod tests {
 
         // Non-parked slot returns None.
         assert_eq!(s.adjust_parked_money(1, 10.0), None);
+    }
+
+    #[test]
+    fn t88_bad_slot_in_ini_or_book_isolates_to_that_slot_and_never_parks_host() {
+        // Reproduce live test 3b: stage-start 4P continue where slot 2 (P3) is edited in .coop.ini
+        // to carry = -250.0, carry = nan, or cash = carry = 1e308, plus an untouched valid book.
+        let p = ProgressText {
+            resume_stage: Some(3),
+            resume_money: 5399.90,
+            board_money: 0.0,
+            resume_board: false,
+            board_and_carry: vec![],
+            coop: Some(CoopBlock {
+                played: 1,
+                carry: 16114.73,
+                gmoney: 0.0,
+                host_cash: 0.0,
+                lines: vec![
+                    "p garrison = 14019.649 9889.729 1".into(),
+                    "p garrison = 13598.103 9890.472 1".into(),
+                    "p garrison = 13707.162 9996.553 1".into(),
+                ],
+            }),
+        };
+        let mut base_book = CoopBook {
+            campaign_key: "Miami__FL".into(),
+            stage: 3,
+            resume_kind: ResumeKind::Start,
+            fingerprint: progress_fingerprint(&p),
+            money_players: 4,
+            slots: vec![
+                rec(0, STEAM_HOST, 0.0, 5399.90, &[]),
+                rec(1, STEAM_P2, 0.0, 5637.30, &["p garrison = 14019.649 9889.729 1"]),
+                rec(2, STEAM_P3, 0.0, 5625.30, &["p garrison = 13598.103 9890.472 1"]),
+                rec(3, STEAM_P4, 0.0, 4852.13, &["p garrison = 13707.162 9996.553 1"]),
+            ],
+            group_lines: vec![],
+            invalid_slots: vec![],
+        };
+        for s in &mut base_book.slots {
+            s.granted = false;
+        }
+        let valid_ini = coop_book::to_ini(&base_book);
+        let joiners_4p = || {
+            vec![
+                j(0, STEAM_HOST, "ZAR-P1"),
+                j(1, STEAM_P2, "ZAR-P2"),
+                j(2, STEAM_P3, "ZAR-P3"),
+                j(3, STEAM_P4, "ZAR-P4"),
+            ]
+        };
+
+        // 0) Valid book: unchanged, all 4 slots load normally with zero failures.
+        let parsed_ok = coop_book::from_ini(&valid_ini).unwrap();
+        let plan_ok = plan_load(input(&p, Some(parsed_ok), joiners_4p(), AbsentMoneyMode::Wait));
+        assert_eq!(plan_ok.session.source, Source::Sidecar);
+        assert!(plan_ok.failed.is_empty());
+        assert!(plan_ok.invalid_absent.is_empty());
+        assert!(plan_ok.session.parked.is_empty());
+        let r_ok: BTreeMap<u8, GuestRestore> = plan_ok.restore.iter().cloned().collect();
+        assert_eq!(r_ok[&1], GuestRestore { gmoney: None, where_carry: 5637.30 });
+        assert_eq!(r_ok[&2], GuestRestore { gmoney: None, where_carry: 5625.30 });
+        assert_eq!(r_ok[&3], GuestRestore { gmoney: None, where_carry: 4852.13 });
+        assert!(!plan_ok.saved_lines.iter().any(|(k, _)| *k == GROUP));
+
+        // 1) carry = -250.0, 2) carry = nan, 3) cash = carry = 1e308 on slot 2:
+        for (label, replacement) in [
+            ("negative carry", "cash = 0.0\ncarry = -250.0\n"),
+            ("nan carry", "cash = 0.0\ncarry = nan\n"),
+            ("huge 1e308", "cash = 1e308\ncarry = 1e308\n"),
+        ] {
+            let edited_ini = valid_ini.replacen("cash = 0.0\ncarry = 5625.3\n", replacement, 1);
+            let parsed = coop_book::from_ini(&edited_ini)
+                .unwrap_or_else(|e| panic!("{label}: from_ini must not fail the whole book: {e}"));
+            let plan = plan_load(input(&p, Some(parsed), joiners_4p(), AbsentMoneyMode::Wait));
+            assert_eq!(plan.session.source, Source::Sidecar, "{label}: must keep Sidecar, not Group");
+            assert_eq!(plan.failed, vec![2], "{label}: ONLY session 2 (P3) must fail");
+            assert!(plan.invalid_absent.is_empty(), "{label}");
+            assert!(plan.log.iter().any(|l| l.contains("INVARIANT FAIL") && l.contains("slot 2")), "{label}: {:?}", plan.log);
+            // Host is never parked or fresh; P2 and P4 keep their slots & carry; P3 starts fresh.
+            assert_eq!(plan.session.slot_of(0), Some(0), "{label}");
+            assert_eq!(plan.session.slot_of(1), Some(1), "{label}");
+            assert_eq!(plan.session.slot_of(3), Some(3), "{label}");
+            assert!(plan.session.parked.is_empty(), "{label}: nobody (especially host) should be parked");
+            let r: BTreeMap<u8, GuestRestore> = plan.restore.iter().cloned().collect();
+            assert_eq!(r[&1], GuestRestore { gmoney: None, where_carry: 5637.30 }, "{label}");
+            assert_eq!(r[&2], GuestRestore { gmoney: None, where_carry: 0.0 }, "{label}: P3 starts fresh");
+            assert_eq!(r[&3], GuestRestore { gmoney: None, where_carry: 4852.13 }, "{label}");
+            // Slot 2's build moved to GROUP (never lost); slots 1 & 3 kept their own builds.
+            assert!(
+                plan.saved_lines.iter().any(|(k, ls)| *k == GROUP && ls == &vec!["p garrison = 13598.103 9890.472 1".to_string()]),
+                "{label}: {:?}",
+                plan.saved_lines
+            );
+            assert!(plan.saved_lines.iter().any(|(k, ls)| *k == 1 && ls.len() == 1), "{label}");
+            assert!(plan.saved_lines.iter().any(|(k, ls)| *k == 3 && ls.len() == 1), "{label}");
+        }
+
+        // 4) With an absent valid slot (P4 away) and unknown_players = TakeOver, invalid-slot P3
+        //    MUST start fresh rather than taking over P4's slot 3!
+        let mut in_mem = base_book.clone();
+        in_mem.slots[2].cash = 1e308;
+        in_mem.slots[2].carry = 1e308;
+        let plan_3p = plan_load(
+            input(&p, Some(in_mem), vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P3, "ZAR-P3")], AbsentMoneyMode::Wait),
+        );
+        assert_eq!(plan_3p.failed, vec![2]);
+        assert!(plan_3p.takeovers.is_empty(), "P3 must not take over absent P4's slot");
+        assert_eq!(plan_3p.session.slot_of(0), Some(0));
+        assert_eq!(plan_3p.session.slot_of(1), Some(1));
+        assert!(plan_3p.session.parked.contains_key(&3));
+        assert!(!plan_3p.session.parked.contains_key(&0));
+        let r3p: BTreeMap<u8, GuestRestore> = plan_3p.restore.iter().cloned().collect();
+        assert_eq!(r3p[&2], GuestRestore { gmoney: None, where_carry: 0.0 });
+
+        // 5) When the invalid slot's player (P3) is absent, slot 2's builds still move to GROUP,
+        //    host gets an absent-invalid notice label, and slot 2 is never parked with corrupt cash.
+        let mut absent_bad = base_book.clone();
+        absent_bad.slots[2].carry = -250.0;
+        let plan_abs = plan_load(
+            input(&p, Some(absent_bad), vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P4, "ZAR-P4")], AbsentMoneyMode::Wait),
+        );
+        assert!(plan_abs.failed.is_empty());
+        assert_eq!(plan_abs.invalid_absent, vec!["P3".to_string()]);
+        assert!(plan_abs.session.parked.is_empty());
+        assert!(plan_abs.saved_lines.iter().any(|(k, ls)| *k == GROUP && ls.len() == 1));
+
+        // 6) Even if slot 0 (host) itself is corrupt, the host keeps slot 0, is never parked, and
+        //    valid guests still load normally.
+        let mut bad_host = base_book;
+        bad_host.slots[0].carry = f64::NAN;
+        let plan_h = plan_load(input(&p, Some(bad_host), joiners_4p(), AbsentMoneyMode::Wait));
+        assert_eq!(plan_h.failed, vec![0]);
+        assert_eq!(plan_h.session.slot_of(0), Some(0));
+        assert!(plan_h.session.parked.is_empty());
+        let rh: BTreeMap<u8, GuestRestore> = plan_h.restore.iter().cloned().collect();
+        assert_eq!(rh[&1].where_carry, 5637.30);
+        assert_eq!(rh[&2].where_carry, 5625.30);
+        assert_eq!(rh[&3].where_carry, 4852.13);
     }
 }

@@ -64,7 +64,7 @@ Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The
   - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count); **My colour** stays yours to change, and the others see the new colour at once. When another player already has your colour, a yellow line under the rows says which colour you show as instead.
 - The notes under the rows end above the `[Esc] back  [Tab] next tab` keys line, wherever the game puts that line for the window's size and the monitor's scaling (the game draws its UI about 1.3x bigger on a 150% monitor); when they would not fit, the least needed note (where the ini is saved) is left out first. A long file path in a note breaks between folders.
 - Only the changed line of the ini is rewritten: comments and other settings stay as they are.
-- Settings not on the page (each slot's default colour `p1`..`p8`, network timeouts, `debug_log`, `allow_unknown_build`) are still in the ini.
+- Settings not on the page (each slot's default colour `p1`..`p8`, network timeouts, `debug_log`, `allow_unknown_build`, `away_reprice_credit`) are still in the ini.
 
 ## Players, names and colours
 Everything here is for show: none of it goes into the battle simulation, its commands or its state hash.
@@ -213,6 +213,7 @@ debug_log = true
 
 [advanced]
 early_start = true              # start before the game's own code (see Mod loader)
+away_reprice_credit = false     # opt-in: move away units' reprice share off the host during zone rebuild / plot pick / guest batches (default false so Ctrl+Z / touch-guard undo cannot duplicate or destroy money; host keeps away reprice share as in v0.1.4)
 ```
 
 `carry_share`: when the host starts a co-op stage with savings carried from solo play, the team gets those savings once. The host keeps a share and the guests split the rest equally:

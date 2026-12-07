@@ -1424,13 +1424,23 @@ static RET_COOP_BATCH_FLASH_ABS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static COOP_FLASH_SEEN: AtomicU32 = AtomicU32::new(0);
 static COOP_FLASH_AMOUNT: AtomicU32 = AtomicU32::new(0);
 
-/// `sub_14017f1f0(ctx)`, the zone rebuild (T-76, v0.1.5). On the host while planning under
-/// `absent_builds = host_controls` with away builds, a rebuild that will credit (dirty, not a board
-/// load) is bracketed: vanilla pays the host `-(own_after - own_before)`, and "own" counts the
-/// hidden away builds, so their share is moved to their parked money right here.
+/// True when the opt-in `[advanced] away_reprice_credit` setting is enabled on the host
+/// (default `false`: vanilla's Ctrl+Z undo and touch-guard undo restore host money from vanilla's
+/// own records without reversing a moved away share; with it `false`, the host keeps an away
+/// share as in v0.1.4).
+fn away_reprice_credit_enabled() -> bool {
+    state::lock().session_config.away_reprice_credit
+}
+
+/// `sub_14017f1f0(ctx)`, the zone rebuild (T-76, v0.1.5). Armed ONLY when `[advanced]
+/// away_reprice_credit = true` on the host while planning under `absent_builds = host_controls`
+/// with away builds, for a rebuild that will credit (dirty, not a board load): vanilla pays the
+/// host `-(own_after - own_before)`, and "own" counts the hidden away builds, so their share is
+/// moved to their parked money right here.
 unsafe extern "C" fn detour_zone_rebuild(ctx: *mut c_void) {
     let orig: FnCtxOnly = unsafe { std::mem::transmute(ORIG_ZONE_REBUILD.load(Ordering::Relaxed)) };
     let armed = !ctx.is_null()
+        && away_reprice_credit_enabled()
         && unsafe { rd::<u8>(rva::ZONES_DIRTY) != 0 && rd::<u8>(rva::BOARD_LOAD_NO_CREDIT) == 0 && rd::<i64>(rva::BATTLE_PHASE) == 0 }
         && !AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
         && host_controls_parked_in_planning();
@@ -1473,6 +1483,7 @@ static ORIG_PLOT_PICK: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "C" fn detour_plot_pick(plot: i64, kind: u8, ctx: *mut c_void) -> u64 {
     let orig: FnPlotPick = unsafe { std::mem::transmute(ORIG_PLOT_PICK.load(Ordering::Relaxed)) };
     let armed = !ctx.is_null()
+        && away_reprice_credit_enabled()
         && unsafe { rd::<i64>(rva::BATTLE_PHASE) == 0 }
         && !AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
         && host_controls_parked_in_planning();
@@ -1523,10 +1534,12 @@ unsafe extern "C" fn detour_reprice_flash() {
     );
 }
 
-/// Co-op tick side of T-76: open a bracket before vanilla's tick when a guest batch may be applied
-/// in it (`batch`) and away builds are hidden. `None` = no bracket.
+/// Co-op tick side of T-76: open a bracket before vanilla's tick ONLY when `[advanced]
+/// away_reprice_credit = true`, a guest batch may be applied in it (`batch`), and away builds are
+/// hidden. `None` = no bracket.
 unsafe fn coop_away_bracket_open(batch: bool, ctx: *mut c_void) -> Option<AwaySnap> {
     if !batch
+        || !away_reprice_credit_enabled()
         || RET_COOP_BATCH_FLASH_ABS.load(Ordering::Relaxed) == usize::MAX
         || AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
         || !host_controls_parked_in_planning()

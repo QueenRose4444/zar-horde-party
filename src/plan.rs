@@ -576,14 +576,15 @@ impl OwnerBook {
             if *o == actor {
                 continue;
             }
-            let mut best: Option<(usize, usize)> = None;
+            let mut best: Option<(usize, f64)> = None;
             for (i, a) in added.iter().enumerate() {
-                if taken[i] || line_kind(a) != line_kind(line) {
+                if taken[i] {
                     continue;
                 }
-                let sim = similarity(line, a);
-                if sim > 0 && best.is_none_or(|(_, s)| sim > s) {
-                    best = Some((i, sim));
+                if let Some(s) = build_edit_score(line, a)
+                    && best.is_none_or(|(_, b)| s > b)
+                {
+                    best = Some((i, s));
                 }
             }
             if let Some((i, _)) = best {
@@ -741,8 +742,9 @@ impl OwnerBook {
         let mut used_added = vec![false; b_added.len()];
         let mut matched: Vec<Option<String>> = vec![None; gone_parked.len()];
 
-        // Pass 1a: same kind + same exact position / footprint (catches all unit upgrades and
-        // same-footprint zone edits, even with short coordinates or 0.001 rounding jitter).
+        // Pass 1a: same kind + same exact position / footprint (catches all unit upgrades,
+        // wall fortifies/downgrades, and mid-edge snap vertex insertions on zones, even with
+        // short coordinates or 0.001 rounding jitter).
         for (gi, (old, _)) in gone_parked.iter().enumerate() {
             if let Some(ai) = b_added
                 .iter()
@@ -755,9 +757,32 @@ impl OwnerBook {
             }
         }
 
-        // Pass 1b: same kind + shared coordinate/numeric tokens (catches zone cuts and reshapes).
+        // Pass 1b:
+        // - For zone lines (T-89): pair ONLY when `zone_edit_score(old, new)` confirms a genuine
+        //   vanilla edit of the same zone (interior polygon overlap for closed zones, or shared
+        //   endpoint for 2-point standalone walls). An adjacent new host zone touching an edge or
+        //   corner has zero interior overlap and is NEVER matched.
+        // - For non-zone lines: same kind + shared coordinate/numeric tokens.
         for (gi, (old, _)) in gone_parked.iter().enumerate() {
             if matched[gi].is_some() {
+                continue;
+            }
+            if base_kind(old) == "zone" {
+                let mut best: Option<(usize, f64)> = None;
+                for (ai, new) in b_added.iter().enumerate() {
+                    if used_added[ai] || line_kind(new) != line_kind(old) {
+                        continue;
+                    }
+                    if let Some(score) = zone_edit_score(old, new)
+                        && best.is_none_or(|(_, s)| score > s)
+                    {
+                        best = Some((ai, score));
+                    }
+                }
+                if let Some((ai, _)) = best {
+                    used_added[ai] = true;
+                    matched[gi] = Some(b_added[ai].clone());
+                }
                 continue;
             }
             let mut best: Option<(usize, usize)> = None;
@@ -773,6 +798,61 @@ impl OwnerBook {
             if let Some((ai, _)) = best {
                 used_added[ai] = true;
                 matched[gi] = Some(b_added[ai].clone());
+            }
+        }
+
+        // Pass 1b-split (T-89): if vanilla split a closed away zone into two interior sub-zones
+        // (`zone_close_split`, `sub_1403aa510`), keep ownership on the second disjoint interior
+        // piece as well so neither half is lost and no spurious shrink refund is flagged.
+        let mut split_extras: Vec<Vec<String>> = vec![Vec::new(); gone_parked.len()];
+        for (gi, (old, _)) in gone_parked.iter().enumerate() {
+            let Some(ref first_new) = matched[gi] else { continue };
+            if base_kind(old) != "zone" {
+                continue;
+            }
+            let (Some(old_pts), Some(first_pts)) =
+                (crate::players::zone_points(old), crate::players::zone_points(first_new))
+            else {
+                continue;
+            };
+            if old_pts.len() < 3 || first_pts.len() < 3 {
+                continue;
+            }
+            let old_area = crate::players::polygon_area(&old_pts);
+            let first_area = crate::players::polygon_area(&first_pts);
+            if old_area <= 1e-6 || first_area <= 1e-6 || first_area >= old_area - 1e-3 {
+                continue;
+            }
+            if crate::players::polygon_intersection_area(&old_pts, &first_pts) < 0.90 * first_area {
+                continue;
+            }
+            let mut kept_polys = vec![first_pts];
+            let mut kept_area = first_area;
+            for (ai, cand) in b_added.iter().enumerate() {
+                if used_added[ai] || line_kind(cand) != line_kind(old) {
+                    continue;
+                }
+                let Some(cand_pts) = crate::players::zone_points(cand) else { continue };
+                if cand_pts.len() < 3 {
+                    continue;
+                }
+                let cand_area = crate::players::polygon_area(&cand_pts);
+                if cand_area <= 1e-6 || kept_area + cand_area > old_area * 1.05 {
+                    continue;
+                }
+                if crate::players::polygon_intersection_area(&old_pts, &cand_pts) < 0.90 * cand_area {
+                    continue;
+                }
+                if kept_polys.iter().any(|p| {
+                    let min_a = cand_area.min(crate::players::polygon_area(p));
+                    crate::players::polygon_intersection_area(p, &cand_pts) > 0.05 * min_a
+                }) {
+                    continue;
+                }
+                used_added[ai] = true;
+                kept_area += cand_area;
+                kept_polys.push(cand_pts);
+                split_extras[gi].push(cand.clone());
             }
         }
 
@@ -798,30 +878,22 @@ impl OwnerBook {
             }
         }
 
-        // Pass 2: moves (coordinates changed so similarity == 0), only when host did not gain
-        // net refund money in this tick.
+        // Pass 2: moves (coordinates changed so similarity == 0), only for non-zone units when
+        // host did not gain net refund money in this tick. Vanilla cannot move a whole safe zone
+        // (only corners / wall tiers / split), so a disappeared away zone must NEVER be paired
+        // with an unrelated or adjacent new host zone (T-89).
         if allow_move_fallback {
             for (gi, (old, _)) in gone_parked.iter().enumerate() {
-                if matched[gi].is_some() {
+                if matched[gi].is_some() || base_kind(old) == "zone" {
                     continue;
                 }
                 let old_tail = unit_tail_tokens(old);
-                let old_size = line_size(old);
                 let mut best: Option<(usize, i64)> = None;
                 for (ai, new) in b_added.iter().enumerate() {
                     if used_added[ai] || line_kind(new) != line_kind(old) {
                         continue;
                     }
-                    let score = if base_kind(old) == "zone" {
-                        match (old_size, line_size(new)) {
-                            (Some(a), Some(b)) => -((a - b).abs().round() as i64),
-                            _ => 0,
-                        }
-                    } else if unit_tail_tokens(new) == old_tail {
-                        100
-                    } else {
-                        1
-                    };
+                    let score = if unit_tail_tokens(new) == old_tail { 100 } else { 1 };
                     if best.is_none_or(|(_, s)| score > s) {
                         best = Some((ai, score));
                     }
@@ -838,21 +910,31 @@ impl OwnerBook {
         for (l, _) in &kept_parked {
             parked_excluded.insert(l.clone());
         }
-        for ((old, owner), m) in gone_parked.into_iter().zip(matched) {
+        for (((old, owner), m), extras) in gone_parked.into_iter().zip(matched).zip(split_extras) {
             parked_excluded.insert(old.clone());
             self.map.remove(&old);
             self.board_tracked.remove(&old);
             match m {
                 Some(new) => {
                     parked_excluded.insert(new.clone());
-                    // A cut zone that shrank lost area and generated a partial refund.
+                    for e in &extras {
+                        parked_excluded.insert(e.clone());
+                    }
+                    // A cut/reshaped zone that shrank lost area and generated a partial refund.
                     if base_kind(&old) == "zone"
-                        && let (Some(a), Some(b)) = (line_size(&old), line_size(&new))
+                        && let Some(a) = line_size(&old)
+                        && let Some(b) = std::iter::once(&new)
+                            .chain(&extras)
+                            .map(|l| line_size(l))
+                            .sum::<Option<f64>>()
                         && a > b + 1e-3
                     {
                         out.parked_removed.push((old.clone(), owner));
                     }
-                    out.parked_updated.push((old, new, owner));
+                    out.parked_updated.push((old.clone(), new, owner));
+                    for e in extras {
+                        out.parked_updated.push((old.clone(), e, owner));
+                    }
                 }
                 None => {
                     out.parked_removed.push((old, owner));
@@ -1056,14 +1138,16 @@ pub fn resolve_zone_confirm(
 }
 
 /// True when two board lines represent the same build kind at the same map position/footprint
-/// (unit coordinates or zone corners within 0.05), e.g. an upgrade of a garrison or turret.
+/// (unit coordinates within 0.05, or same zone polygon within 0.05 including wall-tier changes
+/// and collinear mid-edge snap vertex insertions), e.g. an upgrade of a garrison/turret or wall
+/// fortify / wall-close mid-edge snap on a zone (T-89).
 fn same_build_place(old: &str, new: &str) -> bool {
     if line_kind(old) != line_kind(new) {
         return false;
     }
     if base_kind(old) == "zone" {
         match (crate::players::zone_points(old), crate::players::zone_points(new)) {
-            (Some(a), Some(b)) => crate::players::same_polygon(&a, &b, 0.05),
+            (Some(a), Some(b)) => crate::players::same_zone_footprint(&a, &b, 0.05),
             _ => false,
         }
     } else {
@@ -1071,6 +1155,51 @@ fn same_build_place(old: &str, new: &str) -> bool {
             (Some((ax, ay)), Some((bx, by))) => (ax - bx).abs() <= 0.05 && (ay - by).abs() <= 0.05,
             _ => false,
         }
+    }
+}
+
+/// Score `new` as a genuine vanilla edit of zone/wall `old` (T-89), returning `None` when `new`
+/// is an adjacent or disjoint zone that must NEVER inherit `old`'s ownership:
+/// - Same polygon footprint (wall fortify/downgrade `sub_140398070`/`sub_140144bc0`, or mid-edge
+///   snap vertex insertion `sub_1403aa510`): `Some(2.0)`.
+/// - Standalone 2-point walls (`N == 2`): only match another 2-point wall sharing at least one
+///   endpoint within `0.05` (`safezone_reshape`); never match a closed zone (`N >= 3`).
+/// - Closed zones (`N >= 3` and `M >= 3`): require genuine interior polygon overlap (`>= 10%` of
+///   the smaller zone's area — zero for any adjacent zone touching along an edge or corner!) AND
+///   either `>= 2` shared corners within `0.05` (corner drag/insert/delete) or `>= 90%` containment
+///   in either direction (`zone_close_split` half or expansion). Scored by IoU in `(0.0, 1.0]`.
+pub fn zone_edit_score(old: &str, new: &str) -> Option<f64> {
+    if line_kind(old) != line_kind(new) || base_kind(old) != "zone" {
+        return None;
+    }
+    let a = crate::players::zone_points(old)?;
+    let b = crate::players::zone_points(new)?;
+    if crate::players::same_zone_footprint(&a, &b, 0.05) {
+        return Some(2.0);
+    }
+    if a.len() == 2 || b.len() == 2 {
+        if a.len() == 2 && b.len() == 2 && crate::players::shared_corner_count(&a, &b, 0.05) >= 1 {
+            return Some(1.0);
+        }
+        return None;
+    }
+    let area_a = crate::players::polygon_area(&a);
+    let area_b = crate::players::polygon_area(&b);
+    if area_a <= 1e-6 || area_b <= 1e-6 {
+        return None;
+    }
+    let overlap = crate::players::polygon_intersection_area(&a, &b);
+    let min_area = area_a.min(area_b);
+    if overlap < 0.10 * min_area {
+        return None;
+    }
+    let shared = crate::players::shared_corner_count(&a, &b, 0.05);
+    let contained = overlap >= 0.90 * area_b || overlap >= 0.90 * area_a;
+    if shared >= 2 || contained {
+        let union = (area_a + area_b - overlap).max(area_a.max(area_b));
+        Some((overlap / union).clamp(1e-6, 1.0))
+    } else {
+        None
     }
 }
 
@@ -1085,6 +1214,23 @@ fn unit_tail_tokens(line: &str) -> Vec<&str> {
 
 /// Player id of the host (never the owner of an owned-list line).
 pub const HOST: u8 = 0;
+
+/// Match score between an old line and a new line of the same kind: `zone_edit_score` when both
+/// parse as valid zone/wall lines (so an adjacent zone sharing an edge or corners never pairs,
+/// T-89), else token `similarity` (> 0).
+fn build_edit_score(old: &str, new: &str) -> Option<f64> {
+    if line_kind(old) != line_kind(new) {
+        return None;
+    }
+    if base_kind(old) == "zone"
+        && crate::players::zone_points(old).is_some()
+        && crate::players::zone_points(new).is_some()
+    {
+        return zone_edit_score(old, new);
+    }
+    let sim = similarity(old, new);
+    (sim > 0).then_some(sim as f64)
+}
 
 /// Number of shared value tokens between two board lines (after the kind).
 fn similarity(a: &str, b: &str) -> usize {
@@ -1292,14 +1438,15 @@ pub fn pair_similar(removed: &[String], added: &[String]) -> Vec<Option<usize>> 
     removed
         .iter()
         .map(|r| {
-            let mut best: Option<(usize, usize)> = None;
+            let mut best: Option<(usize, f64)> = None;
             for (i, a) in added.iter().enumerate() {
-                if taken[i] || line_kind(a) != line_kind(r) {
+                if taken[i] {
                     continue;
                 }
-                let sim = similarity(r, a);
-                if sim > 0 && best.is_none_or(|(_, s)| sim > s) {
-                    best = Some((i, sim));
+                if let Some(s) = build_edit_score(r, a)
+                    && best.is_none_or(|(_, b)| s > b)
+                {
+                    best = Some((i, s));
                 }
             }
             best.map(|(i, _)| {
@@ -1369,14 +1516,15 @@ pub fn piece_sources(removed: &[String], added: &[String]) -> Vec<Option<usize>>
     added
         .iter()
         .map(|a| {
-            removed
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| line_kind(r) == line_kind(a))
-                .map(|(ri, r)| (ri, similarity(r, a)))
-                .filter(|(_, s)| *s > 0)
-                .max_by_key(|(_, s)| *s)
-                .map(|(ri, _)| ri)
+            let mut best: Option<(usize, f64)> = None;
+            for (ri, r) in removed.iter().enumerate() {
+                if let Some(s) = build_edit_score(r, a)
+                    && best.is_none_or(|(_, b)| s > b)
+                {
+                    best = Some((ri, s));
+                }
+            }
+            best.map(|(ri, _)| ri)
         })
         .collect()
 }
@@ -1856,6 +2004,9 @@ pub enum AwayCredit {
 /// (`|money_delta + own_delta| <= 0.01 * max(1, |own_delta|)`), no unit came or went, and the
 /// parked total is no larger than `|own_delta|` (it is part of it).
 pub fn decide_away_credit(money_delta: f64, own_delta: f64, units_same: bool, parked: &[(u8, f32)]) -> AwayCredit {
+    if !money_delta.is_finite() || !own_delta.is_finite() {
+        return AwayCredit::Reject("non-finite money or own-value delta");
+    }
     let moves: Vec<(u8, f32)> = parked
         .iter()
         .copied()
@@ -1872,7 +2023,7 @@ pub fn decide_away_credit(money_delta: f64, own_delta: f64, units_same: bool, pa
         return AwayCredit::Reject("the host's money change is not minus the own-value change");
     }
     let total: f64 = moves.iter().map(|&(_, d)| f64::from(d)).sum();
-    if total.abs() > own_delta.abs() + eps {
+    if !total.is_finite() || total.abs() > own_delta.abs() + eps {
         return AwayCredit::Reject("the away value change is larger than the own-value change");
     }
     AwayCredit::Move(moves)
@@ -1991,6 +2142,29 @@ mod tests {
     fn away_credit_rejects_a_unit_count_change() {
         let p4 = parked_owner(3);
         assert!(matches!(decide_away_credit(34.20, -34.20, false, &[(p4, -34.20)]), AwayCredit::Reject(_)));
+    }
+
+    #[test]
+    fn away_credit_rejects_non_finite_money_or_own_delta() {
+        let p4 = parked_owner(3);
+        for (m, o) in [
+            (f64::NAN, -34.20),
+            (34.20, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (f64::INFINITY, -34.20),
+            (34.20, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                matches!(decide_away_credit(m, o, true, &[(p4, -34.20)]), AwayCredit::Reject(_)),
+                "m={m}, o={o}"
+            );
+            assert!(
+                matches!(decide_away_credit(m, o, true, &[]), AwayCredit::Reject(_)),
+                "empty parked m={m}, o={o}"
+            );
+        }
     }
 
     #[test]
@@ -3288,5 +3462,203 @@ mod tests {
         // charge == 0 (first board baseline) or mismatched sum is never accepted.
         assert!(accept_reprice_split(0, -68.4, Some(vec![(1, -68.4)]), true).is_none());
         assert!(accept_reprice_split(1, -68.4, Some(vec![(1, -10.0)]), true).is_none());
+    }
+
+    #[test]
+    fn t89_adjacent_new_host_zone_never_steals_away_ownership() {
+        let p4 = parked_owner(3);
+        // Realistic Miami zone lines: P4's 100x80 away safe zone at (12400..12500, 10600..10680).
+        let p4_zone = "p zone = 4 12400.000 10600.000 12500.000 10600.000 12500.000 10680.000 12400.000 10680.000 1 1 1 1".to_string();
+        // Host draws a brand-new adjacent 100x80 zone sharing the entire right edge x = 12500.000.
+        let host_adj = "p zone = 4 12500.000 10600.000 12600.000 10600.000 12600.000 10680.000 12500.000 10680.000 1 1 1 1".to_string();
+        // Even though they share 4 coordinate tokens (old `similarity` == 4!), `zone_edit_score`
+        // sees 0 interior overlap and refuses to match them.
+        assert!(similarity(&p4_zone, &host_adj) >= 2);
+        assert_eq!(zone_edit_score(&p4_zone, &host_adj), None);
+
+        // 1) Plain adjacent host zone draw (`sub_1403aedf0`): P4's zone stays untouched on the
+        //    board; host's new adjacent zone stays unowned (host's).
+        let mut owners = OwnerBook::default();
+        owners.set(&p4_zone, p4);
+        let hc1 = owners.apply_host_change(
+            &[p4_zone.clone()],
+            &[p4_zone.clone()],
+            &[p4_zone.clone()],
+            &[p4_zone.clone(), host_adj.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(hc1.parked_updated.is_empty());
+        assert!(hc1.parked_removed.is_empty());
+        assert_eq!(owners.get(&p4_zone), Some(p4));
+        assert_eq!(owners.get(&host_adj), None);
+
+        // 2) Wall-close mid-edge snap (`sub_1403aa510` -> `sub_1403d3da0`): host draws a new zone
+        //    snapping onto the middle of P4's right edge (y = 10620 and y = 10660). Vanilla rewrites
+        //    P4's zone from 4 vertices to 6 vertices (drops it from OWNED_LINES because token count
+        //    changed) AND adds the host's new adjacent 4-vertex zone sharing those two snap points.
+        let p4_snapped = "p zone = 6 12400.000 10600.000 12500.000 10600.000 12500.000 10620.000 12500.000 10660.000 12500.000 10680.000 12400.000 10680.000 1 1 1 1 1 1".to_string();
+        let host_snap_adj = "p zone = 4 12500.000 10620.000 12600.000 10620.000 12600.000 10660.000 12500.000 10660.000 1 1 1 1".to_string();
+        assert_eq!(zone_edit_score(&p4_zone, &p4_snapped), Some(2.0));
+        assert_eq!(zone_edit_score(&p4_zone, &host_snap_adj), None);
+        let mut owners2 = OwnerBook::default();
+        owners2.set(&p4_zone, p4);
+        // Put host's adjacent zone FIRST in board_after to verify Pass 1a ignores it and picks p4_snapped.
+        let hc2 = owners2.apply_host_change(
+            &[p4_zone.clone()],
+            &[],
+            &[p4_zone.clone()],
+            &[host_snap_adj.clone(), p4_snapped.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(hc2.parked_removed.is_empty());
+        assert_eq!(hc2.parked_updated, vec![(p4_zone.clone(), p4_snapped.clone(), p4)]);
+        assert_eq!(owners2.get(&p4_snapped), Some(p4));
+        assert!(owners2.is_board_tracked(&p4_snapped));
+        assert_eq!(owners2.get(&host_snap_adj), None, "host's adjacent zone must stay host's");
+
+        // 3) P4's away zone is deleted and host draws an adjacent new zone sharing a full edge:
+        //    MUST NOT pair (both with allow_move_fallback = false and true).
+        for allow_move in [false, true] {
+            let mut owners3 = OwnerBook::default();
+            owners3.set(&p4_zone, p4);
+            let hc3 = owners3.apply_host_change(
+                &[p4_zone.clone()],
+                &[],
+                &[p4_zone.clone()],
+                &[host_adj.clone()],
+                &[],
+                true,
+                allow_move,
+            );
+            assert_eq!(hc3.parked_removed, vec![(p4_zone.clone(), p4)], "allow_move={allow_move}");
+            assert!(hc3.parked_updated.is_empty(), "allow_move={allow_move}");
+            assert_eq!(owners3.get(&host_adj), None, "allow_move={allow_move}");
+        }
+
+        // 4) P4's away zone is deleted and host draws a disjoint new zone elsewhere with
+        //    allow_move_fallback = true: vanilla cannot move whole zones, so Pass 2 must NOT pair.
+        let host_far = "p zone = 4 15000.000 12000.000 15100.000 12000.000 15100.000 12080.000 15000.000 12080.000 1 1 1 1".to_string();
+        let mut owners4 = OwnerBook::default();
+        owners4.set(&p4_zone, p4);
+        let hc4 = owners4.apply_host_change(
+            &[p4_zone.clone()],
+            &[],
+            &[p4_zone.clone()],
+            &[host_far.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(hc4.parked_removed, vec![(p4_zone.clone(), p4)]);
+        assert!(hc4.parked_updated.is_empty());
+        assert_eq!(owners4.get(&host_far), None);
+
+        // 5) Concave U-shaped away zone deleted + adjacent host square tucked inside its notch
+        //    (sharing 3 edges and 4 corners): zero interior overlap -> MUST NOT pair.
+        let u_away = "p zone = 8 12400.000 10600.000 12500.000 10600.000 12500.000 10700.000 12470.000 10700.000 12470.000 10630.000 12430.000 10630.000 12430.000 10700.000 12400.000 10700.000 1 1 1 1 1 1 1 1".to_string();
+        let notch_host = "p zone = 4 12430.000 10630.000 12470.000 10630.000 12470.000 10700.000 12430.000 10700.000 1 1 1 1".to_string();
+        assert_eq!(zone_edit_score(&u_away, &notch_host), None);
+        let mut owners5 = OwnerBook::default();
+        owners5.set(&u_away, p4);
+        let hc5 = owners5.apply_host_change(
+            &[u_away.clone()],
+            &[],
+            &[u_away.clone()],
+            &[notch_host.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(hc5.parked_removed, vec![(u_away, p4)]);
+        assert!(hc5.parked_updated.is_empty());
+        assert_eq!(owners5.get(&notch_host), None);
+    }
+
+    #[test]
+    fn t89_real_vanilla_zone_edits_keep_away_ownership() {
+        let p4 = parked_owner(3);
+        let base_z = "p zone = 4 12400.000 10600.000 12500.000 10600.000 12500.000 10680.000 12400.000 10680.000 1 1 1 1".to_string();
+
+        // 1) Wall fortify (`sub_140398070`) and downgrade (`sub_140144bc0`): same polygon, wall
+        //    tiers change `1 1 1 1` -> `2 3 1 2`. Pass 1a matches, no removal.
+        let fortified = "p zone = 4 12400.000 10600.000 12500.000 10600.000 12500.000 10680.000 12400.000 10680.000 2 3 1 2".to_string();
+        let mut o = OwnerBook::default();
+        o.set(&base_z, p4);
+        let hc = o.apply_host_change(&[base_z.clone()], &[], &[base_z.clone()], &[fortified.clone()], &[], true, true);
+        assert!(hc.parked_removed.is_empty());
+        assert_eq!(hc.parked_updated, vec![(base_z.clone(), fortified.clone(), p4)]);
+        assert_eq!(o.get(&fortified), Some(p4));
+
+        // 2) Corner drag (`sub_1403ec9f0`) enlarging the zone (100x80 -> 120x80 at top-right):
+        //    shares 3 corners and overlaps 8000/9600 -> keeps P4 ownership, no removal.
+        let enlarged = "p zone = 4 12400.000 10600.000 12520.000 10600.000 12500.000 10680.000 12400.000 10680.000 2 3 1 2".to_string();
+        let hc_en = o.apply_host_change(&[], &[], &[fortified.clone()], &[enlarged.clone()], &[], true, true);
+        assert!(hc_en.parked_removed.is_empty());
+        assert_eq!(hc_en.parked_updated, vec![(fortified, enlarged.clone(), p4)]);
+        assert_eq!(o.get(&enlarged), Some(p4));
+
+        // 3) Corner drag shrinking the zone -> keeps P4 ownership AND records parked_removed for
+        //    the partial area refund.
+        let shrunk = "p zone = 4 12400.000 10600.000 12460.000 10600.000 12460.000 10680.000 12400.000 10680.000 2 3 1 2".to_string();
+        let hc_sh = o.apply_host_change(&[], &[], &[enlarged.clone()], &[shrunk.clone()], &[], true, false);
+        assert_eq!(hc_sh.parked_updated, vec![(enlarged.clone(), shrunk.clone(), p4)]);
+        assert_eq!(hc_sh.parked_removed, vec![(enlarged, p4)]);
+        assert_eq!(o.get(&shrunk), Some(p4));
+
+        // 4) Non-collinear corner insert (`sub_1403edd30`) and corner delete (`sub_1403ef5a0`).
+        let inserted = "p zone = 5 12400.000 10600.000 12500.000 10600.000 12530.000 10640.000 12500.000 10680.000 12400.000 10680.000 1 1 1 1 1".to_string();
+        let mut o_ins = OwnerBook::default();
+        o_ins.set(&base_z, p4);
+        let hc_ins = o_ins.apply_host_change(&[base_z.clone()], &[], &[base_z.clone()], &[inserted.clone()], &[], true, true);
+        assert!(hc_ins.parked_removed.is_empty());
+        assert_eq!(hc_ins.parked_updated, vec![(base_z.clone(), inserted.clone(), p4)]);
+        let hc_del = o_ins.apply_host_change(&[], &[], &[inserted.clone()], &[base_z.clone()], &[], true, false);
+        assert_eq!(hc_del.parked_updated, vec![(inserted.clone(), base_z.clone(), p4)]);
+        assert_eq!(hc_del.parked_removed, vec![(inserted, p4)]);
+
+        // 5) Zone split (`zone_close_split`, `sub_1403aa510`): dividing P4's zone across x = 12450
+        //    produces two 50x80 halves whose areas sum to the original 8000. Both halves keep P4
+        //    ownership and no spurious area-loss removal is reported; an adjacent host zone drawn
+        //    outside is still NOT claimed.
+        let left_half = "p zone = 4 12400.000 10600.000 12450.000 10600.000 12450.000 10680.000 12400.000 10680.000 1 1 1 1".to_string();
+        let right_half = "p zone = 4 12450.000 10600.000 12500.000 10600.000 12500.000 10680.000 12450.000 10680.000 1 1 1 1".to_string();
+        let outside_adj = "p zone = 4 12500.000 10600.000 12600.000 10600.000 12600.000 10680.000 12500.000 10680.000 1 1 1 1".to_string();
+        let mut o_sp = OwnerBook::default();
+        o_sp.set(&base_z, p4);
+        let hc_sp = o_sp.apply_host_change(
+            &[base_z.clone()],
+            &[],
+            &[base_z.clone()],
+            &[outside_adj.clone(), left_half.clone(), right_half.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(hc_sp.parked_removed.is_empty(), "split keeps full area: {hc_sp:?}");
+        assert_eq!(hc_sp.parked_updated.len(), 2);
+        assert_eq!(o_sp.get(&left_half), Some(p4));
+        assert_eq!(o_sp.get(&right_half), Some(p4));
+        assert_eq!(o_sp.get(&outside_adj), None);
+
+        // 6) Standalone 2-point wall (`N == 2`): wall fortify and endpoint drag match, while a
+        //    closed 4-point zone sharing both endpoints never matches a deleted 2-point wall.
+        let wall2 = "p zone = 2 12400.000 10600.000 12500.000 10600.000 1 1".to_string();
+        let wall2_up = "p zone = 2 12400.000 10600.000 12500.000 10600.000 3 3".to_string();
+        let wall2_drag = "p zone = 2 12400.000 10600.000 12520.000 10610.000 3 3".to_string();
+        assert_eq!(zone_edit_score(&wall2, &wall2_up), Some(2.0));
+        assert_eq!(zone_edit_score(&wall2_up, &wall2_drag), Some(1.0));
+        assert_eq!(zone_edit_score(&wall2, &base_z), None);
+
+        // 7) `apply_change`, `pair_similar`, and `piece_sources` also refuse adjacent zones.
+        let mut o_guest = OwnerBook::default();
+        o_guest.set(&base_z, 1);
+        o_guest.apply_change(&[base_z.clone()], &[outside_adj.clone()], 2);
+        assert_eq!(o_guest.get(&outside_adj), Some(2), "guest 2's adjacent zone is guest 2's, not guest 1's");
+        assert_eq!(pair_similar(&[base_z.clone()], &[outside_adj.clone()]), vec![None]);
+        assert_eq!(piece_sources(&[base_z], &[outside_adj]), vec![None]);
     }
 }

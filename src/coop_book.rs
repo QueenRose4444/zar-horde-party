@@ -24,6 +24,60 @@ pub const MAX_SLOT: u8 = 7;
 /// Relative tolerance used by [`check_invariant`] for team cash conservation.
 const CASH_REL_TOL: f64 = 1e-6;
 
+/// Maximum sane money value (`cash`, `carry`, or `cash + carry`) for a single save slot (T-88).
+///
+/// Justification (`docs/handoff/research/money-cap-v0.1.3.md` and `config.ini`):
+/// - Vanilla clamps each player's planning cash every frame (`sub_1401ab250`) to the sum of the
+///   campaign's solo stage grants so far (e.g. ~$20,407 at Miami L4, ~$63,104 across all 11
+///   stages of New York).
+/// - `1e7` ($10,000,000) is ~150x an entire 11-stage campaign total, leaving wide headroom for
+///   custom economy mods, mutators, or `share_with_team` pooling across 8 players.
+/// - Vanilla stores cash, carry, and wire money in `f32`, where whole dollars stay exact up to
+///   2^24 (~1.68e7); keeping every slot at or below `1e7` keeps `f32` exact to the dollar and
+///   prevents 8-slot `f64` sums (<= 8e7) from overflowing or losing precision in the invariant.
+pub const MAX_SLOT_MONEY: f64 = 1e7;
+
+/// Validate one slot's `cash` and `carry` values (T-88): both must be finite, `>= 0.0`, and
+/// `<= MAX_SLOT_MONEY`, and their sum must stay finite and `<= MAX_SLOT_MONEY`.
+pub fn validate_slot_money(cash: f64, carry: f64) -> Result<(), String> {
+    if !cash.is_finite() {
+        return Err(format!("non-finite float for 'cash': {cash}"));
+    }
+    if !carry.is_finite() {
+        return Err(format!("non-finite float for 'carry': {carry}"));
+    }
+    if cash < 0.0 {
+        return Err(format!("negative 'cash': {cash}"));
+    }
+    if carry < 0.0 {
+        return Err(format!("negative 'carry': {carry}"));
+    }
+    if cash > MAX_SLOT_MONEY {
+        return Err(format!("'cash' {cash} exceeds maximum {MAX_SLOT_MONEY}"));
+    }
+    if carry > MAX_SLOT_MONEY {
+        return Err(format!("'carry' {carry} exceeds maximum {MAX_SLOT_MONEY}"));
+    }
+    let total = cash + carry;
+    if !total.is_finite() || total > MAX_SLOT_MONEY {
+        return Err(format!("'cash' + 'carry' ({total}) exceeds maximum {MAX_SLOT_MONEY}"));
+    }
+    Ok(())
+}
+
+/// A save slot that failed money validation when loading or sanitizing a [`CoopBook`] (T-88).
+///
+/// Its build lines were moved to [`CoopBook::group_lines`] so they are never lost, while its IDs
+/// and slot index are remembered here so the slot's player starts fresh with a notice instead of
+/// inheriting corrupt money or taking over another absent player's slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidSlot {
+    pub slot: u8,
+    pub ids: Vec<PlayerId>,
+    pub name: String,
+    pub reason: String,
+}
+
 /// Stable cross-session player identifier: either a SteamID64 proved by the transport or a
 /// locally generated 128-bit ID for direct-TCP play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -156,6 +210,9 @@ pub struct CoopBook {
     /// Builds of the shared guest group (a save continued without its per-player record, option
     /// B): every guest may edit them and a sale refunds the seller. Written `group_line = ..`.
     pub group_lines: Vec<String>,
+    /// Slots isolated at load/validation time because their money failed [`validate_slot_money`]
+    /// (T-88). Never written back to INI; empty for any valid book.
+    pub invalid_slots: Vec<InvalidSlot>,
 }
 
 impl CoopBook {
@@ -167,6 +224,35 @@ impl CoopBook {
     /// Team total `sum(cash + carry)` across every slot in the book.
     pub fn total_cash_and_carry(&self) -> f64 {
         self.slots.iter().map(|s| s.cash + s.carry).sum()
+    }
+
+    /// Validate every slot in `self.slots` individually (T-88). Any slot failing
+    /// [`validate_slot_money`] is removed from `self.slots`, its build lines are moved into
+    /// `self.group_lines` (never lost), and an [`InvalidSlot`] entry is recorded in
+    /// `self.invalid_slots`. Valid slots are untouched. Returns the newly isolated slots.
+    pub fn sanitize_slots(&mut self) -> Vec<InvalidSlot> {
+        let mut kept = Vec::with_capacity(self.slots.len());
+        let mut newly_invalid = Vec::new();
+        for s in std::mem::take(&mut self.slots) {
+            match validate_slot_money(s.cash, s.carry) {
+                Ok(()) => kept.push(s),
+                Err(reason) => {
+                    self.group_lines.extend(s.lines);
+                    let inv = InvalidSlot {
+                        slot: s.slot,
+                        ids: s.ids,
+                        name: s.name,
+                        reason,
+                    };
+                    newly_invalid.push(inv.clone());
+                    if !self.invalid_slots.iter().any(|x| x.slot == inv.slot) {
+                        self.invalid_slots.push(inv);
+                    }
+                }
+            }
+        }
+        self.slots = kept;
+        newly_invalid
     }
 }
 
@@ -224,6 +310,7 @@ struct SlotBuilder {
     last_seen: Option<u64>,
     cash: Option<f64>,
     carry: Option<f64>,
+    money_err: Option<String>,
     granted: Option<bool>,
     loadout: Vec<String>,
     lines: Vec<String>,
@@ -234,28 +321,34 @@ impl SlotBuilder {
         Self { slot, ..Self::default() }
     }
 
-    fn finish(self, resume_kind: ResumeKind) -> Result<SlotRecord, String> {
+    fn finish(self, resume_kind: ResumeKind) -> Result<Result<SlotRecord, (InvalidSlot, Vec<String>)>, String> {
         let s = self.slot;
         let cash = self.cash.ok_or_else(|| format!("[slot {s}] missing required key 'cash'"))?;
         let carry = self.carry.ok_or_else(|| format!("[slot {s}] missing required key 'carry'"))?;
+        let name = self.name.ok_or_else(|| format!("[slot {s}] missing required key 'name'"))?;
+        let color = self.color.ok_or_else(|| format!("[slot {s}] missing required key 'color'"))?;
+        let last_seen = self
+            .last_seen
+            .ok_or_else(|| format!("[slot {s}] missing required key 'last_seen'"))?;
+        if let Some(reason) = self.money_err.or_else(|| validate_slot_money(cash, carry).err()) {
+            return Ok(Err((InvalidSlot { slot: s, ids: self.ids, name, reason }, self.lines)));
+        }
         // F5: legacy sidecars without `granted` default to the old convention so they still load.
         let granted = self
             .granted
             .unwrap_or_else(|| resume_kind == ResumeKind::Board && !(cash == 0.0 && carry > 0.0));
-        Ok(SlotRecord {
+        Ok(Ok(SlotRecord {
             slot: s,
             ids: self.ids,
-            name: self.name.ok_or_else(|| format!("[slot {s}] missing required key 'name'"))?,
-            color: self.color.ok_or_else(|| format!("[slot {s}] missing required key 'color'"))?,
-            last_seen: self
-                .last_seen
-                .ok_or_else(|| format!("[slot {s}] missing required key 'last_seen'"))?,
+            name,
+            color,
+            last_seen,
             cash,
             carry,
             granted,
             loadout: self.loadout,
             lines: self.lines,
-        })
+        }))
     }
 }
 
@@ -273,15 +366,6 @@ fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
     } else {
         t.parse::<u64>().map_err(|e| format!("invalid u64 {t:?}: {e}"))
     }
-}
-
-fn parse_finite_f64(s: &str, key: &str) -> Result<f64, String> {
-    let t = s.trim();
-    let v = t.parse::<f64>().map_err(|e| format!("invalid float for '{key}': {t:?}: {e}"))?;
-    if !v.is_finite() {
-        return Err(format!("non-finite float for '{key}': {t:?}"));
-    }
-    Ok(v)
 }
 
 fn parse_color(s: &str) -> Result<[u8; 3], String> {
@@ -418,16 +502,34 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
                     );
                 }
                 "cash" => {
-                    b.cash = Some(
-                        parse_finite_f64(raw_v, "cash")
-                            .map_err(|e| format!("line {}: {e}", line_no + 1))?,
-                    );
+                    let t = raw_v.trim();
+                    match t.parse::<f64>() {
+                        Ok(v) => b.cash = Some(v),
+                        Err(e) => {
+                            b.cash = Some(f64::NAN);
+                            if b.money_err.is_none() {
+                                b.money_err = Some(format!(
+                                    "line {}: invalid float for 'cash': {t:?}: {e}",
+                                    line_no + 1
+                                ));
+                            }
+                        }
+                    }
                 }
                 "carry" => {
-                    b.carry = Some(
-                        parse_finite_f64(raw_v, "carry")
-                            .map_err(|e| format!("line {}: {e}", line_no + 1))?,
-                    );
+                    let t = raw_v.trim();
+                    match t.parse::<f64>() {
+                        Ok(v) => b.carry = Some(v),
+                        Err(e) => {
+                            b.carry = Some(f64::NAN);
+                            if b.money_err.is_none() {
+                                b.money_err = Some(format!(
+                                    "line {}: invalid float for 'carry': {t:?}: {e}",
+                                    line_no + 1
+                                ));
+                            }
+                        }
+                    }
                 }
                 "granted" => {
                     b.granted = Some(match raw_v.trim().to_ascii_lowercase().as_str() {
@@ -463,11 +565,27 @@ pub fn from_ini(text: &str) -> Result<CoopBook, String> {
         fingerprint.ok_or_else(|| "[book] missing required key 'fingerprint'".to_string())?;
 
     let mut slots = Vec::with_capacity(slot_builders.len());
+    let mut invalid_slots = Vec::new();
     for b in slot_builders {
-        slots.push(b.finish(resume_kind)?);
+        match b.finish(resume_kind)? {
+            Ok(rec) => slots.push(rec),
+            Err((inv, lines)) => {
+                group_lines.extend(lines);
+                invalid_slots.push(inv);
+            }
+        }
     }
 
-    Ok(CoopBook { campaign_key, stage, resume_kind, fingerprint, money_players, slots, group_lines })
+    Ok(CoopBook {
+        campaign_key,
+        stage,
+        resume_kind,
+        fingerprint,
+        money_players,
+        slots,
+        group_lines,
+        invalid_slots,
+    })
 }
 
 /// Read and parse a sidecar file from disk (`Ok(None)` when the file does not exist).
@@ -583,6 +701,14 @@ fn find_known_slot(book: &CoopBook, id: PlayerId) -> Option<u8> {
         .min()
 }
 
+fn find_invalid_slot(book: &CoopBook, id: PlayerId) -> Option<u8> {
+    book.invalid_slots
+        .iter()
+        .filter(|s| s.slot != HOST_SLOT && s.ids.contains(&id))
+        .map(|s| s.slot)
+        .min()
+}
+
 fn all_book_slots_sorted(book: &CoopBook) -> Vec<u8> {
     let mut slots: Vec<u8> = book.slots.iter().map(|s| s.slot).collect();
     slots.sort_unstable();
@@ -611,7 +737,19 @@ pub fn assign(book: &CoopBook, joiners: &[Joiner], cfg: &AssignConfig) -> Assign
     if !cfg.player_ids {
         let mut per_joiner = Vec::with_capacity(joiners.len());
         for j in joiners {
-            let outcome = if book_slots.contains(&j.session_slot) && claimed.insert(j.session_slot) {
+            let outcome = if j.session_slot != HOST_SLOT
+                && book.invalid_slots.iter().any(|s| s.slot == j.session_slot)
+            {
+                log.push(format!(
+                    "ASSIGN session={} id={} name={} -> fresh (cash={:.2}, invalid slot {}, join order)",
+                    j.session_slot,
+                    id_text(j.id),
+                    j.name,
+                    cfg.fresh_cash,
+                    j.session_slot
+                ));
+                Outcome::Fresh { cash: cfg.fresh_cash }
+            } else if book_slots.contains(&j.session_slot) && claimed.insert(j.session_slot) {
                 log.push(format!(
                     "ASSIGN session={} id={} name={} -> known slot {} (join order)",
                     j.session_slot,
@@ -638,6 +776,7 @@ pub fn assign(book: &CoopBook, joiners: &[Joiner], cfg: &AssignConfig) -> Assign
 
     let mut outcomes: Vec<Option<Outcome>> = vec![None; joiners.len()];
     let mut dup_of: Vec<Option<u8>> = vec![None; joiners.len()];
+    let mut invalid_of: Vec<Option<u8>> = vec![None; joiners.len()];
 
     // Reserve host slot 0 first so no guest can ever claim or take over slot 0.
     for (idx, j) in joiners.iter().enumerate() {
@@ -651,7 +790,8 @@ pub fn assign(book: &CoopBook, joiners: &[Joiner], cfg: &AssignConfig) -> Assign
     }
 
     // Pass 1 (rules 1 & 2): known IDs in join order; later claimants of the same slot become
-    // unknown so they can run through rules 3 & 4 in Pass 2.
+    // unknown so they can run through rules 3 & 4 in Pass 2. A joiner whose ID belonged to an
+    // invalid slot starts fresh directly so they never take over another absent player's slot.
     for (idx, j) in joiners.iter().enumerate() {
         if outcomes[idx].is_some() {
             continue;
@@ -663,6 +803,9 @@ pub fn assign(book: &CoopBook, joiners: &[Joiner], cfg: &AssignConfig) -> Assign
             } else {
                 dup_of[idx] = Some(orig);
             }
+        } else if let Some(inv_slot) = find_invalid_slot(book, id) {
+            outcomes[idx] = Some(Outcome::Fresh { cash: cfg.fresh_cash });
+            invalid_of[idx] = Some(inv_slot);
         }
     }
 
@@ -718,12 +861,14 @@ pub fn assign(book: &CoopBook, joiners: &[Joiner], cfg: &AssignConfig) -> Assign
                 )
             }
             Outcome::Fresh { cash } => {
-                let reason = if j.id.is_none() {
-                    "no id"
+                let reason = if let Some(s) = invalid_of[idx] {
+                    format!("invalid slot {s}")
+                } else if j.id.is_none() {
+                    "no id".to_string()
                 } else if cfg.unknown == UnknownPlayers::Fresh {
-                    "unknown=fresh"
+                    "unknown=fresh".to_string()
                 } else {
-                    "no absent slot"
+                    "no absent slot".to_string()
                 };
                 format!(
                     "ASSIGN session={} id={} name={} -> fresh (cash={cash:.2}, {reason}{dup_note})",
@@ -836,6 +981,7 @@ pub fn reclaim(
     };
 
     let known_slot = arriving.id.and_then(|id| find_known_slot(book, id));
+    let invalid_slot = arriving.id.and_then(|id| find_invalid_slot(book, id));
 
     let arriving_outcome = if let Some(orig) = known_slot {
         if out.absent.contains(&orig) {
@@ -882,6 +1028,15 @@ pub fn reclaim(
             let note = format!(", slot {orig} held non-provisionally");
             assign_unknown(&mut out.absent, &mut out.log, &note)
         }
+    } else if let Some(inv_slot) = invalid_slot {
+        out.log.push(format!(
+            "ASSIGN session={} id={} name={} -> fresh (cash={:.2}, invalid slot {inv_slot})",
+            arriving.session_slot,
+            id_text(arriving.id),
+            arriving.name,
+            cfg.fresh_cash
+        ));
+        Outcome::Fresh { cash: cfg.fresh_cash }
     } else {
         assign_unknown(&mut out.absent, &mut out.log, "")
     };
@@ -1055,19 +1210,68 @@ pub fn check_invariant_with_refunds(
     refunded_lines: &[String],
     refunded_value: f64,
 ) -> Result<(), String> {
-    let before_cash = before.total_cash_and_carry();
-    let after_cash = after.total_cash_and_carry();
-    let expected_cash = before_cash + fresh_added_cash + refunded_value;
-
-    if !before_cash.is_finite() || !after_cash.is_finite() || !expected_cash.is_finite() {
+    if !fresh_added_cash.is_finite() || !refunded_value.is_finite() {
         return Err(format!(
-            "INVARIANT FAIL: non-finite cash (before={before_cash}, after={after_cash}, expected={expected_cash})"
+            "INVARIANT FAIL: non-finite cash delta (fresh={fresh_added_cash}, refunded={refunded_value})"
         ));
     }
 
-    let scale = expected_cash.abs().max(after_cash.abs()).max(1.0);
-    let diff = (after_cash - expected_cash).abs();
+    // Per-slot money validation (T-88): reject non-finite, negative, or oversized slot values
+    // before any summation so one corrupt slot can never overflow or mask another slot's math.
+    for s in &before.slots {
+        if let Err(e) = validate_slot_money(s.cash, s.carry) {
+            return Err(format!("INVARIANT FAIL: slot {} invalid money before ({e})", s.slot));
+        }
+    }
+    for s in &after.slots {
+        if let Err(e) = validate_slot_money(s.cash, s.carry) {
+            return Err(format!("INVARIANT FAIL: slot {} invalid money after ({e})", s.slot));
+        }
+    }
+
+    // Per-slot conservation check: compare each slot's own `(cash, carry)` delta between `before`
+    // and `after` rather than subtracting two whole-team sums, so untouched slots contribute 0 to
+    // both the net delta and the relative tolerance scale (no precision loss from large slots).
+    let mut before_by_slot: BTreeMap<u8, (f64, f64)> = BTreeMap::new();
+    for s in &before.slots {
+        let e = before_by_slot.entry(s.slot).or_insert((0.0, 0.0));
+        e.0 += s.cash;
+        e.1 += s.carry;
+    }
+    let mut after_by_slot: BTreeMap<u8, (f64, f64)> = BTreeMap::new();
+    for s in &after.slots {
+        let e = after_by_slot.entry(s.slot).or_insert((0.0, 0.0));
+        e.0 += s.cash;
+        e.1 += s.carry;
+    }
+    let all_slots: BTreeSet<u8> = before_by_slot.keys().chain(after_by_slot.keys()).copied().collect();
+
+    let mut actual_delta = 0.0f64;
+    let mut touched_scale = 0.0f64;
+    for slot in all_slots {
+        let (bc, bk) = before_by_slot.get(&slot).copied().unwrap_or((0.0, 0.0));
+        let (ac, ak) = after_by_slot.get(&slot).copied().unwrap_or((0.0, 0.0));
+        if ac == bc && ak == bk {
+            continue;
+        }
+        let d = (ac - bc) + (ak - bk);
+        actual_delta += d;
+        touched_scale += (bc + bk).abs().max((ac + ak).abs());
+    }
+
+    let expected_delta = fresh_added_cash + refunded_value;
+    if !actual_delta.is_finite() || !expected_delta.is_finite() {
+        return Err(format!(
+            "INVARIANT FAIL: non-finite cash delta (actual={actual_delta}, expected={expected_delta})"
+        ));
+    }
+
+    let scale = expected_delta.abs().max(actual_delta.abs()).max(touched_scale).max(1.0);
+    let diff = (actual_delta - expected_delta).abs();
     if diff > CASH_REL_TOL * scale {
+        let before_cash = before.total_cash_and_carry();
+        let after_cash = after.total_cash_and_carry();
+        let expected_cash = before_cash + expected_delta;
         return Err(format!(
             "INVARIANT FAIL: cash mismatch (before={before_cash:.4}, fresh={fresh_added_cash:.4}, \
              refunded={refunded_value:.4}, expected={expected_cash:.4}, after={after_cash:.4}, diff={diff:.6})"
@@ -1297,6 +1501,7 @@ mod tests {
             fingerprint: fingerprint(2, &lines, 6327.9, 1367.5),
             money_players: 4,
             group_lines: Vec::new(),
+            invalid_slots: Vec::new(),
             slots: vec![
                 SlotRecord {
                     slot: 0,
@@ -2118,6 +2323,7 @@ mod tests {
             fingerprint: 0,
             money_players: 2,
             group_lines: Vec::new(),
+            invalid_slots: Vec::new(),
             slots: vec![
                 SlotRecord {
                     slot: 0,
@@ -2257,5 +2463,111 @@ mod tests {
         // Other sessions' lines and a missing line are left alone.
         assert!(!set_reassign_fresh_cash(&mut log, 1, 1.0));
         assert_eq!(log.iter().filter(|l| l.contains("cash=1.00")).count(), 0);
+    }
+
+    #[test]
+    fn t88_from_ini_isolates_negative_nan_and_huge_slot_money() {
+        let mut book = sample_4p_book();
+        book.resume_kind = ResumeKind::Start;
+        for s in &mut book.slots {
+            s.carry = s.cash;
+            s.cash = 0.0;
+            s.granted = false;
+        }
+        let valid_ini = to_ini(&book);
+
+        // Valid book is completely unchanged.
+        let parsed_valid = from_ini(&valid_ini).expect("valid book must parse");
+        assert_eq!(parsed_valid, book);
+        assert!(parsed_valid.invalid_slots.is_empty());
+        assert!(parsed_valid.group_lines.is_empty());
+
+        let slot2_lines = book.slot(2).unwrap().lines.clone();
+        assert_eq!(slot2_lines.len(), 2);
+
+        // 1) Negative carry on slot 2 (`carry = -250.0`).
+        let neg_ini = valid_ini.replacen("carry = 4394.55\n", "carry = -250.0\n", 1);
+        let parsed_neg = from_ini(&neg_ini).expect("only slot 2 should be invalid");
+        assert!(parsed_neg.slot(2).is_none());
+        assert_eq!(parsed_neg.slots.len(), 3);
+        assert_eq!(parsed_neg.slot(0), book.slot(0));
+        assert_eq!(parsed_neg.slot(1), book.slot(1));
+        assert_eq!(parsed_neg.slot(3), book.slot(3));
+        assert_eq!(parsed_neg.group_lines, slot2_lines);
+        assert_eq!(parsed_neg.invalid_slots.len(), 1);
+        assert_eq!(parsed_neg.invalid_slots[0].slot, 2);
+        assert_eq!(parsed_neg.invalid_slots[0].ids, vec![STEAM_P3]);
+        assert!(parsed_neg.invalid_slots[0].reason.contains("negative"));
+
+        // 2) NaN carry on slot 2 (`carry = nan`): whole book must NOT fail.
+        let nan_ini = valid_ini.replacen("carry = 4394.55\n", "carry = nan\n", 1);
+        let parsed_nan = from_ini(&nan_ini).expect("nan in slot 2 must isolate to slot 2");
+        assert!(parsed_nan.slot(2).is_none());
+        assert_eq!(parsed_nan.slots.len(), 3);
+        assert_eq!(parsed_nan.slot(1), book.slot(1));
+        assert_eq!(parsed_nan.slot(3), book.slot(3));
+        assert_eq!(parsed_nan.group_lines, slot2_lines);
+        assert_eq!(parsed_nan.invalid_slots.len(), 1);
+        assert_eq!(parsed_nan.invalid_slots[0].slot, 2);
+        assert!(parsed_nan.invalid_slots[0].reason.contains("non-finite"));
+
+        // 3) Huge cash and carry on slot 2 (`cash = 1e308`, `carry = 1e308`).
+        let huge_ini = valid_ini.replacen(
+            "cash = 0.0\ncarry = 4394.55\n",
+            "cash = 1e308\ncarry = 1e308\n",
+            1,
+        );
+        let parsed_huge = from_ini(&huge_ini).expect("1e308 in slot 2 must isolate to slot 2");
+        assert!(parsed_huge.slot(2).is_none());
+        assert_eq!(parsed_huge.slots.len(), 3);
+        assert_eq!(parsed_huge.group_lines, slot2_lines);
+        assert_eq!(parsed_huge.invalid_slots.len(), 1);
+        assert_eq!(parsed_huge.invalid_slots[0].slot, 2);
+        assert!(parsed_huge.invalid_slots[0].reason.contains("exceeds maximum"));
+
+        // 4) Additional boundary / malformed slot money values isolate to slot 2.
+        for bad_pair in [
+            ("cash = -0.01\ncarry = 0.0\n", "negative"),
+            ("cash = inf\ncarry = 0.0\n", "non-finite"),
+            ("cash = 10000001.0\ncarry = 0.0\n", "exceeds maximum"),
+            ("cash = 6000000.0\ncarry = 6000000.0\n", "exceeds maximum"),
+            ("cash = 0.0\ncarry = not_a_number\n", "invalid float"),
+        ] {
+            let edited = valid_ini.replacen("cash = 0.0\ncarry = 4394.55\n", bad_pair.0, 1);
+            let p = from_ini(&edited).unwrap_or_else(|e| panic!("case {:?} failed: {e}", bad_pair.0));
+            assert!(p.slot(2).is_none(), "case {:?}", bad_pair.0);
+            assert_eq!(p.slots.len(), 3, "case {:?}", bad_pair.0);
+            assert_eq!(p.group_lines, slot2_lines, "case {:?}", bad_pair.0);
+            assert!(
+                p.invalid_slots[0].reason.contains(bad_pair.1),
+                "case {:?}: got {:?}",
+                bad_pair.0,
+                p.invalid_slots[0].reason
+            );
+        }
+    }
+
+    #[test]
+    fn t88_check_invariant_validates_per_slot_and_is_robust_to_large_untouched_slots() {
+        let mut before = sample_4p_book();
+        // Exact boundary (MAX_SLOT_MONEY) is valid; untouched large slot must not mask a small
+        // mismatch on another slot.
+        before.slots[0].cash = MAX_SLOT_MONEY;
+        let mut after_bad_other = before.clone();
+        after_bad_other.slots[1].cash += 0.50;
+        let err = check_invariant(&before, &after_bad_other, 0.0).unwrap_err();
+        assert!(err.contains("cash mismatch"), "{err}");
+
+        // Negative, NaN, and oversized slots fail per-slot validation naming the slot.
+        let mut neg = sample_4p_book();
+        neg.slots[2].carry = -250.0;
+        let err = check_invariant(&neg, &neg, 0.0).unwrap_err();
+        assert!(err.contains("slot 2") && err.contains("negative"), "{err}");
+
+        let mut huge = sample_4p_book();
+        huge.slots[2].cash = 1e308;
+        huge.slots[2].carry = 1e308;
+        let err = check_invariant(&huge, &huge, 0.0).unwrap_err();
+        assert!(err.contains("slot 2") && err.contains("exceeds maximum"), "{err}");
     }
 }

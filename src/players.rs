@@ -218,6 +218,9 @@ pub fn zone_points(line: &str) -> Option<Vec<(f32, f32)>> {
     for _ in 0..n {
         let x: f32 = it.next()?.parse().ok()?;
         let y: f32 = it.next()?.parse().ok()?;
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
         pts.push((x, y));
     }
     Some(pts)
@@ -227,6 +230,328 @@ pub fn zone_points(line: &str) -> Option<Vec<(f32, f32)>> {
 /// own partner check compares corner by corner the same way (0x1402183e0..0x140218455).
 pub fn same_polygon(a: &[(f32, f32)], b: &[(f32, f32)], eps: f32) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p.0 - q.0).abs() <= eps && (p.1 - q.1).abs() <= eps)
+}
+
+fn pt_near(a: (f32, f32), b: (f32, f32), eps: f32) -> bool {
+    (a.0 - b.0).abs() <= eps && (a.1 - b.1).abs() <= eps
+}
+
+/// Same vertices within `eps`, allowing cyclic rotation or reversed winding (and either endpoint
+/// order for 2-point standalone walls).
+pub fn same_polygon_cyclic(a: &[(f32, f32)], b: &[(f32, f32)], eps: f32) -> bool {
+    let n = a.len();
+    if n == 0 || n != b.len() {
+        return false;
+    }
+    if n == 2 {
+        return (pt_near(a[0], b[0], eps) && pt_near(a[1], b[1], eps))
+            || (pt_near(a[0], b[1], eps) && pt_near(a[1], b[0], eps));
+    }
+    for shift in 0..n {
+        if (0..n).all(|i| pt_near(a[i], b[(shift + i) % n], eps)) {
+            return true;
+        }
+        if (0..n).all(|i| pt_near(a[i], b[(shift + n - i) % n], eps)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove consecutive near-duplicate vertices and collinear intermediate vertices on edges of a
+/// closed polygon (`len >= 3`), within tolerance `eps` (T-89: vanilla's wall-close mid-edge snap
+/// `sub_1403aa510` inserts 1-2 collinear snap vertices onto an existing zone's edge without
+/// changing its polygon footprint).
+pub fn strip_collinear_points(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let eps64 = f64::from(eps);
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last().is_none_or(|&prev| !pt_near(prev, p, eps)) {
+            out.push(p);
+        }
+    }
+    while out.len() > 3 && pt_near(out[0], *out.last().unwrap(), eps) {
+        out.pop();
+    }
+    loop {
+        let n = out.len();
+        if n <= 3 {
+            break;
+        }
+        let mut removed = false;
+        for i in 0..n {
+            let prev = out[(i + n - 1) % n];
+            let curr = out[i];
+            let next = out[(i + 1) % n];
+            let ux = f64::from(next.0) - f64::from(prev.0);
+            let uy = f64::from(next.1) - f64::from(prev.1);
+            let len = ux.hypot(uy);
+            let is_collinear = if len <= eps64 {
+                true
+            } else {
+                let vx = f64::from(curr.0) - f64::from(prev.0);
+                let vy = f64::from(curr.1) - f64::from(prev.1);
+                let perp = (vx * uy - vy * ux).abs() / len;
+                let t = (vx * ux + vy * uy) / (len * len);
+                let margin = eps64 / len;
+                perp <= eps64 && t >= -margin && t <= 1.0 + margin
+            };
+            if is_collinear {
+                out.remove(i);
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    out
+}
+
+/// True when two zones (or 2-point standalone walls) occupy the same polygon footprint within
+/// `eps`, including when vanilla inserted collinear mid-edge snap vertices (`sub_1403aa510`) or
+/// changed per-edge wall upgrade tiers (`sub_140398070` / `sub_140144bc0`). An adjacent zone is
+/// never the same footprint (T-89).
+pub fn same_zone_footprint(a: &[(f32, f32)], b: &[(f32, f32)], eps: f32) -> bool {
+    if a.len() == 2 || b.len() == 2 {
+        return a.len() == 2 && b.len() == 2 && same_polygon_cyclic(a, b, eps);
+    }
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    if same_polygon_cyclic(a, b, eps) {
+        return true;
+    }
+    let sa = strip_collinear_points(a, eps);
+    let sb = strip_collinear_points(b, eps);
+    sa.len() >= 3 && same_polygon_cyclic(&sa, &sb, eps)
+}
+
+/// Number of corners of `a` that match distinct corners of `b` within `eps`.
+pub fn shared_corner_count(a: &[(f32, f32)], b: &[(f32, f32)], eps: f32) -> usize {
+    let mut used = vec![false; b.len()];
+    let mut count = 0;
+    for &pa in a {
+        if let Some(j) = b.iter().enumerate().position(|(j, &pb)| !used[j] && pt_near(pa, pb, eps)) {
+            used[j] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn signed_area_f64(pts: &[(f64, f64)]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let twice: f64 = (0..n)
+        .map(|i| {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % n];
+            x0 * y1 - x1 * y0
+        })
+        .sum();
+    0.5 * twice
+}
+
+/// Unsigned area of a polygon (`0.0` for fewer than 3 vertices).
+pub fn polygon_area(pts: &[(f32, f32)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let (ox, oy) = (f64::from(pts[0].0), f64::from(pts[0].1));
+    let shifted: Vec<(f64, f64)> = pts.iter().map(|&(x, y)| (f64::from(x) - ox, f64::from(y) - oy)).collect();
+    signed_area_f64(&shifted).abs()
+}
+
+fn cross2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn point_in_ccw_tri(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    const EPS: f64 = -1e-9;
+    cross2(a, b, p) >= EPS && cross2(b, c, p) >= EPS && cross2(c, a, p) >= EPS
+}
+
+fn dist2(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    dx * dx + dy * dy
+}
+
+/// Decompose a simple polygon (convex or concave) into CCW triangles by ear clipping, shifted by
+/// `origin` for numerical stability on large world coordinates.
+fn triangulate_simple(pts: &[(f32, f32)], origin: (f64, f64)) -> Vec<[(f64, f64); 3]> {
+    let clean = strip_collinear_points(pts, 1e-4);
+    if clean.len() < 3 {
+        return Vec::new();
+    }
+    let mut v: Vec<(f64, f64)> = clean
+        .iter()
+        .map(|&(x, y)| (f64::from(x) - origin.0, f64::from(y) - origin.1))
+        .collect();
+    let area = signed_area_f64(&v);
+    if area.abs() <= 1e-9 {
+        return Vec::new();
+    }
+    if area < 0.0 {
+        v.reverse();
+    }
+    let mut rem: Vec<usize> = (0..v.len()).collect();
+    let mut tris = Vec::with_capacity(v.len().saturating_sub(2));
+    while rem.len() > 3 {
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ip = rem[(i + m - 1) % m];
+            let ic = rem[i];
+            let inx = rem[(i + 1) % m];
+            let (a, b, c) = (v[ip], v[ic], v[inx]);
+            if cross2(a, b, c) <= 1e-9 {
+                continue;
+            }
+            let blocked = rem.iter().enumerate().any(|(k, &idx)| {
+                if k == i || k == (i + m - 1) % m || k == (i + 1) % m {
+                    return false;
+                }
+                let p = v[idx];
+                if dist2(p, a) <= 1e-12 || dist2(p, b) <= 1e-12 || dist2(p, c) <= 1e-12 {
+                    return false;
+                }
+                point_in_ccw_tri(p, a, b, c)
+            });
+            if !blocked {
+                tris.push([a, b, c]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate or self-intersecting fallback: drop the flattest convex/zero ear so we
+            // always terminate without looping.
+            if let Some(i) = (0..m).find(|&i| {
+                let (a, b, c) = (v[rem[(i + m - 1) % m]], v[rem[i]], v[rem[(i + 1) % m]]);
+                cross2(a, b, c) >= -1e-9
+            }) {
+                let (a, b, c) = (v[rem[(i + m - 1) % m]], v[rem[i]], v[rem[(i + 1) % m]]);
+                if cross2(a, b, c) > 1e-9 {
+                    tris.push([a, b, c]);
+                }
+                rem.remove(i);
+            } else {
+                break;
+            }
+        }
+    }
+    if rem.len() == 3 {
+        let (a, b, c) = (v[rem[0]], v[rem[1]], v[rem[2]]);
+        if cross2(a, b, c) > 1e-9 {
+            tris.push([a, b, c]);
+        }
+    }
+    tris
+}
+
+fn tri_bbox(t: &[(f64, f64); 3]) -> (f64, f64, f64, f64) {
+    let min_x = t[0].0.min(t[1].0).min(t[2].0);
+    let max_x = t[0].0.max(t[1].0).max(t[2].0);
+    let min_y = t[0].1.min(t[1].1).min(t[2].1);
+    let max_y = t[0].1.max(t[1].1).max(t[2].1);
+    (min_x, max_x, min_y, max_y)
+}
+
+/// Exact intersection area of two CCW triangles via Sutherland-Hodgman half-plane clipping.
+fn triangle_intersection_area(t1: &[(f64, f64); 3], t2: &[(f64, f64); 3]) -> f64 {
+    let (a0, a1, a2, a3) = tri_bbox(t1);
+    let (b0, b1, b2, b3) = tri_bbox(t2);
+    if a1 <= b0 || b1 <= a0 || a3 <= b2 || b3 <= a2 {
+        return 0.0;
+    }
+    let mut poly: Vec<(f64, f64)> = t1.to_vec();
+    let mut next: Vec<(f64, f64)> = Vec::with_capacity(8);
+    for edge in 0..3 {
+        let e0 = t2[edge];
+        let e1 = t2[(edge + 1) % 3];
+        next.clear();
+        let n = poly.len();
+        if n < 3 {
+            return 0.0;
+        }
+        for i in 0..n {
+            let s = poly[i];
+            let e = poly[(i + 1) % n];
+            let sv = cross2(e0, e1, s);
+            let ev = cross2(e0, e1, e);
+            let s_in = sv >= 0.0;
+            let e_in = ev >= 0.0;
+            let inter = || {
+                let denom = sv - ev;
+                let t = if denom.abs() > 0.0 { (sv / denom).clamp(0.0, 1.0) } else { 0.0 };
+                (s.0 + t * (e.0 - s.0), s.1 + t * (e.1 - s.1))
+            };
+            if e_in {
+                if !s_in {
+                    next.push(inter());
+                }
+                next.push(e);
+            } else if s_in {
+                next.push(inter());
+            }
+        }
+        std::mem::swap(&mut poly, &mut next);
+    }
+    if poly.len() < 3 {
+        0.0
+    } else {
+        signed_area_f64(&poly).abs()
+    }
+}
+
+/// Exact interior intersection area of two simple polygons (convex or concave). Two adjacent
+/// polygons touching only along a shared edge or corner have intersection area `0.0` (T-89).
+pub fn polygon_intersection_area(a: &[(f32, f32)], b: &[(f32, f32)]) -> f64 {
+    if a.len() < 3 || b.len() < 3 {
+        return 0.0;
+    }
+    let bbox = |pts: &[(f32, f32)]| {
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in pts {
+            let (xf, yf) = (f64::from(x), f64::from(y));
+            min_x = min_x.min(xf);
+            max_x = max_x.max(xf);
+            min_y = min_y.min(yf);
+            max_y = max_y.max(yf);
+        }
+        (min_x, max_x, min_y, max_y)
+    };
+    let (ax0, ax1, ay0, ay1) = bbox(a);
+    let (bx0, bx1, by0, by1) = bbox(b);
+    if ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0 {
+        return 0.0;
+    }
+    let origin = (f64::from(a[0].0), f64::from(a[0].1));
+    let tris_a = triangulate_simple(a, origin);
+    if tris_a.is_empty() {
+        return 0.0;
+    }
+    let tris_b = triangulate_simple(b, origin);
+    if tris_b.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for ta in &tris_a {
+        for tb in &tris_b {
+            total += triangle_intersection_area(ta, tb);
+        }
+    }
+    total
 }
 
 /// The board's zone lines with their corners (`zone_points`), parsed once for many lookups.
@@ -835,5 +1160,99 @@ mod tests {
         assert!(restyle_due(1_000, 2_200, 1));
         assert!(restyle_due(1_000, 4_000, 2));
         assert!(!restyle_due(1_000, 1_000_000, RESTYLE_WAITS_MS.len()), "then it stops");
+    }
+
+    #[test]
+    fn t89_zone_footprint_and_polygon_intersection_geometry() {
+        // Realistic Miami world coordinates (~12400, 10600): 100x80 rectangle.
+        let rect = [
+            (12400.0f32, 10600.0),
+            (12500.0, 10600.0),
+            (12500.0, 10680.0),
+            (12400.0, 10680.0),
+        ];
+        // Same footprint rotated, reversed, and with <= 0.04 rounding jitter.
+        let rotated_jitter = [
+            (12500.03f32, 10680.0),
+            (12500.0, 10599.98),
+            (12400.0, 10600.02),
+            (12399.99, 10680.01),
+        ];
+        assert!(same_zone_footprint(&rect, &rotated_jitter, 0.05));
+        assert!((polygon_area(&rect) - 8000.0).abs() < 1e-3);
+        assert!((polygon_intersection_area(&rect, &rect) - 8000.0).abs() < 1e-2);
+
+        // Vanilla wall-close mid-edge snap (`sub_1403aa510`) inserts 1-2 collinear points along the
+        // right edge (x = 12500.0): same polygon footprint!
+        let snapped = [
+            (12400.0f32, 10600.0),
+            (12500.0, 10600.0),
+            (12500.0, 10620.0),
+            (12500.0, 10660.0),
+            (12500.0, 10680.0),
+            (12400.0, 10680.0),
+        ];
+        assert_eq!(strip_collinear_points(&snapped, 0.05).len(), 4);
+        assert!(same_zone_footprint(&rect, &snapped, 0.05));
+        assert!((polygon_intersection_area(&rect, &snapped) - 8000.0).abs() < 1e-2);
+
+        // Adjacent rectangle sharing the entire right edge x = 12500.0: NOT same footprint, 0 overlap.
+        let adj_rect = [
+            (12500.0f32, 10600.0),
+            (12600.0, 10600.0),
+            (12600.0, 10680.0),
+            (12500.0, 10680.0),
+        ];
+        assert!(!same_zone_footprint(&rect, &adj_rect, 0.05));
+        assert_eq!(shared_corner_count(&rect, &adj_rect, 0.05), 2);
+        assert!(polygon_intersection_area(&rect, &adj_rect) <= 1e-6);
+
+        // Two adjacent triangles sharing a diagonal hypotenuse (100% identical AABBs!): 0 overlap.
+        let tri_a = [(12400.0f32, 10600.0), (12500.0, 10600.0), (12500.0, 10700.0)];
+        let tri_b = [(12400.0f32, 10600.0), (12500.0, 10700.0), (12400.0, 10700.0)];
+        assert!((polygon_area(&tri_a) - 5000.0).abs() < 1e-3);
+        assert!((polygon_area(&tri_b) - 5000.0).abs() < 1e-3);
+        assert!(polygon_intersection_area(&tri_a, &tri_b) <= 1e-6);
+
+        // Concave U-shape with an adjacent square tucked tightly inside its notch (sharing 3 edges
+        // and 4 corners!): ear clipping must give exact U-area and 0 interior overlap.
+        let u_shape = [
+            (0.0f32, 0.0),
+            (100.0, 0.0),
+            (100.0, 100.0),
+            (70.0, 100.0),
+            (70.0, 30.0),
+            (30.0, 30.0),
+            (30.0, 100.0),
+            (0.0, 100.0),
+        ];
+        let notch_square = [(30.0f32, 30.0), (70.0, 30.0), (70.0, 100.0), (30.0, 100.0)];
+        assert!((polygon_area(&u_shape) - 7200.0).abs() < 1e-3);
+        assert!((polygon_area(&notch_square) - 2800.0).abs() < 1e-3);
+        assert_eq!(shared_corner_count(&u_shape, &notch_square, 0.05), 4);
+        assert!(polygon_intersection_area(&u_shape, &notch_square) <= 1e-6);
+
+        // Split halves of `rect` at x = 12450.0: each half overlaps `rect` by 4000, halves overlap 0.
+        let left_half = [
+            (12400.0f32, 10600.0),
+            (12450.0, 10600.0),
+            (12450.0, 10680.0),
+            (12400.0, 10680.0),
+        ];
+        let right_half = [
+            (12450.0f32, 10600.0),
+            (12500.0, 10600.0),
+            (12500.0, 10680.0),
+            (12450.0, 10680.0),
+        ];
+        assert!((polygon_intersection_area(&rect, &left_half) - 4000.0).abs() < 1e-2);
+        assert!((polygon_intersection_area(&rect, &right_half) - 4000.0).abs() < 1e-2);
+        assert!(polygon_intersection_area(&left_half, &right_half) <= 1e-6);
+
+        // Standalone 2-point walls match only another 2-point wall with the same endpoints.
+        let w1 = [(12400.0f32, 10600.0), (12500.0, 10600.0)];
+        let w1_rev = [(12500.0f32, 10600.0), (12400.0, 10600.0)];
+        assert!(same_zone_footprint(&w1, &w1_rev, 0.05));
+        assert!(!same_zone_footprint(&w1, &rect, 0.05));
     }
 }

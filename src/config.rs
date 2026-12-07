@@ -155,6 +155,12 @@ pub struct ModConfig {
     /// `scripts/*.asi`, on the game's main thread at its entry point. false = on a thread of its
     /// own beside the game, as v0.1.0 did.
     pub early_start: bool,
+    /// Move an away (parked) player's reprice share off the host during zone rebuild, plot pick,
+    /// and guest-batch brackets (`[advanced] away_reprice_credit`, default `false`). Off by
+    /// default because vanilla's Ctrl+Z undo and touch-guard undo restore the host's money from
+    /// vanilla's own records without reversing a moved away share; with it `false` the host keeps
+    /// an away share as in v0.1.4.
+    pub away_reprice_credit: bool,
     /// Default colour of each player slot (p1 = host, p2 = first guest, ...): used for a player
     /// who keeps `mine = auto`, and for any player whose own colour has not arrived yet.
     pub player_colors: [Rgb; MAX_SUPPORTED_PLAYERS],
@@ -206,6 +212,7 @@ impl Default for ModConfig {
             debug_log: true,
             allow_unknown_build: false,
             early_start: true,
+            away_reprice_credit: false,
             player_colors: [
                 Rgb::new(70, 170, 255),  // P1 Host: Blue (vanilla)
                 Rgb::new(255, 140, 40),  // P2 Guest 1: Orange (vanilla)
@@ -370,6 +377,12 @@ allow_unknown_build = false
 # runs, like Ultimate ASI Loader does. false = start it on a thread of its own beside the game
 # (how v0.1.0 started; .asi plugins then start while the game is already running).
 early_start = true
+# Move an away (parked) player's reprice share from the host's cash to their parked money when a
+# zone rebuild, plot pick, or guest batch reprices away units under absent_builds = host_controls.
+# Off by default: vanilla's Ctrl+Z undo and touch-guard undo restore the host's money from
+# vanilla's own records without reversing a moved away share, which can create or destroy money.
+# When false, the host keeps an away reprice share (as in v0.1.4).
+away_reprice_credit = false
 "#;
 
 impl ModConfig {
@@ -597,6 +610,9 @@ impl ModConfig {
                 }
                 ("advanced", "early_start") => {
                     cfg.early_start = !matches!(val.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off");
+                }
+                ("advanced", "away_reprice_credit") => {
+                    cfg.away_reprice_credit = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
                 ("network", "keepalive_idle_ms") => {
                     if let Ok(n) = val.parse::<u32>() {
@@ -1026,5 +1042,20 @@ hello_timeout_ms = 5
         assert_eq!(second.money_mode, MoneyMode::PerPlayer);
         assert_eq!(take_migration_note(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_away_reprice_credit_defaults_false() {
+        assert!(!ModConfig::default().away_reprice_credit);
+        assert!(!ModConfig::parse(DEFAULT_CONFIG_INI).away_reprice_credit);
+        assert!(!ModConfig::parse("").away_reprice_credit);
+        for truthy in ["true", "TRUE", "1", "yes", "Yes"] {
+            let cfg = ModConfig::parse(&format!("[advanced]\naway_reprice_credit = {truthy}\n"));
+            assert!(cfg.away_reprice_credit, "{truthy}");
+        }
+        for falsy in ["false", "0", "no", "off", "bogus"] {
+            let cfg = ModConfig::parse(&format!("[advanced]\naway_reprice_credit = {falsy}\n"));
+            assert!(!cfg.away_reprice_credit, "{falsy}");
+        }
     }
 }
