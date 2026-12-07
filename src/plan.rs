@@ -2805,13 +2805,16 @@ pub fn keyed_deltas(before: &[(u8, f32)], after: &[(u8, f32)], excluded: &[u8]) 
         .collect()
 }
 
-/// B-REPRICE (T-119): owner keys whose `(line, owner key)` pairs differ between two owned lists
-/// (a line added, removed, or moved to another builder), in first-seen order. Identical lines are
-/// counted as copies.
+/// B-REPRICE (T-119): owner keys whose `(line, owner key)` unit lines differ between two owned
+/// lists (a line added, removed, or moved to another builder), in first-seen order. Identical lines
+/// are counted as copies. Zones and walls (`zone` lines) are left out: they are not units (types
+/// 4..10, `excluded_parked_reprice_owners`), so a zone cut or sold around someone's garrison is
+/// still that garrison's reprice (review finding 2).
 pub fn owners_with_changed_lines(before: &[(String, u8)], after: &[(String, u8)]) -> Vec<u8> {
-    let mut left: Vec<&(String, u8)> = after.iter().collect();
+    let unit = |e: &&(String, u8)| base_kind(&e.0) != "zone";
+    let mut left: Vec<&(String, u8)> = after.iter().filter(unit).collect();
     let mut out = Vec::new();
-    for e in before {
+    for e in before.iter().filter(unit) {
         match left.iter().position(|a| *a == e) {
             Some(i) => {
                 left.remove(i);
@@ -2828,35 +2831,85 @@ pub fn owners_with_changed_lines(before: &[(String, u8)], after: &[(String, u8)]
     out
 }
 
-/// B-REPRICE (T-119): what each OTHER present guest owes for a guest batch that changed its unit
-/// values, from the per-builder unit values before (`base`, the last check) and after the batch
-/// (`now`). Vanilla charges a unit's owner whenever someone else's edit changes the unit's value;
-/// after a guest batch it re-takes its partner base without billing (0x14039c203), which is only
-/// right while the sender is the only partner (2P). Returns `(guest, d)` to add to that guest's
-/// `COOP_REPRICE`, the host-edit reprice's sign (`+d` = dearer = a charge, `-d` = a credit).
+/// B-REPRICE (T-119): who a guest batch is settled for (`guest_batch_reprice`).
+#[derive(Debug, Clone, Copy)]
+pub struct BatchReprice<'a> {
+    /// The batch's sender, `ORPHAN` when it left before the batch finished (`batch_reprice_sender`).
+    pub sender: u8,
+    /// Present guests.
+    pub guests: &'a [u8],
+    /// Owner keys whose unit lines the batch added, removed or re-owned (`owners_with_changed_lines`).
+    pub touched: &'a [u8],
+    /// `ownership_mode = shared`: every present guest's line is the sender's own (`g `).
+    pub shared: bool,
+    /// Away builds are hidden from the partner index (`host_controls_parked_in_planning`).
+    pub hide_parked: bool,
+    /// Save slots that have parked money (the co-op save's parked map keys).
+    pub parked_slots: &'a [u8],
+}
+
+/// B-REPRICE (T-119): what the OTHER builders owe for a guest batch that changed their unit values,
+/// from the per-builder unit values before (`base`, the last check) and after the batch (`now`).
+/// Vanilla charges a unit's owner whenever someone else's edit changes the unit's value; after a
+/// guest batch it re-takes its partner base without billing (0x14039c203), which is only right
+/// while the sender is the only partner (2P). The sign is the host-edit reprice's (`+d` = dearer =
+/// a charge, `-d` = a credit):
+/// - `guest_charges`: `(guest, d)` to add to that present guest's `COOP_REPRICE`;
+/// - `parked_money_deltas`: `(slot, -d)` to add to an away slot's money, only while away builds
+///   are partner units (`hide_parked` false, `absent_builds = locked`), as `plan_host_reprice`
+///   does for a host edit (review finding 4). Hidden ones are the host's own: vanilla charged the
+///   host (0x14039bf8f) and the D-24 bracket moves it.
 ///
 /// Never charged:
-/// - anyone with fewer than two guests in the game (2P: the only guest is the sender);
+/// - a present guest when there are fewer than two (2P: the only guest is the sender);
+/// - a present guest in shared mode: its lines are `g ` on the sender (`guest_line_prefix`), whose
+///   own zone rebuild (`money -= own_after - own_before`) paid already (review finding 1);
 /// - the `sender` (its own vanilla charged it locally);
-/// - any key not in `guests`: the host (its own units are not in the owned list; vanilla charged
-///   them at 0x14039bf8f), away (parked) keys (the D-24 bracket), `ORPHAN`, `GROUP`, unknown;
-/// - keys in `touched` (the batch added, removed or re-owned their lines: a sale or a move);
+/// - the host (its own units are not in the owned list; vanilla charged them at 0x14039bf8f),
+///   `ORPHAN`, `GROUP` (a `g ` line on every guest), unknown, a guest not present, a parked key with
+///   no parked money;
+/// - keys in `touched` (the batch added, removed or re-owned their unit lines: a sale or a move);
 /// - keys missing from either measure, and `|d| < REPRICE_EPS`.
-pub fn guest_batch_reprice(base: &[(u8, f32)], now: &[(u8, f32)], sender: u8, guests: &[u8], touched: &[u8]) -> Vec<(u8, f32)> {
-    if guests.len() < 2 || base.is_empty() {
-        return Vec::new();
+pub fn guest_batch_reprice(base: &[(u8, f32)], now: &[(u8, f32)], b: &BatchReprice) -> RepricePlan {
+    let mut out = RepricePlan::default();
+    if base.is_empty() {
+        return out;
     }
-    keyed_deltas(base, now, touched)
-        .into_iter()
-        .filter(|&(k, d)| {
-            k != sender
-                && k != HOST
-                && guests.contains(&k)
-                && parked_slot(k).is_none()
-                && d.is_finite()
-                && d.abs() >= REPRICE_EPS
-        })
-        .collect()
+    let charge_guests = b.guests.len() >= 2 && !b.shared;
+    for (k, d) in keyed_deltas(base, now, b.touched) {
+        if k == b.sender || k == HOST || !d.is_finite() || d.abs() < REPRICE_EPS {
+            continue;
+        }
+        if let Some(slot) = parked_slot(k) {
+            if !b.hide_parked && b.parked_slots.contains(&slot) {
+                out.parked_money_deltas.push((slot, -f64::from(d)));
+            }
+        } else if charge_guests && b.guests.contains(&k) {
+            out.guest_charges.push((k, d));
+        }
+    }
+    out
+}
+
+/// B-REPRICE review finding 3: the per-builder base is empty after a board-save Continue
+/// (`apply_after_resume`) or a stage reset, and a batch measured from no base charges nobody. Take
+/// it right before vanilla applies a batch when there is none.
+pub fn reprice_base_needs_seed(batch_may_apply: bool, base: &[(u8, f32)]) -> bool {
+    batch_may_apply && base.is_empty()
+}
+
+/// B-REPRICE review finding 5: vanilla re-takes 0x734310 only in its batch branch (0x14039bfac..
+/// 0x14039c203, behind the edit flag 0x7345a8 that only a fed edit sets). A batch with nothing fed
+/// (every edit refused by the host) is neither settled nor rebased, so the base stays in step.
+pub fn batch_settles_reprice(fed: usize) -> bool {
+    fed > 0
+}
+
+/// B-REPRICE review finding 6: the sender key a batch is settled with. A batch whose sender left
+/// before it finished is nobody's (`finish_batch`), so a newcomer in that slot is charged like
+/// anyone else.
+pub fn batch_reprice_sender(sender: u8, orphaned: bool) -> u8 {
+    if orphaned { ORPHAN } else { sender }
 }
 
 /// What to do with vanilla's guest-unit reprice of a host edit when the per-builder split was not
@@ -3053,6 +3106,103 @@ mod tests {
         assert!((c[0].1 - want).abs() < 1e-3, "{c:?}");
     }
 
+    /// The guest charges of a batch in per-builder mode with no away slots.
+    fn gbr(base: &[(u8, f32)], now: &[(u8, f32)], sender: u8, guests: &[u8], touched: &[u8]) -> Vec<(u8, f32)> {
+        let b = BatchReprice { sender, guests, touched, shared: false, hide_parked: false, parked_slots: &[] };
+        let p = guest_batch_reprice(base, now, &b);
+        assert!(p.parked_money_deltas.is_empty(), "{p:?}");
+        p.guest_charges
+    }
+
+    #[test]
+    fn batch_reprice_in_shared_mode_charges_no_present_guest() {
+        // Review finding 1: in shared mode P3's garrison is a `g ` line on P2 (guest_line_prefix),
+        // so P2's own zone rebuild (`money -= own_after - own_before`, own = its `g` lines) already
+        // paid the 27.20. Charging P3 too would take it twice (credit it twice the other way).
+        let base: &[(u8, f32)] = &[(1, 400.0), (2, 136.0), (3, 50.0)];
+        let now: &[(u8, f32)] = &[(1, 0.0), (2, 163.2), (3, 60.0)];
+        let b = BatchReprice { sender: 1, guests: &[1, 2, 3], touched: &[1], shared: true, hide_parked: false, parked_slots: &[] };
+        assert_eq!(guest_batch_reprice(base, now, &b), RepricePlan::default());
+        let back = guest_batch_reprice(now, base, &b);
+        assert_eq!(back, RepricePlan::default());
+        // An away build is `p ` on the sender in shared mode too: its owner still pays (finding 4).
+        let p3 = parked_owner(2);
+        let base: &[(u8, f32)] = &[(1, 400.0), (p3, 136.0)];
+        let now: &[(u8, f32)] = &[(1, 0.0), (p3, 163.2)];
+        let b = BatchReprice { sender: 1, guests: &[1, 3], touched: &[1], shared: true, hide_parked: false, parked_slots: &[2] };
+        let p = guest_batch_reprice(base, now, &b);
+        assert!(p.guest_charges.is_empty(), "{p:?}");
+        assert_eq!(p.parked_money_deltas.len(), 1, "{p:?}");
+        assert_eq!(p.parked_money_deltas[0].0, 2);
+        assert!((p.parked_money_deltas[0].1 + 27.2).abs() < 1e-3, "{p:?}");
+    }
+
+    #[test]
+    fn batch_reprice_charges_away_units_only_when_they_are_partner_units() {
+        // Review finding 4: under `absent_builds = locked` an away build is a partner unit on the
+        // host (not charged by v150) and `p ` on the sender (not charged there): its slot pays, the
+        // way `plan_host_reprice` charges it for a host edit. P3 (slot 2) is away; P2 is the only
+        // present guest, so this is not 2P either.
+        let p3 = parked_owner(2);
+        let base: &[(u8, f32)] = &[(1, 400.0), (p3, 136.0)];
+        let now: &[(u8, f32)] = &[(1, 0.0), (p3, 163.2)];
+        let locked = BatchReprice { sender: 1, guests: &[1], touched: &[1], shared: false, hide_parked: false, parked_slots: &[2] };
+        let p = guest_batch_reprice(base, now, &locked);
+        assert!(p.guest_charges.is_empty(), "{p:?}");
+        assert_eq!(p.parked_money_deltas.len(), 1, "{p:?}");
+        assert_eq!(p.parked_money_deltas[0].0, 2);
+        assert!((p.parked_money_deltas[0].1 + 27.2).abs() < 1e-3, "{p:?}");
+        // Cheaper: credited.
+        let p = guest_batch_reprice(now, base, &locked);
+        assert!((p.parked_money_deltas[0].1 - 27.2).abs() < 1e-3, "{p:?}");
+        // `host_controls` in planning: hidden builds are the host's own; v150 and the D-24 bracket
+        // handle them, never here.
+        let hidden = BatchReprice { hide_parked: true, ..locked };
+        assert_eq!(guest_batch_reprice(base, now, &hidden), RepricePlan::default());
+        // No parked money for that slot, the batch touched its lines, or below the epsilon: nothing.
+        let no_slot = BatchReprice { parked_slots: &[5], ..locked };
+        assert_eq!(guest_batch_reprice(base, now, &no_slot), RepricePlan::default());
+        let touched = [1, p3];
+        let sold = BatchReprice { touched: &touched, ..locked };
+        assert_eq!(guest_batch_reprice(base, now, &sold), RepricePlan::default());
+        assert_eq!(guest_batch_reprice(base, &[(1, 0.0), (p3, 136.005)], &locked), RepricePlan::default());
+        // 2P (one guest, nothing away): unchanged.
+        let two = BatchReprice { parked_slots: &[], ..locked };
+        assert_eq!(guest_batch_reprice(&[(1, 136.0)], &[(1, 163.2)], &two), RepricePlan::default());
+    }
+
+    #[test]
+    fn batch_reprice_orphaned_batch_charges_a_newcomer_in_the_senders_slot() {
+        // Review finding 6: P2 (pid 1) left while its batch waited; a newcomer took pid 1. The
+        // batch was not the newcomer's, so the newcomer's repriced units are charged like anyone's.
+        assert_eq!(batch_reprice_sender(1, true), ORPHAN);
+        assert_eq!(batch_reprice_sender(1, false), 1);
+        let base: &[(u8, f32)] = &[(1, 136.0), (2, 50.0)];
+        let now: &[(u8, f32)] = &[(1, 163.2), (2, 50.0)];
+        one_charge(&gbr(base, now, batch_reprice_sender(1, true), &[1, 2], &[ORPHAN]), 1, 27.2);
+        assert!(gbr(base, now, batch_reprice_sender(1, false), &[1, 2], &[]).is_empty());
+    }
+
+    #[test]
+    fn batch_reprice_base_is_seeded_before_a_batch_when_empty() {
+        // Review finding 3: after a board-save Continue or a stage reset the base is empty, and a
+        // batch measured from no base charges nothing (+27.20 created).
+        assert!(gbr(&[], &[(1, 0.0), (2, 163.2)], 1, &[1, 2], &[1]).is_empty());
+        // So it is taken right before vanilla applies a batch, when there is none.
+        assert!(reprice_base_needs_seed(true, &[]));
+        assert!(!reprice_base_needs_seed(true, &[(2, 136.0)]));
+        assert!(!reprice_base_needs_seed(false, &[]));
+    }
+
+    #[test]
+    fn batch_reprice_settles_only_when_vanilla_applied_edits() {
+        // Review finding 5: with every edit refused by the host (`fed == 0`) vanilla skips its batch
+        // branch and keeps 0x734310; the mod keeps its base too (no settle, no rebase).
+        assert!(!batch_settles_reprice(0));
+        assert!(batch_settles_reprice(1));
+        assert!(batch_settles_reprice(3));
+    }
+
     #[test]
     fn batch_reprice_charges_the_other_guest_whose_garrison_got_dearer() {
         // T-119 live (v0.1.8 dup2): P3 (pid 2) placed a garrison inside P2's (pid 1) zone for 136.00;
@@ -3060,16 +3210,16 @@ mod tests {
         // value fell (its zone went; P2 is the sender, touched as well), P4 (pid 3) did not move.
         let base: &[(u8, f32)] = &[(1, 400.0), (2, 136.0), (3, 50.0)];
         let now: &[(u8, f32)] = &[(1, 0.0), (2, 163.2), (3, 50.0)];
-        let c = guest_batch_reprice(base, now, 1, &[1, 2, 3], &[1]);
+        let c = gbr(base, now, 1, &[1, 2, 3], &[1]);
         one_charge(&c, 2, 27.2);
         // Not even the sender's own change when its lines were left alone: its vanilla paid.
-        let c = guest_batch_reprice(base, now, 1, &[1, 2, 3], &[]);
+        let c = gbr(base, now, 1, &[1, 2, 3], &[]);
         one_charge(&c, 2, 27.2);
         // The host (0) never: its units are not in the owned list, and if a key 0 ever shows up,
         // vanilla's co-op tick charged it at 0x14039bf8f.
         let with_host: &[(u8, f32)] = &[(0, 10.0), (1, 400.0), (2, 136.0)];
         let host_now: &[(u8, f32)] = &[(0, 99.0), (1, 0.0), (2, 163.2)];
-        one_charge(&guest_batch_reprice(with_host, host_now, 1, &[1, 2], &[1]), 2, 27.2);
+        one_charge(&gbr(with_host, host_now, 1, &[1, 2], &[1]), 2, 27.2);
     }
 
     #[test]
@@ -3077,12 +3227,12 @@ mod tests {
         // Reverse: P2 redraws a zone around P3's garrison: 163.20 -> 136.00, P3 is credited.
         let base: &[(u8, f32)] = &[(1, 0.0), (2, 163.2)];
         let now: &[(u8, f32)] = &[(1, 400.0), (2, 136.0)];
-        let c = guest_batch_reprice(base, now, 1, &[1, 2, 3], &[1]);
+        let c = gbr(base, now, 1, &[1, 2, 3], &[1]);
         one_charge(&c, 2, -27.2);
         // P4 sends the batch: both P2 and P3 can be repriced at once.
         let base: &[(u8, f32)] = &[(1, 100.0), (2, 163.2), (3, 0.0)];
         let now: &[(u8, f32)] = &[(1, 120.0), (2, 136.0), (3, 300.0)];
-        let c = guest_batch_reprice(base, now, 3, &[1, 2, 3], &[3]);
+        let c = gbr(base, now, 3, &[1, 2, 3], &[3]);
         assert_eq!(c.len(), 2, "{c:?}");
         assert_eq!((c[0].0, c[1].0), (1, 2));
         assert!((c[0].1 - 20.0).abs() < 1e-3 && (c[1].1 + 27.2).abs() < 1e-3, "{c:?}");
@@ -3095,19 +3245,19 @@ mod tests {
         let base: &[(u8, f32)] = &[(1, 10.0), (2, 136.0), (p4, 50.0), (ORPHAN, 70.0), (unknown, 5.0), (GROUP, 8.0)];
         let now: &[(u8, f32)] = &[(1, 30.0), (2, 163.2), (p4, 60.0), (ORPHAN, 84.0), (unknown, 6.0), (GROUP, 9.6)];
         // Only P3 (2): the sender (1), away P4, ORPHAN, unknown and GROUP are never charged here.
-        one_charge(&guest_batch_reprice(base, now, 1, &[1, 2], &[]), 2, 27.2);
+        one_charge(&gbr(base, now, 1, &[1, 2], &[]), 2, 27.2);
         // P3's lines were changed by the batch (its line removed, added or moved to another
         // builder): a sale or a move, not a reprice.
-        assert!(guest_batch_reprice(base, now, 1, &[1, 2], &[2]).is_empty());
+        assert!(gbr(base, now, 1, &[1, 2], &[2]).is_empty());
         // A key that appears or disappears is a build added or removed: never a reprice.
-        assert!(guest_batch_reprice(&[(1, 10.0)], &[(1, 30.0), (2, 163.2)], 1, &[1, 2], &[]).is_empty());
-        assert!(guest_batch_reprice(&[(1, 10.0), (2, 136.0)], &[(1, 30.0)], 1, &[1, 2], &[]).is_empty());
+        assert!(gbr(&[(1, 10.0)], &[(1, 30.0), (2, 163.2)], 1, &[1, 2], &[]).is_empty());
+        assert!(gbr(&[(1, 10.0), (2, 136.0)], &[(1, 30.0)], 1, &[1, 2], &[]).is_empty());
         // A guest who is not in the game (left, slot empty) is not charged.
-        assert!(guest_batch_reprice(base, now, 1, &[1, 3], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[1, 3], &[]).is_empty());
         // No last check (base cleared on a load): nothing.
-        assert!(guest_batch_reprice(&[], now, 1, &[1, 2], &[]).is_empty());
+        assert!(gbr(&[], now, 1, &[1, 2], &[]).is_empty());
         // Non-finite measure: nothing.
-        assert!(guest_batch_reprice(&[(2, 136.0)], &[(2, f32::NAN)], 1, &[1, 2], &[]).is_empty());
+        assert!(gbr(&[(2, 136.0)], &[(2, f32::NAN)], 1, &[1, 2], &[]).is_empty());
     }
 
     #[test]
@@ -3115,42 +3265,65 @@ mod tests {
         // 2P: the only guest is the sender; vanilla 2P re-takes the base unbilled, so does the mod.
         let base: &[(u8, f32)] = &[(1, 136.0)];
         let now: &[(u8, f32)] = &[(1, 163.2)];
-        assert!(guest_batch_reprice(base, now, 1, &[1], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[1], &[]).is_empty());
         // Even if another key's value moved (an away or a departed builder's), one guest = never.
         let base: &[(u8, f32)] = &[(1, 136.0), (2, 136.0)];
         let now: &[(u8, f32)] = &[(1, 163.2), (2, 163.2)];
-        assert!(guest_batch_reprice(base, now, 1, &[1], &[]).is_empty());
-        assert!(guest_batch_reprice(base, now, 1, &[2], &[]).is_empty());
-        assert!(guest_batch_reprice(base, now, 1, &[], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[1], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[2], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[], &[]).is_empty());
     }
 
     #[test]
     fn batch_reprice_ignores_deltas_below_the_epsilon() {
         let base: &[(u8, f32)] = &[(1, 10.0), (2, 136.0), (3, 50.0)];
         let now: &[(u8, f32)] = &[(1, 30.0), (2, 136.005), (3, 49.995)];
-        assert!(guest_batch_reprice(base, now, 1, &[1, 2, 3], &[]).is_empty());
+        assert!(gbr(base, now, 1, &[1, 2, 3], &[]).is_empty());
         // At the epsilon it counts (vanilla's 0x14066c284 threshold).
-        let c = guest_batch_reprice(&[(2, 0.0)], &[(2, 0.02)], 1, &[1, 2], &[]);
+        let c = gbr(&[(2, 0.0)], &[(2, 0.02)], 1, &[1, 2], &[]);
         one_charge(&c, 2, 0.02);
     }
 
     #[test]
     fn owners_with_changed_lines_finds_added_removed_and_reowned() {
         let kl = |v: &[(&str, u8)]| v.iter().map(|&(l, k)| (l.to_string(), k)).collect::<Vec<_>>();
-        const Z: &str = "p zone = 2 1 1 5 5";
+        const T: &str = "p turret = 1 4 4";
         const G: &str = "p garrison = 3 3 1";
-        const W: &str = "p zone = 2 9 9 9 12";
+        const U: &str = "p turret = 1 9 9";
         // Nothing changed.
-        let before = kl(&[(Z, 1), (G, 2)]);
+        let before = kl(&[(T, 1), (G, 2)]);
         assert!(owners_with_changed_lines(&before, &before).is_empty());
-        // P2 sold its zone: only P2 is touched, P3's garrison line is the same line, same builder.
+        // P2 sold its turret: only P2 is touched, P3's garrison line is the same line, same builder.
         assert_eq!(owners_with_changed_lines(&before, &kl(&[(G, 2)])), vec![1]);
-        // P2 drew a zone: P2 touched.
+        // P2 placed a turret: P2 touched.
         assert_eq!(owners_with_changed_lines(&kl(&[(G, 2)]), &before), vec![1]);
         // A line moved to another builder: both touched.
-        assert_eq!(owners_with_changed_lines(&before, &kl(&[(Z, 1), (G, 3)])), vec![2, 3]);
-        // Identical copies counted: P3's second copy of the wall went.
-        assert_eq!(owners_with_changed_lines(&kl(&[(W, 1), (W, 2)]), &kl(&[(W, 1)])), vec![2]);
+        assert_eq!(owners_with_changed_lines(&before, &kl(&[(T, 1), (G, 3)])), vec![2, 3]);
+        // Identical copies counted: P3's second copy of the turret went.
+        assert_eq!(owners_with_changed_lines(&kl(&[(U, 1), (U, 2)]), &kl(&[(U, 1)])), vec![2]);
+    }
+
+    #[test]
+    fn owners_with_changed_lines_ignores_zones_and_walls() {
+        // Review finding 2: zones and walls are not units (types 4..10, as in
+        // `excluded_parked_reprice_owners`): P2 cutting P3's zone Z3 leaves P3's garrison G3 outside
+        // every zone (136 -> 163.20). That is a reprice of G3, so P3 is not "touched".
+        let kl = |v: &[(&str, u8)]| v.iter().map(|&(l, k)| (l.to_string(), k)).collect::<Vec<_>>();
+        const Z3: &str = "p zone = 3 1 1 5 1 5 5 1 1 1";
+        const Z3_CUT: &str = "p zone = 3 1 1 2 1 2 2 1 1 1";
+        const W: &str = "p zone = 2 9 9 9 12";
+        const G3: &str = "p garrison = 3 3 1";
+        let before = kl(&[(Z3, 2), (G3, 2)]);
+        assert!(owners_with_changed_lines(&before, &kl(&[(G3, 2)])).is_empty());
+        assert!(owners_with_changed_lines(&before, &kl(&[(Z3_CUT, 2), (G3, 2)])).is_empty());
+        // A zone drawn or a wall copy gone: still no one.
+        assert!(owners_with_changed_lines(&kl(&[(G3, 2)]), &kl(&[(Z3, 1), (G3, 2)])).is_empty());
+        assert!(owners_with_changed_lines(&kl(&[(W, 1), (W, 2)]), &kl(&[(W, 1)])).is_empty());
+        // G3's reprice then reaches P3.
+        let touched = owners_with_changed_lines(&before, &kl(&[(G3, 2)]));
+        one_charge(&gbr(&[(1, 400.0), (2, 136.0)], &[(1, 0.0), (2, 163.2)], 1, &[1, 2], &touched), 2, 27.2);
+        // A unit line of P3's still counts.
+        assert_eq!(owners_with_changed_lines(&before, &kl(&[(Z3, 2)])), vec![2]);
     }
 
     const ZA: &str = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11135.242 11452.659 1 1 1";

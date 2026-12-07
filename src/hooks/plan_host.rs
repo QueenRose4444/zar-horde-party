@@ -1360,23 +1360,45 @@ unsafe fn rebase_unit_values_measured(ctx: *mut c_void) -> Option<(Vec<(u8, f32)
 /// for its own units locally. With several guests, the sender's edit can change ANOTHER guest's
 /// unit values (a zone sold around its garrison): that guest is charged (dearer) or credited
 /// (cheaper) here, as vanilla charges a unit's owner for anyone else's edit. The host's own units
-/// are not in the owned list (vanilla charged them at 0x14039bf8f); away units go through the
-/// D-24 bracket. `touched` = owner keys whose owned lines the batch added, removed or re-owned.
+/// are not in the owned list (vanilla charged them at 0x14039bf8f). Away units are charged to their
+/// parked money while they are partner units (`absent_builds = locked`); hidden ones
+/// (`host_controls`) go through the D-24 bracket. In shared mode every present guest's line is the
+/// sender's own (`g `), so the sender's vanilla paid and no present guest is charged here.
+/// `touched` = owner keys whose unit lines the batch added, removed or re-owned; `sender` is
+/// `ORPHAN` for a batch whose sender left (`plan::batch_reprice_sender`).
 unsafe fn settle_batch_reprice(ctx: *mut c_void, sender: u8, touched: &[u8]) {
+    // Takes the state lock itself: before ours.
+    let hide_parked = host_controls_parked_in_planning();
     let Some((base, now)) = (unsafe { rebase_unit_values_measured(ctx) }) else { return };
     let mut st = state::lock();
     let guests = st.active_guests();
-    let charges = plan::guest_batch_reprice(&base, &now, sender, &guests, touched);
-    if charges.is_empty() {
-        return;
-    }
-    for &(k, d) in &charges {
+    let parked_slots: Vec<u8> = st.saves.as_ref().map(|s| s.parked.keys().copied().collect()).unwrap_or_default();
+    let who = plan::BatchReprice { sender, guests: &guests, touched, shared: shared(&st), hide_parked, parked_slots: &parked_slots };
+    let rp = plan::guest_batch_reprice(&base, &now, &who);
+    for &(k, d) in &rp.guest_charges {
         unsafe { add_to(&mut st, k, Field::Reprice, d) };
         mod_log!("Plan: reprice {d:+.2} of player {k}'s units after player {sender}'s edit charged to player {k}.");
     }
+    let mut applied = Vec::with_capacity(rp.parked_money_deltas.len());
+    if let Some(s) = st.saves.as_mut() {
+        for &(slot, cash_delta) in &rp.parked_money_deltas {
+            if let Some((cash, carry, granted)) = s.adjust_parked_money(slot, cash_delta) {
+                applied.push(format!(
+                    "slot {slot}: {cash_delta:+.2} -> {}={:.2}",
+                    if granted { "cash" } else { "carry" },
+                    if granted { cash } else { carry }
+                ));
+            }
+        }
+    }
+    if !applied.is_empty() {
+        mod_log!("D-24: away reprice after player {sender}'s edit applied to parked money: {applied:?} (away builds were partner units).");
+    }
     drop(st);
-    // The batch's Plan is already out: send a fresh one with the new reprice.
-    unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+    if !rp.guest_charges.is_empty() {
+        // The batch's Plan is already out: send a fresh one with the new reprice.
+        unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
+    }
 }
 
 /// `sub_1403ed700(charge, ctx)`: vanilla's reprice of all guest units after a host edit. With
@@ -2020,6 +2042,11 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
             unsafe { feed_edit(sender, e, ctx) };
         }
     }
+    // B-REPRICE review finding 3: no base since a board-save Continue or a stage reset; take it
+    // from the board as it is before vanilla applies the batch, so the batch's reprice is measured.
+    if plan::reprice_base_needs_seed(batch_may_apply, &state::lock().reprice_base) {
+        unsafe { rebase_unit_values(ctx) };
+    }
     let away = unsafe { coop_away_bracket_open(batch_may_apply, ctx) };
     unsafe { orig(dt, ctx) };
     if let Some(b0) = away {
@@ -2040,24 +2067,27 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 let mut b = st.plan_batch.take().unwrap();
                 // B-DUP notices go after the Plan that carries the refusal (sent inside the tick), so
                 // they show after vanilla's own "your last change was undone" line on the guest.
-                let (sender, notices, orphaned) = (b.sender, std::mem::take(&mut b.notices), b.orphaned);
+                let (sender, notices, orphaned, fed) = (b.sender, std::mem::take(&mut b.notices), b.orphaned, b.fed);
                 let touched = unsafe { finish_batch(&mut st, b) };
-                Some((sender, notices, orphaned, touched))
+                Some((sender, notices, orphaned, fed, touched))
             }
             None => None,
         }
     };
-    if let Some((sender, notes, orphaned, _)) = finished.as_ref() {
+    if let Some((sender, notes, orphaned, ..)) = finished.as_ref() {
         for n in notes.iter().filter(|_| !*orphaned) {
             mod_log!("Plan: told player {sender}: {n}");
             let pkt = crate::protocol::wrap_envelope(0, 0, &crate::protocol::encode_notice(n));
             unsafe { transport::host_send_raw_to_peer(*sender, &pkt) };
         }
     }
-    if let Some((sender, _, _, touched)) = finished.as_ref() {
-        // Vanilla re-takes its guest unit total after a batch (0x14039c203); so does the split,
-        // charging any other guest whose units the batch repriced (B-REPRICE).
-        unsafe { settle_batch_reprice(ctx, *sender, touched) };
+    if let Some((sender, _, orphaned, fed, touched)) = finished.as_ref()
+        && plan::batch_settles_reprice(*fed)
+    {
+        // Vanilla re-takes its guest unit total after a batch it applied (0x14039c203); so does the
+        // split, charging any other guest whose units the batch repriced (B-REPRICE). With nothing
+        // fed, vanilla kept 0x734310, and so does the split (review finding 5).
+        unsafe { settle_batch_reprice(ctx, plan::batch_reprice_sender(*sender, *orphaned), touched) };
     }
     let try_start = {
         let mut st = state::lock();
