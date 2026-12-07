@@ -1,0 +1,19 @@
+# Players, names and colours
+
+[Back to the README](../README.md)
+
+Everything here is for show: none of it goes into the battle simulation, its commands or its state hash.
+
+- **Names.** Each player's Steam name (or the name a direct-TCP game sends in its Hello). A player with no name shows as `Host` or `Player N` (N is their slot, the host being 1).
+- **Colours.** Each slot has a default colour (`[colors] p1`..`p8`: blue, orange, green, purple, gold, cyan, pink, coral). A player can pick their own with **My colour** on the MODS page (`[colors] mine`, one of blue, orange, green, purple, gold, cyan, pink, coral, red, lime, white, brown; `auto` is the slot's colour). The host sends every player's colour to everyone, so all screens agree.
+- **Two players with one colour.** The host settles it the same way every time. The host keeps its colour, then the guests in the order they joined. A guest whose colour is taken shows as the next free palette colour after it (one nobody else wants, if there is one). Nobody's saved pick is changed: it comes back when the colour is free again. The player who shows as another colour is told once, for example *CO-OP: ORANGE is Player 2's: you show as GREEN.*, and the same line is on their MODS page.
+- **Cursors.** In planning, every other player's cursor is drawn the way the game draws its partner's (a dot with a name box), in that player's colour with that player's name. When cursors are close together, their name boxes stack downwards instead of covering each other. The game's own single partner cursor is not used in a modded session.
+- **Who you play with.** The planning screen's *CO-OP with ...* line, the Owners view legend and the leave dialog list the other players' names. With long names, they are all cut to the same length so the list stays within 60 letters.
+- **Who built it.** Where the game names "the partner" for one build, the mod names the player who built it: the *that belongs to ...* flash (Refund or a change on someone else's build), the delete-zone confirm, and the stats panel's *Owned by ...* row. The host sends guests who built each build (a hash of the build line and a player id), so guests can name the host and other guests.
+- **Pings (Alt+click).** Each ping is drawn in the colour of the player who sent it, on every screen. In a game with a player who has no More Players, pings keep the game's two colours.
+- **Owners view (Shift+V).** A safe zone is shaded, and a building holding a player's unit is tinted, in its builder's colour. The legend shows **YOU** in your colour, the other players' swatch in stripes of their colours and, with three or more players, each name in its own colour. Right after a guest's build, another guest can see it in the game's colour for a moment, until the host's list of builders arrives (the map is coloured again then).
+- **Stats panel.** The *Owned by ...* row is written in the builder's colour.
+- **Main menu.** With three or more players the co-op button says `3P  CONNECTED` (the game cuts the names to 16 letters there, which made the button run over QUIT in a small window).
+- **Notices.** When a player without the mod joins, the host's notice fits a small window: *CO-OP: Player 2 has no More Players: 2P game.* The game shows these on the menus' status line, not during planning.
+- **Copying a build.** An exact copy of another player's build (for example a zone drawn so that it snaps onto theirs) is refused: your money comes back and a message says whose it is (for example *ZAR-P2's zone is already there*). Copying your own builds still works. Two identical builds are tracked separately, so selling one never touches another player's.
+- **Network.** Three mod messages carry this (`PLAYER_COLORS`, `CURSORS`, `OWNER_MAP`); an older version of the mod ignores them. See [How it works](how-it-works.md#network-messages).
