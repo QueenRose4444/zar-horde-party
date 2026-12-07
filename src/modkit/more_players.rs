@@ -193,6 +193,17 @@ pub fn money_summary(cfg: &ModConfig, solo_grant: Option<f64>) -> String {
     }
 }
 
+/// The skill-point note under the money line (T-129): what each player gets of a solo player's SP
+/// with `sp_coop_bonus_percent = b` (one line: 49 characters fit).
+pub fn sp_summary(b: u8) -> String {
+    let b = b.min(100);
+    if b == 0 {
+        return "Skill points each: 50% of solo (as in vanilla)".into();
+    }
+    let pct = (50.0 * (1.0 + f64::from(b) / 100.0)).round() as i64;
+    format!("Skill points each: {pct}% of solo (vanilla 50%)")
+}
+
 /// The ini text with one value changed (the shipped default text when the file is missing).
 pub fn edited_ini(current: Option<&str>, def: &SettingDef, value: &str) -> String {
     crate::ini_edit::set(current.unwrap_or(DEFAULT_CONFIG_INI), &def.section, &def.key, value)
@@ -331,6 +342,19 @@ mod tests {
         assert_eq!(format_dollars(4917.0), "$4,917");
         assert_eq!(format_dollars(500.0), "$500");
         assert_eq!(format_dollars(1_234_567.0), "$1,234,567");
+    }
+
+    #[test]
+    fn sp_summary_line() {
+        assert_eq!(sp_summary(25), "Skill points each: 63% of solo (vanilla 50%)");
+        assert_eq!(sp_summary(50), "Skill points each: 75% of solo (vanilla 50%)");
+        assert_eq!(sp_summary(100), "Skill points each: 100% of solo (vanilla 50%)");
+        assert_eq!(sp_summary(0), "Skill points each: 50% of solo (as in vanilla)");
+        assert_eq!(sp_summary(250), sp_summary(100));
+        for b in 0..=100 {
+            assert!(sp_summary(b).len() <= 49, "b={b}");
+        }
+        assert_eq!(sp_summary(ModConfig::default().sp_coop_bonus_percent), sp_summary(25));
     }
 
     #[test]

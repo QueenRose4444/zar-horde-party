@@ -32,14 +32,14 @@ Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The
 - The row of buttons at the top lists every loaded mod: **MORE PLAYERS** and **CO-OP SAVES** first, then each file from `mods/` and `scripts/`. A file that failed to load is listed with the reason, in red.
 - **More Players** shows: max players, who can change builds (ownership), money mode, **Co-op bonus** (`+0%` to `+100%` in steps of 10), bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour).
 - Rows that do not apply to the chosen money mode are greyed out. For example, `When players join/leave` is greyed out in `PER PLAYER` mode.
-- A note under the rows shows what each player gets (for example *Each player gets 75% of a solo stage's money*). While you are in a stage it also shows a dollar estimate (for example *about $4,917 each this stage*).
+- A note under the rows shows what each player gets (for example *Each player gets 75% of a solo stage's money*). While you are in a stage it also shows a dollar estimate (for example *about $4,917 each this stage*). A second note shows the skill-point share (for example *Skill points each: 63% of solo (vanilla 50%)*, from `sp_coop_bonus_percent`).
 - `<` and `>` change a value. The change is written to `mods/configs/zar-more-players.ini` at once and applied:
   - outside co-op it is used by the next session you host;
   - while you host, it applies now and is sent to every guest;
   - as a guest the page shows the **host's** settings, read only (in co-op the host's settings count). **My colour** stays yours to change, and the others see the new colour at once. When another player already has your colour, a yellow line under the rows says which colour you show as instead.
 - The notes under the rows end above the `[Esc] back  [Tab] next tab` keys line, wherever the game puts that line for the window's size and the monitor's scaling (the game draws its UI about 1.3x bigger on a 150% monitor). When the notes would not fit, the least needed note (where the ini is saved) is left out first. A long file path in a note breaks between folders.
 - Only the changed line of the ini is rewritten: comments and other settings stay as they are.
-- Settings that are not on the page are still in the ini: each slot's default colour (`p1`..`p8`), the network timeouts, `debug_log`, `allow_unknown_build` and `away_reprice_credit`.
+- Settings that are not on the page are still in the ini: `sp_coop_bonus_percent`, each slot's default colour (`p1`..`p8`), the network timeouts, `debug_log`, `allow_unknown_build` and `away_reprice_credit`.
 
 **Live reload.** Editing the ini while the game runs also works (after about 1 second). In co-op the host sends the new settings to every guest.
 
@@ -59,6 +59,7 @@ p1 = 70 170 255                 # each slot's default colour (R G B), p1..p8
 [economy]
 money_mode = per_player         # or scaled, equal_split, fixed_per_player
 coop_bonus_percent = 50         # 0-100, used when money_mode = per_player (0 = 50%, 50 = 75%, 100 = 100%)
+sp_coop_bonus_percent = 25      # 0-100, skill points in every money mode (0 = vanilla half, 25 = 62.5%, 100 = 100%)
 extra_player_bonus = 0.50       # used when money_mode = scaled
 fixed_per_player_share = 0.50   # used when money_mode = fixed_per_player
 money_multiplier = 1.00         # final per-player share is always capped at 1.0 (100% of a solo grant)
@@ -95,6 +96,7 @@ How money works is explained in [How it works](how-it-works.md#money). The setti
 |---|---|
 | `money_mode` | `per_player` (default): every player gets a fixed share of the solo stage grant, `50% * (1 + coop_bonus_percent / 100)`. `scaled`: the team's total budget is `1.0 + extra_player_bonus * (N - 1)`, split evenly across N players. `equal_split`: strict `100% / N` each (50% each for 2 players, 33.3% for 3, 25% for 4). `fixed_per_player`: every player gets `fixed_per_player_share` of the stage budget. |
 | `coop_bonus_percent` | `50`. Used when `money_mode = per_player`. 0 to 100: `0` is 50% each (exactly the normal 2-player share), `50` is 75% each, `100` is 100% each. |
+| `sp_coop_bonus_percent` | `25`. The co-op bonus on skill points (SP), in every money mode. Each player gets `50% * (1 + sp_coop_bonus_percent / 100)` of a solo player's SP, rounded half up, and never less than in the normal 2-player game. `0` is exactly the normal 2-player split (half each: the host rounds up, guests round down), `25` is 62.5% each, `50` is 75% each, `100` is a solo player's SP each. For example, a stage worth 10 SP solo gives 6 each at `25` (5 each at `0`). The host's value counts. A guest with an older version of the mod keeps the normal half. Not on the MODS page as a row (the page is full): edit the ini. |
 | `extra_player_bonus` | `0.50`. Used when `money_mode = scaled`. `0.50` is +50% stage budget per extra player (2 players: 75% each, 150% total; 3: 66.7% each, 200% total; 4: 62.5% each, 250% total). `0.25` is +25% per extra player (2: 62.5% each, 125% total; 3: 50% each, 150% total; 4: 43.75% each, 175% total). `0.00` is the same as `equal_split` (100% total). |
 | `fixed_per_player_share` | `0.50`. Used when `money_mode = fixed_per_player` (`0.50` is half the stage budget, `1.00` is the full budget each). |
 | `money_multiplier` | `1.00`. Applied on top of co-op stage money (`1.25` is +25% more). The final per-player share is always capped at 1.0 (100% of a solo grant) so it stays under the game's per-frame planning money cap. |

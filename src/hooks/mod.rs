@@ -6,6 +6,7 @@ pub mod players_ui;
 pub mod players_view;
 pub mod save_hooks;
 pub mod settings_page;
+pub mod skill_points;
 pub mod steam_lobby;
 pub mod transport;
 pub mod ui;
@@ -76,6 +77,15 @@ pub unsafe fn install_all() -> Result<usize, String> {
     unsafe {
         minhook::MinHook::enable_all_hooks()
             .map_err(|e| format!("enable_all_hooks: {e:?}"))?;
+    }
+
+    // Phase C: the skill-point split (a jump inside a function, not a MinHook entry hook). Only
+    // once every hook is on, so a vanilla peer is always recognised before it can matter. Without
+    // it co-op still works, with vanilla's half each.
+    match unsafe { skill_points::install() } {
+        Ok(true) => total += 1,
+        Ok(false) => {}
+        Err(e) => crate::mod_log!("Skill-point split not patched ({e}); SP stay vanilla (half each)."),
     }
     Ok(total)
 }

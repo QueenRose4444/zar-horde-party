@@ -95,7 +95,7 @@ Yes. The game can continue the save. The details, and one money limit to know ab
 No. The most is 8.
 
 **What about skill points (SP)?**
-They work as in the normal 2-player game: each player gets half of what a solo player would. The co-op bonus only changes money.
+They have their own co-op bonus, `sp_coop_bonus_percent` (default 25): each player gets about 62.5% of what a solo player would (rounded), and never less than the normal 2-player half. Set it to 0 for the normal 2-player split (half each). See [Settings](docs/settings.md).
 
 **Does it work on the game's beta branch?**
 No. The beta is a different game build, so the mod switches itself off there and the game runs normally. Stay on the normal branch to play with the mod.

@@ -9,7 +9,7 @@ if not defined ZAR_NOPAUSE pause
 exit /b %ZAR_RC%
 #>
 
-# More Players installer for Zombies Aren't Real.
+# Horde Party installer for Zombies Aren't Real.
 #   install.bat              install or update the mod
 #   install.bat uninstall    remove it (your settings in mods\ are kept)
 # Set ZAR_GAME_DIR to the game folder to skip the search.
@@ -68,7 +68,7 @@ function Find-Game {
     Fail "$exeName is not in '$typed'."
 }
 
-Say "Zombies Aren't Real - More Players mod" 'Cyan'
+Say "Zombies Aren't Real - Horde Party mod" 'Cyan'
 $game = Find-Game
 Say "Game folder: $game"
 if ($env:ZAR_FIND_ONLY) { exit 0 }  # for testing the search only
@@ -94,16 +94,16 @@ if ($mode -eq 'uninstall') {
 
 $source = Join-Path $env:ZAR_DIR 'winhttp.dll'
 if (-not (Test-Path -LiteralPath $source)) { Fail "winhttp.dll is not next to install.bat. Unzip the whole download first, then run install.bat from that folder." }
-if (-not (Test-OurDll $source)) { Fail "The winhttp.dll next to install.bat is not the More Players mod." }
+if (-not (Test-OurDll $source)) { Fail "The winhttp.dll next to install.bat is not the Horde Party mod." }
 
 if (Test-Path -LiteralPath $target) {
     if (Test-OurDll $target) {
-        Say 'Updating the existing More Players mod.'
+        Say 'Updating the existing Horde Party mod.'
     } else {
         $bak = Join-Path $game 'winhttp.dll.before-more-players'
         Copy-Item -LiteralPath $target -Destination $bak -Force
         Say "Another mod's winhttp.dll was in the game folder. It was saved as winhttp.dll.before-more-players." 'Yellow'
-        Say "Tip: More Players can load other mods. Put their .dll in the game's mods\ folder (see the README)." 'Yellow'
+        Say "Tip: Horde Party can load other mods. Put their .dll in the game's mods\ folder (see the README)." 'Yellow'
     }
 }
 

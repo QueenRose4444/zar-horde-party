@@ -76,7 +76,9 @@ pub fn entry_rva(image: &[u8]) -> Option<u32> {
     rd32(opt + 16).filter(|&r| r != 0)
 }
 
-unsafe fn write_code(at: usize, bytes: &[u8]) -> bool {
+/// Write `bytes` over code at `at` (made writable for the write, then flushed). Also used by the
+/// skill-point split patch (`hooks::skill_points`).
+pub(crate) unsafe fn write_code(at: usize, bytes: &[u8]) -> bool {
     let mut old = 0u32;
     if unsafe { VirtualProtect(at as *const c_void, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
         return false;

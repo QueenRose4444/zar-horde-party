@@ -151,6 +151,9 @@ fn refresh_values(pg: &mut Page) {
                 pg.info.clear();
                 if show_money {
                     pg.info.push((more_players::money_summary(&cfg, solo_grant), ui::GREY));
+                    // A host without this mod (or an older one) gives vanilla SP.
+                    let sp = if state::vanilla_session() || modded == Some(false) { 0 } else { cfg.sp_coop_bonus_percent };
+                    pg.info.push((more_players::sp_summary(sp), ui::GREY));
                 }
                 // The host gave this player's pick to someone who joined first: say what it shows as.
                 let note = {
@@ -190,6 +193,7 @@ fn refresh_values(pg: &mut Page) {
                     && let Some(cfg) = &pg.last_cfg
                 {
                     pg.info.push((more_players::money_summary(cfg, solo_grant), ui::GREY));
+                    pg.info.push((more_players::sp_summary(cfg.sp_coop_bonus_percent), ui::GREY));
                 }
                 if in_session {
                     pg.info.push(("Hosting: changes apply now, for everyone.".into(), ui::GREY));

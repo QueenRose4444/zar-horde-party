@@ -143,6 +143,10 @@ pub struct ModConfig {
     /// Used when `money_mode = per_player` (D-23): 0..=100, default 50 (75% of a solo grant each).
     /// `0` = vanilla 2P (50% each), `100` = full solo grant each (100%).
     pub coop_bonus_percent: u8,
+    /// Co-op bonus on skill points (T-129, D-38): 0..=100, default 25. Each player's SP total is
+    /// `max(vanilla half, round(T * 0.5 * (1 + b / 100)))` of the solo total T, in every money
+    /// mode. `0` = exactly vanilla 2P (host rounds up, guests round down).
+    pub sp_coop_bonus_percent: u8,
     pub extra_player_bonus: f32,
     pub fixed_per_player_share: f32,
     pub money_multiplier: f32,
@@ -208,6 +212,7 @@ impl Default for ModConfig {
             max_players: 4,
             money_mode: MoneyMode::PerPlayer,
             coop_bonus_percent: 50,
+            sp_coop_bonus_percent: 25,
             extra_player_bonus: 0.50,
             fixed_per_player_share: 0.50,
             money_multiplier: 1.0,
@@ -277,6 +282,14 @@ money_mode = per_player
 #   50  = +50% co-op bonus (75% of a solo grant each)
 #   100 = full solo grant each (100% each)
 coop_bonus_percent = 50
+
+# Co-op bonus on skill points (SP), in every money mode (0 to 100, default 25). Each player gets
+# 50% * (1 + sp_coop_bonus_percent / 100) of a solo player's SP, rounded, never less than vanilla:
+#   0   = vanilla 2-player (half each: the host rounds up, guests round down)
+#   25  = 62.5% of a solo player's SP each
+#   100 = a solo player's SP each
+# The host's value counts; a guest with an older mod version keeps vanilla SP.
+sp_coop_bonus_percent = 25
 
 # Used when money_mode = scaled:
 #   0.50 (default) = +50% stage budget per extra player (2P: 75% each / 150% total; 3P: 66.7% each / 200% total; 4P: 62.5% each / 250% total)
@@ -586,6 +599,13 @@ impl ModConfig {
                         cfg.coop_bonus_percent = f.round().clamp(0.0, 100.0) as u8;
                     }
                 }
+                ("economy", "sp_coop_bonus_percent") => {
+                    if let Ok(f) = val.parse::<f32>()
+                        && f.is_finite()
+                    {
+                        cfg.sp_coop_bonus_percent = f.round().clamp(0.0, 100.0) as u8;
+                    }
+                }
                 ("economy", "extra_player_bonus") => {
                     if let Ok(f) = val.parse::<f32>() {
                         cfg.extra_player_bonus = f.clamp(0.0, 4.0);
@@ -874,6 +894,27 @@ mod tests {
         let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
         assert_eq!(shipped.money_mode, MoneyMode::PerPlayer);
         assert_eq!(shipped.coop_bonus_percent, 50);
+    }
+
+    #[test]
+    fn sp_coop_bonus_default_parse_and_clamp() {
+        // D-38: 25 by default, also for an ini written before the setting existed.
+        assert_eq!(ModConfig::default().sp_coop_bonus_percent, 25);
+        assert_eq!(ModConfig::parse("[economy]\ncoop_bonus_percent = 50\n").sp_coop_bonus_percent, 25);
+        let shipped = ModConfig::parse(DEFAULT_CONFIG_INI);
+        assert_eq!(shipped.sp_coop_bonus_percent, 25);
+        assert!(DEFAULT_CONFIG_INI.contains("\nsp_coop_bonus_percent = 25\n"));
+        // Its own key, independent of the money bonus.
+        let c = ModConfig::parse("[economy]\ncoop_bonus_percent = 100\nsp_coop_bonus_percent = 0\n");
+        assert_eq!((c.coop_bonus_percent, c.sp_coop_bonus_percent), (100, 0));
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = 50\n").sp_coop_bonus_percent, 50);
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = 37.6\n").sp_coop_bonus_percent, 38);
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = 250\n").sp_coop_bonus_percent, 100);
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = -10\n").sp_coop_bonus_percent, 0);
+        // Junk keeps the default; the key outside [economy] is not it.
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = lots\n").sp_coop_bonus_percent, 25);
+        assert_eq!(ModConfig::parse("[economy]\nsp_coop_bonus_percent = nan\n").sp_coop_bonus_percent, 25);
+        assert_eq!(ModConfig::parse("[coop]\nsp_coop_bonus_percent = 80\n").sp_coop_bonus_percent, 25);
     }
 
     #[test]

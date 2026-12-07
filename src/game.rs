@@ -242,6 +242,16 @@ pub mod rva {
     /// measures again (0x14029de60) and does `LOCAL_MONEY -= after - before` (0x14029de79), then
     /// removes the unit `sub_140285740` found on the plot, if any (no refund). T-82 (v0.1.6).
     pub const FN_PLOT_PICK: usize = 0x29dac0;
+    /// `sub_14016ac00(ctx) -> i64`: this player's skill point total (35 callers). 99999 in infinite
+    /// mode (returns before the split); else T = the earlier stages' SP + this stage's + extras
+    /// (`0x723918`), then vanilla 2P halves it (`SP_SPLIT`). T-129 (v0.1.10).
+    pub const FN_SP_TOTAL: usize = 0x16ac00;
+    /// The co-op split at the end of `FN_SP_TOTAL`, RAX = T, RSP 16-aligned. 36 bytes,
+    /// `hooks::skill_points::SP_SPLIT_BYTES`: `cmp [COOP_PHASE],2; jnz SP_SPLIT_END;
+    /// cmp [COOP_SIDE],1; adc rax,0; rax = rax / 2` (host ceil, guest floor). Patched with a jump.
+    pub const SP_SPLIT: usize = 0x16acbc; // FN_SP_TOTAL + 0xbc
+    /// The epilogue right after the split (`add rsp,0x28 ... ret`); the SP stub returns here.
+    pub const SP_SPLIT_END: usize = 0x16ace0; // FN_SP_TOTAL + 0xe0
 
     // Return addresses inside callers of swap_partner_stock & apply_battle_cmd
     pub const RET_BATTLE_START_SWAP_IN: usize = 0x36e7ef;

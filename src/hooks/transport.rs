@@ -1219,11 +1219,12 @@ unsafe fn process_incoming_packet(
             mod_msg::ASSIGN_SLOT => {
                 if let Some(msg) = AssignSlotMsg::decode(&payload) {
                     mod_log!(
-                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, rescale={:?}, carry={:?}, absent_builds={:?}, absent_money={:?}",
+                        "Guest received AssignSlot: my_id={}, max_players={}, money_mode={:?}, coop_bonus={}%, sp_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, rescale={:?}, carry={:?}, absent_builds={:?}, absent_money={:?}",
                         msg.your_player_id,
                         msg.max_players,
                         msg.money_mode,
                         msg.coop_bonus_percent,
+                        msg.sp_coop_bonus_percent,
                         msg.extra_player_bonus,
                         msg.money_multiplier,
                         msg.ownership_mode,
@@ -1237,6 +1238,7 @@ unsafe fn process_incoming_packet(
                     st.session_config.max_players = (msg.max_players as usize).clamp(2, MAX_SUPPORTED_PLAYERS);
                     st.session_config.money_mode = msg.money_mode;
                     st.session_config.coop_bonus_percent = msg.coop_bonus_percent.min(100);
+                    st.session_config.sp_coop_bonus_percent = msg.sp_coop_bonus_percent.min(100);
                     st.session_config.extra_player_bonus = msg.extra_player_bonus;
                     st.session_config.fixed_per_player_share = msg.fixed_per_player_share;
                     st.session_config.money_multiplier = msg.money_multiplier;
@@ -1482,10 +1484,11 @@ unsafe fn poll_config_hot_reload(is_host: bool) {
     };
     if let Some((cfg, max_changed)) = reloaded_cfg {
         mod_log!(
-            "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
+            "Hot-reloaded zar-more-players.ini: max_players={}, money_mode={:?}, coop_bonus={}%, sp_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
             cfg.max_players,
             cfg.money_mode,
             cfg.coop_bonus_percent,
+            cfg.sp_coop_bonus_percent,
             cfg.extra_player_bonus,
             cfg.money_multiplier,
             cfg.ownership_mode,
@@ -1543,10 +1546,11 @@ pub unsafe fn reload_config_now() {
         cfg
     };
     mod_log!(
-        "Applied the ini (not in a session): max_players={}, money_mode={:?}, coop_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
+        "Applied the ini (not in a session): max_players={}, money_mode={:?}, coop_bonus={}%, sp_bonus={}%, extra_bonus={:.2}, mult={:.2}, ownership={:?}, absent_builds={:?}, absent_money={:?}",
         cfg.max_players,
         cfg.money_mode,
         cfg.coop_bonus_percent,
+        cfg.sp_coop_bonus_percent,
         cfg.extra_player_bonus,
         cfg.money_multiplier,
         cfg.ownership_mode,

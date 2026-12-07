@@ -1,6 +1,6 @@
 # Mod loader
 
-This page is for people who want to use other mods beside More Players, and for modders who want their mod to show settings on the MODS page.
+This page is for people who want to use other mods beside Horde Party, and for modders who want their mod to show settings on the MODS page.
 
 [Back to the README](../README.md)
 
@@ -16,7 +16,7 @@ each folder in name order (subfolders are not searched).
 For each file it calls `InitializeASI()` if the file exports it (the Ultimate ASI Loader convention; not for a file that another loader already loaded into the game). Then it calls `zar_mod_info()` if the file exports it (see [Putting a mod's settings on the Mods page](#putting-a-mods-settings-on-the-mods-page)).
 
 - Every load and every failure is written to `mods/logs/mod-loader.log`.
-- A file that fails to load (missing dependency, not a 64-bit DLL, ...) is skipped and shown as failed on the MODS page. The game and More Players carry on.
+- A file that fails to load (missing dependency, not a 64-bit DLL, ...) is skipped and shown as failed on the MODS page. The game and Horde Party carry on.
 - The loader runs on every game build: each mod checks the build itself.
 - To switch a mod off, move it out of the folder or rename it (for example to `name.dll.off`).
 

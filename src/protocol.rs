@@ -478,6 +478,10 @@ pub struct AssignSlotMsg {
     pub coop_bonus_percent: u8,
     /// Byte 25 (added in proto v3, D-24): `absent_money` (`0 = wait`, `1 = share_with_team`).
     pub absent_money: AbsentMoneyMode,
+    /// Byte 26 (added in v0.1.10, T-129; no proto bump): `sp_coop_bonus_percent` (0..=100). A host
+    /// that omits it (older mod) gives every player vanilla SP, so a missing byte reads as `0`. An
+    /// older guest ignores the byte (it reads up to byte 25) and keeps vanilla SP.
+    pub sp_coop_bonus_percent: u8,
 }
 
 impl AssignSlotMsg {
@@ -499,11 +503,12 @@ impl AssignSlotMsg {
             start_save_solo: cfg.start_save_solo,
             coop_bonus_percent: cfg.coop_bonus_percent.min(100),
             absent_money: cfg.absent_money,
+            sp_coop_bonus_percent: cfg.sp_coop_bonus_percent.min(100),
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(26);
+        let mut out = Vec::with_capacity(27);
         out.push(mod_msg::ASSIGN_SLOT);
         out.push(self.proto_version);
         out.push(self.your_player_id);
@@ -548,6 +553,7 @@ impl AssignSlotMsg {
             AbsentMoneyMode::Wait => 0,
             AbsentMoneyMode::ShareWithTeam => 1,
         });
+        out.push(self.sp_coop_bonus_percent.min(100));
         out
     }
 
@@ -600,6 +606,7 @@ impl AssignSlotMsg {
             Some(1) => AbsentMoneyMode::ShareWithTeam,
             _ => AbsentMoneyMode::Wait,
         };
+        let sp_coop_bonus_percent = data.get(26).copied().unwrap_or(0).min(100);
         Some(Self {
             proto_version: data[1],
             your_player_id: data[2],
@@ -617,6 +624,7 @@ impl AssignSlotMsg {
             start_save_solo,
             coop_bonus_percent,
             absent_money,
+            sp_coop_bonus_percent,
         })
     }
 }
@@ -995,7 +1003,7 @@ mod tests {
         cfg.absent_money = AbsentMoneyMode::ShareWithTeam;
         cfg.start_save_solo = StartSaveSolo::Fair;
         let enc = AssignSlotMsg::from_config(2, &cfg).encode();
-        assert_eq!(enc.len(), 26);
+        assert_eq!(enc.len(), 27);
         let d = AssignSlotMsg::decode(&enc).unwrap();
         assert_eq!(d.money_mode, MoneyMode::PerPlayer);
         assert_eq!(d.coop_bonus_percent, 80);
@@ -1022,6 +1030,47 @@ mod tests {
                 StartSaveSolo::Vanilla2p,
             )
         );
+    }
+
+    #[test]
+    fn assign_slot_carries_the_sp_bonus_and_stays_compatible() {
+        let mut cfg = ModConfig::default();
+        cfg.sp_coop_bonus_percent = 50;
+        let enc = AssignSlotMsg::from_config(3, &cfg).encode();
+        assert_eq!(enc.len(), 27);
+        assert_eq!(enc[26], 50);
+        let d = AssignSlotMsg::decode(&enc).unwrap();
+        assert_eq!(d.sp_coop_bonus_percent, 50);
+        assert_eq!(d, AssignSlotMsg::from_config(3, &cfg));
+        for b in [0u8, 1, 25, 99, 100] {
+            cfg.sp_coop_bonus_percent = b;
+            let d = AssignSlotMsg::decode(&AssignSlotMsg::from_config(1, &cfg).encode()).unwrap();
+            assert_eq!(d.sp_coop_bonus_percent, b);
+        }
+        // Out of range on the wire clamps.
+        let mut bad = enc.clone();
+        bad[26] = 200;
+        assert_eq!(AssignSlotMsg::decode(&bad).unwrap().sp_coop_bonus_percent, 100);
+        // No protocol bump: older mods still talk to this one.
+        assert_eq!(MOD_PROTO_VERSION, 3);
+        // An older host's 26-byte message: every other field as sent, SP vanilla (0).
+        let old_host = AssignSlotMsg::decode(&enc[..26]).unwrap();
+        assert_eq!(old_host.sp_coop_bonus_percent, 0);
+        assert_eq!(AssignSlotMsg { sp_coop_bonus_percent: 50, ..old_host }, d_with(&cfg, 3, 50));
+        // An older guest reads bytes 0..=25 only: they are laid out exactly as before.
+        let mut cfg25 = ModConfig::default();
+        cfg25.sp_coop_bonus_percent = 25;
+        let new = AssignSlotMsg::from_config(2, &cfg25).encode();
+        cfg25.sp_coop_bonus_percent = 0;
+        let mut without = AssignSlotMsg::from_config(2, &cfg25).encode();
+        without.truncate(26);
+        assert_eq!(&new[..26], &without[..]);
+    }
+
+    fn d_with(cfg: &ModConfig, pid: u8, sp: u8) -> AssignSlotMsg {
+        let mut c = cfg.clone();
+        c.sp_coop_bonus_percent = sp;
+        AssignSlotMsg::from_config(pid, &c)
     }
 
     #[test]
