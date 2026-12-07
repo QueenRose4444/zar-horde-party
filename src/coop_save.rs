@@ -369,11 +369,35 @@ pub struct SaveSession {
     pub holder: BTreeMap<u8, u8>,
     pub parked: BTreeMap<u8, Parked>,
     /// Per session player: the carried savings its WHERE must say (None = vanilla's value).
+    /// Never negative: see [`SaveSession::settle_negative_where_carry`].
     pub where_carry: [Option<f32>; MAX_SUPPORTED_PLAYERS],
+    /// Per session player: the negative part of its restored money that WHERE cannot carry, still
+    /// owed (<= 0). Charged once through `CASH_ADJUST` when the guest has reported this stage's
+    /// cash ([`carry_debt_due`]); folded back into the slot's carry if the guest leaves first.
+    pub carry_debt: [f64; MAX_SUPPORTED_PLAYERS],
     /// The resume kind of the save this session was loaded from (None = not loaded from one).
     pub loaded_kind: Option<ResumeKind>,
     /// The host was told about a failed money check already.
     pub fail_told: bool,
+}
+
+/// The carried savings a guest's game keeps from a WHERE: vanilla's guest WHERE handler stores
+/// `c` only when `0 < c < limit` and stores 0 otherwise (`v122 = -(v121 < dat_14066ff94) & v121 &
+/// -(0.0 < v121)`, kuna C line 559375, then `0x734690 -> CARRY_SAVINGS`). So a negative carry sent
+/// through WHERE is silently dropped: this is how the live test's `carry = -250` gave P3 the grant
+/// alone (4549.50) and created 250. Returns `(what WHERE may say, what it cannot carry)`.
+pub fn split_where_carry(c: f64) -> (f64, f64) {
+    if c < 0.0 { (0.0, c) } else { (c, 0.0) }
+}
+
+/// Host: the `CASH_ADJUST` that pays a guest's pending carry debt now, if it is due: the guest
+/// has reported its cash for the current stage (so its own stage cash, with the WHERE carry, is
+/// set up and a delta lands on top of it) and is not waiting on a held save-slot join.
+pub fn carry_debt_due(debt: f64, report_stage: Option<u32>, cur_stage: i64, pending_join: bool) -> Option<f32> {
+    if debt.abs() <= 0.005 || pending_join || cur_stage < 0 {
+        return None;
+    }
+    (report_stage == Some(cur_stage as u32)).then_some(debt as f32)
 }
 
 impl SaveSession {
@@ -397,9 +421,32 @@ impl SaveSession {
             holder,
             parked: BTreeMap::new(),
             where_carry: [None; MAX_SUPPORTED_PLAYERS],
+            carry_debt: [0.0; MAX_SUPPORTED_PLAYERS],
             loaded_kind: None,
             fail_told: false,
         }
+    }
+
+    /// Move every negative `where_carry` into `carry_debt` and make WHERE say 0 instead, since a
+    /// guest's game drops a negative WHERE carry ([`split_where_carry`]). Returns the
+    /// `(session player, amount)` moved, for the log. Call after any change to `where_carry`.
+    pub fn settle_negative_where_carry(&mut self) -> Vec<(u8, f64)> {
+        let mut moved = Vec::new();
+        for i in 0..MAX_SUPPORTED_PLAYERS {
+            let Some(c) = self.where_carry[i] else { continue };
+            let (keep, owed) = split_where_carry(f64::from(c));
+            if owed != 0.0 {
+                self.where_carry[i] = Some(keep as f32);
+                self.carry_debt[i] += owed;
+                moved.push((i as u8, owed));
+            }
+        }
+        moved
+    }
+
+    /// Take (and clear) the carry debt still owed by session player `pid`.
+    pub fn take_carry_debt(&mut self, pid: u8) -> f64 {
+        std::mem::take(&mut self.carry_debt[pid as usize % MAX_SUPPORTED_PLAYERS])
     }
 
     /// The save slot session player `pid` holds.
@@ -438,11 +485,14 @@ impl SaveSession {
         Some(slot)
     }
 
-    /// A player left: their slot is parked with this money; returns the slot.
+    /// A player left: their slot is parked with this money; returns the slot. A carry debt the
+    /// player still owed (never charged through `CASH_ADJUST`) is added to the parked carry, so
+    /// the team total is kept.
     pub fn park(&mut self, pid: u8, cash: f64, carry: f64, money_n: u32, granted: bool) -> Option<u8> {
         if pid == HOST_SLOT {
             return None;
         }
+        let carry = carry + self.take_carry_debt(pid);
         // F18: drop every assignment entry (and WHERE override) for this leaving pid first, even
         // if they had no book slot (no ID or full book) or appeared more than once.
         self.where_carry[pid as usize % MAX_SUPPORTED_PLAYERS] = None;
@@ -977,7 +1027,7 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         ));
     }
     let loaded_kind = (source != Source::New).then_some(after.resume_kind);
-    let session = SaveSession {
+    let mut session = SaveSession {
         source,
         book: after,
         assignment,
@@ -985,9 +1035,14 @@ pub fn plan_load(input: LoadInput<'_>) -> LoadPlan {
         holder,
         parked,
         where_carry,
+        carry_debt: [0.0; MAX_SUPPORTED_PLAYERS],
         loaded_kind,
         fail_told: false,
     };
+    // A negative carry (a debt) cannot travel in WHERE: it is charged by CASH_ADJUST instead.
+    for (pid, owed) in session.settle_negative_where_carry() {
+        log.push(format!("RESTORE session={pid}: carry {owed:.2} is a debt WHERE cannot carry; WHERE says 0, charged by CASH_ADJUST once its stage cash is reported."));
+    }
     LoadPlan { session, restore, refund_share, log, failed, invalid_absent, takeovers, saved_lines }
 }
 
@@ -1917,9 +1972,9 @@ mod tests {
         assert_eq!(r_ok[&3], GuestRestore { gmoney: None, where_carry: 4852.13 });
         assert!(!plan_ok.saved_lines.iter().any(|(k, _)| *k == GROUP));
 
-        // 1) carry = -250.0, 2) carry = nan, 3) cash = carry = 1e308 on slot 2:
+        // 1) carry = nan, 2) cash = carry = 1e308 on slot 2 (carry = -250.0 is valid money now:
+        //    `t88_negative_restored_carry_is_charged_not_dropped`):
         for (label, replacement) in [
-            ("negative carry", "cash = 0.0\ncarry = -250.0\n"),
             ("nan carry", "cash = 0.0\ncarry = nan\n"),
             ("huge 1e308", "cash = 1e308\ncarry = 1e308\n"),
         ] {
@@ -1970,7 +2025,7 @@ mod tests {
         // 5) When the invalid slot's player (P3) is absent, slot 2's builds still move to GROUP,
         //    host gets an absent-invalid notice label, and slot 2 is never parked with corrupt cash.
         let mut absent_bad = base_book.clone();
-        absent_bad.slots[2].carry = -250.0;
+        absent_bad.slots[2].carry = f64::NAN;
         let plan_abs = plan_load(
             input(&p, Some(absent_bad), vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P4, "ZAR-P4")], AbsentMoneyMode::Wait),
         );
@@ -1978,6 +2033,17 @@ mod tests {
         assert_eq!(plan_abs.invalid_absent, vec!["P3".to_string()]);
         assert!(plan_abs.session.parked.is_empty());
         assert!(plan_abs.saved_lines.iter().any(|(k, ls)| *k == GROUP && ls.len() == 1));
+
+        // 5b) An absent slot with a small negative carry is parked as is (its debt waits for it).
+        let mut absent_neg = base_book.clone();
+        absent_neg.slots[2].carry = -250.0;
+        let plan_neg = plan_load(
+            input(&p, Some(absent_neg), vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P4, "ZAR-P4")], AbsentMoneyMode::Wait),
+        );
+        assert!(plan_neg.failed.is_empty());
+        assert!(plan_neg.invalid_absent.is_empty());
+        assert_eq!(plan_neg.session.parked[&2].carry, -250.0);
+        assert!(!plan_neg.saved_lines.iter().any(|(k, _)| *k == GROUP));
 
         // 6) Even if slot 0 (host) itself is corrupt, the host keeps slot 0, is never parked, and
         //    valid guests still load normally.
@@ -1991,5 +2057,167 @@ mod tests {
         assert_eq!(rh[&1].where_carry, 5637.30);
         assert_eq!(rh[&2].where_carry, 5625.30);
         assert_eq!(rh[&3].where_carry, 4852.13);
+    }
+
+    /// The stage-start 4P book of live test 3b (v0.1.6): P3 (slot 2) holds `carry` on its own.
+    fn live_3b_start(p3_carry: f64) -> (ProgressText, CoopBook) {
+        let p = ProgressText {
+            resume_stage: Some(3),
+            resume_money: 5399.90,
+            board_money: 0.0,
+            resume_board: false,
+            board_and_carry: vec![],
+            coop: Some(CoopBlock { played: 1, carry: 16114.73, gmoney: 0.0, host_cash: 0.0, lines: vec![] }),
+        };
+        let mut book = CoopBook {
+            campaign_key: "Miami__FL".into(),
+            stage: 3,
+            resume_kind: ResumeKind::Start,
+            fingerprint: progress_fingerprint(&p),
+            money_players: 4,
+            slots: vec![
+                rec(0, STEAM_HOST, 0.0, 5399.90, &[]),
+                rec(1, STEAM_P2, 0.0, 5637.30, &["p garrison = 14019.649 9889.729 1"]),
+                rec(2, STEAM_P3, 0.0, p3_carry, &["p garrison = 13598.103 9890.472 1"]),
+                rec(3, STEAM_P4, 0.0, 4852.13, &["p garrison = 13707.162 9996.553 1"]),
+            ],
+            group_lines: vec![],
+            invalid_slots: vec![],
+        };
+        for s in &mut book.slots {
+            s.granted = false;
+        }
+        (p, book)
+    }
+
+    /// What a guest's game ends up with on a stage-start continue: its own stage grant, plus the
+    /// carry its WHERE says as vanilla's WHERE handler keeps it (`0 < c` or 0), plus the
+    /// `CASH_ADJUST` the host sends for its carry debt once it has reported this stage's cash.
+    fn guest_cash_after_start_continue(s: &SaveSession, pid: u8, grant: f64) -> f64 {
+        let w = s.where_carry[pid as usize].map_or(0.0, f64::from);
+        let kept = if w > 0.0 { w } else { 0.0 };
+        let adjust = carry_debt_due(s.carry_debt[pid as usize], Some(3), 3, false).map_or(0.0, f64::from);
+        grant + kept + adjust
+    }
+
+    #[test]
+    fn t88_negative_restored_carry_is_charged_not_dropped() {
+        // Live test 3b: slot 2 `carry = -250.0` gave P3 4549.50 (the grant alone): WHERE carried
+        // -250, vanilla's guest kept 0 (`0 < c` check), and 250 was created. Now the -250 is a debt
+        // charged by CASH_ADJUST and the team total is exact.
+        const GRANT: f64 = 4549.50;
+        let (p, book) = live_3b_start(-250.0);
+        let parsed = coop_book::from_ini(&coop_book::to_ini(&book)).expect("a -250 carry loads");
+        assert!(parsed.invalid_slots.is_empty());
+        let joiners = vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P3, "ZAR-P3"), j(3, STEAM_P4, "ZAR-P4")];
+        let plan = plan_load(input(&p, Some(parsed), joiners, AbsentMoneyMode::Wait));
+        assert!(plan.failed.is_empty(), "{:?}", plan.log);
+        assert!(!plan.log.iter().any(|l| l.contains("INVARIANT FAIL")), "{:?}", plan.log);
+        assert_eq!(plan.session.slot_of(2), Some(2), "P3 keeps its own slot");
+        let r: BTreeMap<u8, GuestRestore> = plan.restore.iter().cloned().collect();
+        assert_eq!(r[&2], GuestRestore { gmoney: None, where_carry: -250.0 });
+        // WHERE says 0 for P3 (never a negative value the guest would drop); the -250 waits as a debt.
+        assert_eq!(plan.session.where_carry[2], Some(0.0));
+        assert_eq!(plan.session.carry_debt[2], -250.0);
+        assert_eq!(plan.session.where_carry[1], Some(5637.30));
+        assert_eq!(plan.session.carry_debt[1], 0.0);
+        assert!(plan.log.iter().any(|l| l.contains("session=2") && l.contains("-250.00") && l.contains("CASH_ADJUST")));
+        // The debt is charged only once the guest has reported this stage's cash, not while its
+        // join is held, and not for a report from another stage.
+        assert_eq!(carry_debt_due(-250.0, None, 3, false), None);
+        assert_eq!(carry_debt_due(-250.0, Some(2), 3, false), None);
+        assert_eq!(carry_debt_due(-250.0, Some(3), 3, true), None);
+        assert_eq!(carry_debt_due(-250.0, Some(3), 3, false), Some(-250.0));
+        assert_eq!(carry_debt_due(0.0, Some(3), 3, false), None);
+        // P3: 4549.50 - 250 = 4299.50; every guest gets grant + its own carry, so the guests'
+        // total is 3 grants + the record's guest carry, to the cent.
+        let p3 = guest_cash_after_start_continue(&plan.session, 2, GRANT);
+        assert!((p3 - 4299.50).abs() < 1e-3, "P3 got {p3}");
+        let guests: f64 = (1..=3).map(|pid| guest_cash_after_start_continue(&plan.session, pid, GRANT)).sum();
+        let record_guest_carry: f64 = book.slots.iter().filter(|s| s.slot != HOST_SLOT).map(|s| s.carry).sum();
+        assert!((guests - (3.0 * GRANT + record_guest_carry)).abs() < 1e-2, "guests {guests} vs {}", 3.0 * GRANT + record_guest_carry);
+        // Before this fix the guest kept the grant alone: 250 created.
+        assert!((GRANT + 0.0 - p3 - 250.0).abs() < 1e-3);
+        // If P3 leaves before the debt is charged, the debt goes back into its parked carry.
+        let mut s = plan.session.clone();
+        assert_eq!(s.park(2, 0.0, 0.0, 4, false), Some(2));
+        assert_eq!(s.parked[&2].carry, -250.0);
+        assert_eq!(s.carry_debt[2], 0.0);
+        assert_eq!(s.where_carry[2], None);
+    }
+
+    #[test]
+    fn negative_parked_balance_round_trips_through_save_and_reload() {
+        // An away P4 with 0 carry is charged 34.20 by a reprice (`adjust_parked_money`, ungranted:
+        // carry), the host saves, then continues with P4 away and later back.
+        let (p, mut book) = live_3b_start(5625.30);
+        book.slots[3].carry = 0.0;
+        let joiners_3p = || vec![j(0, STEAM_HOST, "ZAR-P1"), j(1, STEAM_P2, "ZAR-P2"), j(2, STEAM_P3, "ZAR-P3")];
+        let first = plan_load(input(&p, Some(book.clone()), joiners_3p(), AbsentMoneyMode::Wait));
+        let mut s = first.session;
+        assert_eq!(s.adjust_parked_money(3, -34.2), Some((0.0, -34.2, false)));
+        // The save writes the parked slot as is (save_hooks `record_snapshot`).
+        let saved = build_save_book(
+            "Miami__FL",
+            3,
+            ResumeKind::Start,
+            4,
+            s.book
+                .slots
+                .iter()
+                .map(|r| {
+                    let pk = s.parked.get(&r.slot);
+                    LiveSlot {
+                        slot: r.slot,
+                        ids: r.ids.clone(),
+                        name: r.name.clone(),
+                        color: r.color,
+                        cash: pk.map_or(r.cash, |p| p.cash),
+                        carry: pk.map_or(r.carry, |p| p.carry),
+                        granted: false,
+                        lines: r.lines.clone(),
+                    }
+                })
+                .collect(),
+            vec![],
+            7,
+        );
+        let mut saved = saved;
+        saved.fingerprint = progress_fingerprint(&p);
+        let text = coop_book::to_ini(&saved);
+        assert!(text.contains("carry = -34.2\n"), "{text}");
+        let reloaded = coop_book::from_ini(&text).expect("a negative parked balance reloads");
+        assert!(reloaded.invalid_slots.is_empty(), "{:?}", reloaded.invalid_slots);
+        assert_eq!(reloaded.slot(3).unwrap().carry, -34.2);
+        assert_eq!(reloaded.slot(3).unwrap().lines.len(), 1, "P4 keeps its builds");
+        // Continue with P4 away: no INVARIANT FAIL, the slot is parked with its debt.
+        let again = plan_load(input(&p, Some(reloaded.clone()), joiners_3p(), AbsentMoneyMode::Wait));
+        assert!(again.failed.is_empty() && again.invalid_absent.is_empty(), "{:?}", again.log);
+        assert!(!again.log.iter().any(|l| l.contains("INVARIANT FAIL")));
+        assert_eq!(again.session.parked[&3].carry, -34.2);
+        assert!(!again.saved_lines.iter().any(|(k, _)| *k == GROUP));
+        // P4 back at the continue: keeps slot 3; WHERE says 0 and the -34.20 is charged.
+        let mut joiners_4p = joiners_3p();
+        joiners_4p.push(j(3, STEAM_P4, "ZAR-P4"));
+        let back = plan_load(input(&p, Some(reloaded), joiners_4p, AbsentMoneyMode::Wait));
+        assert!(back.failed.is_empty(), "{:?}", back.log);
+        assert_eq!(back.session.slot_of(3), Some(3));
+        assert_eq!(back.session.where_carry[3], Some(0.0));
+        assert!((back.session.carry_debt[3] + 34.2).abs() < 1e-4);
+        // P4 back later in the session instead (a join): the parked restore carries -34.20 and
+        // the session turns it into a debt the same way.
+        let terms = |_n: u32| 0.0;
+        let r = parked_restore(&again.session.parked[&3], 4, 4, false, &terms);
+        assert_eq!(r, GuestRestore { gmoney: None, where_carry: -34.2 });
+        let d = plan_join_delivery(r, false, 0.0);
+        let mut s2 = again.session.clone();
+        s2.where_carry[3] = d.where_carry;
+        assert_eq!(s2.settle_negative_where_carry(), vec![(3, f64::from(-34.2f32))]);
+        assert_eq!(s2.where_carry[3], Some(0.0));
+        // A held-over (deferred) join already pays it through CASH_ADJUST, negative included.
+        assert_eq!(plan_join_delivery(r, true, 0.0).cash_adjust, Some(-34.2));
+        // `split_where_carry` keeps positive values whole.
+        assert_eq!(split_where_carry(5637.30), (5637.30, 0.0));
+        assert_eq!(split_where_carry(-0.01), (0.0, -0.01));
     }
 }

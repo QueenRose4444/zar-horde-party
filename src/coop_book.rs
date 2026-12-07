@@ -37,8 +37,13 @@ const CASH_REL_TOL: f64 = 1e-6;
 ///   prevents 8-slot `f64` sums (<= 8e7) from overflowing or losing precision in the invariant.
 pub const MAX_SLOT_MONEY: f64 = 1e7;
 
-/// Validate one slot's `cash` and `carry` values (T-88): both must be finite, `>= 0.0`, and
-/// `<= MAX_SLOT_MONEY`, and their sum must stay finite and `<= MAX_SLOT_MONEY`.
+/// Validate one slot's `cash` and `carry` values (T-88): both must be finite and within
+/// `MAX_SLOT_MONEY` in magnitude, and so must their sum.
+///
+/// A balance may legitimately be slightly negative: an away player's parked money is charged by a
+/// reprice (`SaveSession::adjust_parked_money`, `plan_host` reprice paths) or moved by a rescale
+/// with no lower limit, and the save writes that value as is. Rejecting it at load would throw the
+/// whole slot away, so negative values down to `-MAX_SLOT_MONEY` load normally (v0.1.6 part 3).
 pub fn validate_slot_money(cash: f64, carry: f64) -> Result<(), String> {
     if !cash.is_finite() {
         return Err(format!("non-finite float for 'cash': {cash}"));
@@ -46,21 +51,15 @@ pub fn validate_slot_money(cash: f64, carry: f64) -> Result<(), String> {
     if !carry.is_finite() {
         return Err(format!("non-finite float for 'carry': {carry}"));
     }
-    if cash < 0.0 {
-        return Err(format!("negative 'cash': {cash}"));
+    if cash.abs() > MAX_SLOT_MONEY {
+        return Err(format!("'cash' {cash} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
-    if carry < 0.0 {
-        return Err(format!("negative 'carry': {carry}"));
-    }
-    if cash > MAX_SLOT_MONEY {
-        return Err(format!("'cash' {cash} exceeds maximum {MAX_SLOT_MONEY}"));
-    }
-    if carry > MAX_SLOT_MONEY {
-        return Err(format!("'carry' {carry} exceeds maximum {MAX_SLOT_MONEY}"));
+    if carry.abs() > MAX_SLOT_MONEY {
+        return Err(format!("'carry' {carry} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
     let total = cash + carry;
-    if !total.is_finite() || total > MAX_SLOT_MONEY {
-        return Err(format!("'cash' + 'carry' ({total}) exceeds maximum {MAX_SLOT_MONEY}"));
+    if !total.is_finite() || total.abs() > MAX_SLOT_MONEY {
+        return Err(format!("'cash' + 'carry' ({total}) exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
     Ok(())
 }
@@ -1216,7 +1215,7 @@ pub fn check_invariant_with_refunds(
         ));
     }
 
-    // Per-slot money validation (T-88): reject non-finite, negative, or oversized slot values
+    // Per-slot money validation (T-88): reject non-finite or oversized (|x| > 1e7) slot values
     // before any summation so one corrupt slot can never overflow or mask another slot's math.
     for s in &before.slots {
         if let Err(e) = validate_slot_money(s.cash, s.carry) {
@@ -2485,19 +2484,18 @@ mod tests {
         let slot2_lines = book.slot(2).unwrap().lines.clone();
         assert_eq!(slot2_lines.len(), 2);
 
-        // 1) Negative carry on slot 2 (`carry = -250.0`).
+        // 1) Negative carry on slot 2 (`carry = -250.0`): a legitimate small debt (an away player
+        //    charged by a reprice) loads as is, with slot 2 and its builds kept (v0.1.6 part 3).
         let neg_ini = valid_ini.replacen("carry = 4394.55\n", "carry = -250.0\n", 1);
-        let parsed_neg = from_ini(&neg_ini).expect("only slot 2 should be invalid");
-        assert!(parsed_neg.slot(2).is_none());
-        assert_eq!(parsed_neg.slots.len(), 3);
+        let parsed_neg = from_ini(&neg_ini).expect("a negative carry must load");
+        assert!(parsed_neg.invalid_slots.is_empty());
+        assert!(parsed_neg.group_lines.is_empty());
+        assert_eq!(parsed_neg.slots.len(), 4);
+        assert_eq!(parsed_neg.slot(2).unwrap().carry, -250.0);
+        assert_eq!(parsed_neg.slot(2).unwrap().lines, slot2_lines);
         assert_eq!(parsed_neg.slot(0), book.slot(0));
         assert_eq!(parsed_neg.slot(1), book.slot(1));
         assert_eq!(parsed_neg.slot(3), book.slot(3));
-        assert_eq!(parsed_neg.group_lines, slot2_lines);
-        assert_eq!(parsed_neg.invalid_slots.len(), 1);
-        assert_eq!(parsed_neg.invalid_slots[0].slot, 2);
-        assert_eq!(parsed_neg.invalid_slots[0].ids, vec![STEAM_P3]);
-        assert!(parsed_neg.invalid_slots[0].reason.contains("negative"));
 
         // 2) NaN carry on slot 2 (`carry = nan`): whole book must NOT fail.
         let nan_ini = valid_ini.replacen("carry = 4394.55\n", "carry = nan\n", 1);
@@ -2527,7 +2525,10 @@ mod tests {
 
         // 4) Additional boundary / malformed slot money values isolate to slot 2.
         for bad_pair in [
-            ("cash = -0.01\ncarry = 0.0\n", "negative"),
+            ("cash = -10000001.0\ncarry = 0.0\n", "exceeds maximum"),
+            ("cash = 0.0\ncarry = -1e308\n", "exceeds maximum"),
+            ("cash = -6000000.0\ncarry = -6000000.0\n", "exceeds maximum"),
+            ("cash = -inf\ncarry = 0.0\n", "non-finite"),
             ("cash = inf\ncarry = 0.0\n", "non-finite"),
             ("cash = 10000001.0\ncarry = 0.0\n", "exceeds maximum"),
             ("cash = 6000000.0\ncarry = 6000000.0\n", "exceeds maximum"),
@@ -2558,11 +2559,20 @@ mod tests {
         let err = check_invariant(&before, &after_bad_other, 0.0).unwrap_err();
         assert!(err.contains("cash mismatch"), "{err}");
 
-        // Negative, NaN, and oversized slots fail per-slot validation naming the slot.
+        // A small negative balance is valid money; NaN and oversized slots fail per-slot
+        // validation naming the slot.
         let mut neg = sample_4p_book();
         neg.slots[2].carry = -250.0;
-        let err = check_invariant(&neg, &neg, 0.0).unwrap_err();
-        assert!(err.contains("slot 2") && err.contains("negative"), "{err}");
+        assert!(check_invariant(&neg, &neg, 0.0).is_ok());
+        let mut neg_moved = neg.clone();
+        neg_moved.slots[2].carry += 250.0;
+        neg_moved.slots[1].cash -= 250.0;
+        assert!(check_invariant(&neg, &neg_moved, 0.0).is_ok(), "a debt moved between slots keeps the team total");
+
+        let mut nan = sample_4p_book();
+        nan.slots[2].carry = f64::NAN;
+        let err = check_invariant(&nan, &nan, 0.0).unwrap_err();
+        assert!(err.contains("slot 2") && err.contains("non-finite"), "{err}");
 
         let mut huge = sample_4p_book();
         huge.slots[2].cash = 1e308;

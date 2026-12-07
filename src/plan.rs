@@ -759,9 +759,9 @@ impl OwnerBook {
 
         // Pass 1b:
         // - For zone lines (T-89): pair ONLY when `zone_edit_score(old, new)` confirms a genuine
-        //   vanilla edit of the same zone (interior polygon overlap for closed zones, or shared
-        //   endpoint for 2-point standalone walls). An adjacent new host zone touching an edge or
-        //   corner has zero interior overlap and is NEVER matched.
+        //   vanilla edit of the same zone (interior polygon overlap for closed zones; for 2-point
+        //   standalone walls both endpoints, or points snapped in along the wall). An adjacent new
+        //   host zone touching an edge or corner has zero interior overlap and is NEVER matched.
         // - For non-zone lines: same kind + shared coordinate/numeric tokens.
         for (gi, (old, _)) in gone_parked.iter().enumerate() {
             if matched[gi].is_some() {
@@ -1158,16 +1158,51 @@ fn same_build_place(old: &str, new: &str) -> bool {
     }
 }
 
+/// True when `pts` (3 or more points) is the 2-point wall `wall` with points snapped in along its
+/// line (vanilla's mid-edge snap `sub_1403aa510` inserting a vertex into a wall, `N` 2 -> 3): both
+/// wall endpoints are among `pts` within `eps`, and every point of `pts` lies on the wall's
+/// segment within `eps`. A wall chained on from one end, or bent, is not the same wall.
+fn wall_with_snapped_points(wall: &[(f32, f32)], pts: &[(f32, f32)], eps: f32) -> bool {
+    if wall.len() != 2 || pts.len() < 3 {
+        return false;
+    }
+    let near = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).abs() <= eps && (p.1 - q.1).abs() <= eps;
+    if !wall.iter().all(|&w| pts.iter().any(|&p| near(p, w))) {
+        return false;
+    }
+    let (ax, ay) = (f64::from(wall[0].0), f64::from(wall[0].1));
+    let (ux, uy) = (f64::from(wall[1].0) - ax, f64::from(wall[1].1) - ay);
+    let len = ux.hypot(uy);
+    let eps = f64::from(eps);
+    if len <= eps {
+        return false;
+    }
+    let margin = eps / len;
+    pts.iter().all(|&(x, y)| {
+        let (vx, vy) = (f64::from(x) - ax, f64::from(y) - ay);
+        let perp = (vx * uy - vy * ux).abs() / len;
+        let t = (vx * ux + vy * uy) / (len * len);
+        perp <= eps && t >= -margin && t <= 1.0 + margin
+    })
+}
+
 /// Score `new` as a genuine vanilla edit of zone/wall `old` (T-89), returning `None` when `new`
 /// is an adjacent or disjoint zone that must NEVER inherit `old`'s ownership:
 /// - Same polygon footprint (wall fortify/downgrade `sub_140398070`/`sub_140144bc0`, or mid-edge
 ///   snap vertex insertion `sub_1403aa510`): `Some(2.0)`.
-/// - Standalone 2-point walls (`N == 2`): only match another 2-point wall sharing at least one
-///   endpoint within `0.05` (`safezone_reshape`); never match a closed zone (`N >= 3`).
+/// - Standalone 2-point walls (`N == 2`): match another 2-point wall only when BOTH endpoints match
+///   within `0.05` (the same footprint, above), or a wall with points snapped in along its line
+///   (`N` 2 -> 3, mid-edge snap; [`wall_with_snapped_points`]), in either direction. Sharing one
+///   endpoint is not enough: walls are chained end to end, so a new host wall joined to an away
+///   wall deleted or rewritten in the same batch must not take its owner (v0.1.6 part 3). Never
+///   match a closed zone.
 /// - Closed zones (`N >= 3` and `M >= 3`): require genuine interior polygon overlap (`>= 10%` of
 ///   the smaller zone's area — zero for any adjacent zone touching along an edge or corner!) AND
-///   either `>= 2` shared corners within `0.05` (corner drag/insert/delete) or `>= 90%` containment
-///   in either direction (`zone_close_split` half or expansion). Scored by IoU in `(0.0, 1.0]`.
+///   either `>= 2` shared corners within `0.05` (corner drag/insert/delete) or `new` lying
+///   `>= 90%` inside `old` (a `zone_close_split` half). A new, larger zone that encloses `old` does
+///   NOT match on containment: vanilla does not merge zones and an edit keeps its own footprint,
+///   so enclosing a deleted away zone never takes its ownership (v0.1.6 part 3). Scored by IoU in
+///   `(0.0, 1.0]`.
 pub fn zone_edit_score(old: &str, new: &str) -> Option<f64> {
     if line_kind(old) != line_kind(new) || base_kind(old) != "zone" {
         return None;
@@ -1178,10 +1213,8 @@ pub fn zone_edit_score(old: &str, new: &str) -> Option<f64> {
         return Some(2.0);
     }
     if a.len() == 2 || b.len() == 2 {
-        if a.len() == 2 && b.len() == 2 && crate::players::shared_corner_count(&a, &b, 0.05) >= 1 {
-            return Some(1.0);
-        }
-        return None;
+        let snapped = wall_with_snapped_points(&a, &b, 0.05) || wall_with_snapped_points(&b, &a, 0.05);
+        return snapped.then_some(2.0);
     }
     let area_a = crate::players::polygon_area(&a);
     let area_b = crate::players::polygon_area(&b);
@@ -1194,7 +1227,8 @@ pub fn zone_edit_score(old: &str, new: &str) -> Option<f64> {
         return None;
     }
     let shared = crate::players::shared_corner_count(&a, &b, 0.05);
-    let contained = overlap >= 0.90 * area_b || overlap >= 0.90 * area_a;
+    // Only `new` inside `old` (a split half): not `old` inside a larger `new`.
+    let contained = overlap >= 0.90 * area_b;
     if shared >= 2 || contained {
         let union = (area_a + area_b - overlap).max(area_a.max(area_b));
         Some((overlap / union).clamp(1e-6, 1.0))
@@ -3644,13 +3678,14 @@ mod tests {
         assert_eq!(o_sp.get(&right_half), Some(p4));
         assert_eq!(o_sp.get(&outside_adj), None);
 
-        // 6) Standalone 2-point wall (`N == 2`): wall fortify and endpoint drag match, while a
-        //    closed 4-point zone sharing both endpoints never matches a deleted 2-point wall.
+        // 6) Standalone 2-point wall (`N == 2`): wall fortify matches (both endpoints), while a
+        //    wall sharing only one endpoint (v0.1.6 part 3 ruling) and a closed 4-point zone
+        //    sharing both endpoints never match a deleted 2-point wall.
         let wall2 = "p zone = 2 12400.000 10600.000 12500.000 10600.000 1 1".to_string();
         let wall2_up = "p zone = 2 12400.000 10600.000 12500.000 10600.000 3 3".to_string();
         let wall2_drag = "p zone = 2 12400.000 10600.000 12520.000 10610.000 3 3".to_string();
         assert_eq!(zone_edit_score(&wall2, &wall2_up), Some(2.0));
-        assert_eq!(zone_edit_score(&wall2_up, &wall2_drag), Some(1.0));
+        assert_eq!(zone_edit_score(&wall2_up, &wall2_drag), None);
         assert_eq!(zone_edit_score(&wall2, &base_z), None);
 
         // 7) `apply_change`, `pair_similar`, and `piece_sources` also refuse adjacent zones.
@@ -3660,5 +3695,100 @@ mod tests {
         assert_eq!(o_guest.get(&outside_adj), Some(2), "guest 2's adjacent zone is guest 2's, not guest 1's");
         assert_eq!(pair_similar(&[base_z.clone()], &[outside_adj.clone()]), vec![None]);
         assert_eq!(piece_sources(&[base_z], &[outside_adj]), vec![None]);
+    }
+
+    #[test]
+    fn v016c_larger_host_zone_enclosing_a_deleted_away_zone_never_takes_it() {
+        let p4 = parked_owner(3);
+        let p4_zone = "p zone = 4 12400.000 10600.000 12500.000 10600.000 12500.000 10680.000 12400.000 10680.000 1 1 1 1".to_string();
+        // The host deletes P4's away zone and draws a new, larger zone all round where it was:
+        // P4's zone lies 100% inside it, but no corner is shared.
+        let host_big = "p zone = 4 12350.000 10550.000 12550.000 10550.000 12550.000 10730.000 12350.000 10730.000 1 1 1 1".to_string();
+        assert_eq!(zone_edit_score(&p4_zone, &host_big), None);
+        for allow_move in [false, true] {
+            let mut o = OwnerBook::default();
+            o.set(&p4_zone, p4);
+            let hc = o.apply_host_change(&[p4_zone.clone()], &[], &[p4_zone.clone()], &[host_big.clone()], &[], true, allow_move);
+            assert_eq!(hc.parked_removed, vec![(p4_zone.clone(), p4)], "allow_move={allow_move}");
+            assert!(hc.parked_updated.is_empty(), "allow_move={allow_move}");
+            assert_eq!(o.get(&host_big), None, "allow_move={allow_move}: the host's zone stays the host's");
+        }
+        // Guest batches too: guest 2 replacing guest 1's zone with a larger enclosing one.
+        assert_eq!(pair_similar(&[p4_zone.clone()], &[host_big.clone()]), vec![None]);
+        let mut g = OwnerBook::default();
+        g.set(&p4_zone, 1);
+        g.apply_change(&[p4_zone.clone()], &[host_big.clone()], 2);
+        assert_eq!(g.get(&host_big), Some(2));
+        // The other direction still matches: a zone lying inside the old one (a split half, or a
+        // shrink sharing corners) keeps its owner.
+        let inner = "p zone = 4 12410.000 10610.000 12490.000 10610.000 12490.000 10670.000 12410.000 10670.000 1 1 1 1".to_string();
+        assert!(zone_edit_score(&p4_zone, &inner).is_some());
+    }
+
+    #[test]
+    fn v016c_walls_match_only_on_both_endpoints_or_a_snapped_rewrite() {
+        let p4 = parked_owner(3);
+        let away_wall = "p zone = 2 12400.000 10600.000 12500.000 10600.000 1 1".to_string();
+        // A new host wall chained on from the away wall's right end (shares one endpoint).
+        let host_chained = "p zone = 2 12500.000 10600.000 12600.000 10600.000 1 1".to_string();
+        // The away wall with a point snapped in along its line (vanilla mid-edge snap, N 2 -> 3).
+        let away_snapped = "p zone = 3 12400.000 10600.000 12450.000 10600.000 12500.000 10600.000 1 1 1".to_string();
+        // Same endpoints but bent through a point off the line: not the same wall.
+        let bent = "p zone = 3 12400.000 10600.000 12450.000 10640.000 12500.000 10600.000 1 1 1".to_string();
+        // A chained 3-point wall running on past the away wall's end.
+        let chained_3 = "p zone = 3 12400.000 10600.000 12500.000 10600.000 12600.000 10600.000 1 1 1".to_string();
+        // Same endpoints, reversed: the same wall.
+        let reversed = "p zone = 2 12500.000 10600.000 12400.000 10600.000 2 2".to_string();
+
+        assert_eq!(zone_edit_score(&away_wall, &host_chained), None);
+        assert_eq!(zone_edit_score(&host_chained, &away_wall), None);
+        assert_eq!(zone_edit_score(&away_wall, &away_snapped), Some(2.0));
+        assert_eq!(zone_edit_score(&away_snapped, &away_wall), Some(2.0));
+        assert_eq!(zone_edit_score(&away_wall, &bent), None);
+        assert_eq!(zone_edit_score(&away_wall, &chained_3), None);
+        assert_eq!(zone_edit_score(&away_wall, &reversed), Some(2.0));
+
+        // 1) The host deletes the away wall and draws a wall chained to where it was: the away
+        //    wall is removed (its refund split) and the new wall stays the host's.
+        for allow_move in [false, true] {
+            let mut o = OwnerBook::default();
+            o.set(&away_wall, p4);
+            let hc = o.apply_host_change(&[away_wall.clone()], &[], &[away_wall.clone()], &[host_chained.clone()], &[], true, allow_move);
+            assert_eq!(hc.parked_removed, vec![(away_wall.clone(), p4)], "allow_move={allow_move}");
+            assert!(hc.parked_updated.is_empty(), "allow_move={allow_move}");
+            assert_eq!(o.get(&host_chained), None, "allow_move={allow_move}");
+        }
+
+        // 2) A snapped 2 -> 3 rewrite in the same batch as a new chained host wall (listed first):
+        //    the rewrite keeps P4's ownership and nothing is reported removed.
+        let mut o2 = OwnerBook::default();
+        o2.set(&away_wall, p4);
+        let hc2 = o2.apply_host_change(
+            &[away_wall.clone()],
+            &[],
+            &[away_wall.clone()],
+            &[host_chained.clone(), away_snapped.clone()],
+            &[],
+            true,
+            true,
+        );
+        assert!(hc2.parked_removed.is_empty(), "{hc2:?}");
+        assert_eq!(hc2.parked_updated, vec![(away_wall.clone(), away_snapped.clone(), p4)]);
+        assert_eq!(o2.get(&away_snapped), Some(p4));
+        assert_eq!(o2.get(&host_chained), None);
+
+        // 3) Guest batches (`apply_change` / `pair_similar`): guest 2 deleting guest 1's wall and
+        //    drawing a chained one keeps it guest 2's; a snapped rewrite keeps guest 1's.
+        assert_eq!(pair_similar(&[away_wall.clone()], &[host_chained.clone()]), vec![None]);
+        assert_eq!(pair_similar(&[away_wall.clone()], &[host_chained.clone(), away_snapped.clone()]), vec![Some(1)]);
+        let mut g = OwnerBook::default();
+        g.set(&away_wall, 1);
+        g.apply_change(&[away_wall.clone()], &[host_chained.clone()], 2);
+        assert_eq!(g.get(&host_chained), Some(2));
+        let mut g2 = OwnerBook::default();
+        g2.set(&away_wall, 1);
+        g2.apply_change(&[away_wall.clone()], &[host_chained.clone(), away_snapped.clone()], 2);
+        assert_eq!(g2.get(&away_snapped), Some(1));
+        assert_eq!(g2.get(&host_chained), Some(2));
     }
 }

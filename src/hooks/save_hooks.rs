@@ -467,7 +467,9 @@ unsafe fn record_snapshot(mode: u8, phase: i64, owned_now: &[String], board_live
                 name: st.name_of(g),
                 color: rgb(st.color_of(g)),
                 cash: f64::from(cash.unwrap_or(0.0)),
-                carry: f64::from(carry.unwrap_or(0.0)),
+                // A carry debt not charged yet is not in the guest's own cash: keep it in the
+                // record so the team total survives a save made before `pay_carry_debts` ran.
+                carry: f64::from(carry.unwrap_or(0.0)) + session.carry_debt[g as usize % MAX_SUPPORTED_PLAYERS],
                 // F5: if a player's cash wasn't known on a Board save, mark ungranted so reload
                 // won't pin them at $0.
                 granted: kind == ResumeKind::Board && cash.is_some(),
@@ -1006,6 +1008,58 @@ fn notify_all(text: &str) {
     unsafe { transport::host_broadcast_raw(&pkt, None) };
 }
 
+/// Host, planning only (from `flush_pending_joins`): charge every guest's pending carry debt (a
+/// negative restored carry, which WHERE cannot carry: `coop_save::split_where_carry`) once, through
+/// `CASH_ADJUST`, as soon as the guest has reported this stage's cash.
+unsafe fn pay_carry_debts(cur_stage: i64) {
+    let mut sends: Vec<(u8, f32)> = Vec::new();
+    {
+        let mut st = state::lock();
+        if st.saves.is_none() {
+            return;
+        }
+        for pid in 1..MAX_SUPPORTED_PLAYERS as u8 {
+            let i = pid as usize;
+            let debt = st.saves.as_ref().map_or(0.0, |s| s.carry_debt[i]);
+            if debt == 0.0 || !st.peers.get(i).is_some_and(ModState::is_player) {
+                continue;
+            }
+            let report_stage = st.peers[i].cash_report.map(|(r, _)| r.stage);
+            let pending = st.has_pending_save_join(pid);
+            let Some(delta) = coop_save::carry_debt_due(debt, report_stage, cur_stage, pending) else {
+                // A debt too small to send is dropped (|debt| <= 0.005).
+                if debt.abs() <= 0.005
+                    && let Some(s) = st.saves.as_mut()
+                {
+                    s.carry_debt[i] = 0.0;
+                }
+                continue;
+            };
+            if let Some(s) = st.saves.as_mut() {
+                s.carry_debt[i] = 0.0;
+            }
+            if let Some((r, at)) = st.peers[i].cash_report.as_mut() {
+                r.money += delta;
+                *at = transport::now_ms();
+            }
+            if st.planners[i].cash_known {
+                st.planners[i].cash += delta;
+                st.planners[i].cash_at_ms = transport::now_ms();
+            }
+            if let Some(b) = st.planners[i].sale_base.as_mut() {
+                *b += delta;
+            }
+            sends.push((pid, delta));
+        }
+    }
+    for (pid, delta) in sends {
+        let serial = ADJUST_SERIAL.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let pkt = wrap_envelope(0, 0, &protocol::encode_cash_adjust(serial, delta));
+        unsafe { transport::host_send_raw_to_peer(pid, &pkt) };
+        mod_log!("CASH_ADJUST #{serial} -> player {pid}: {delta:+.2} (restored carry debt, which WHERE cannot carry).");
+    }
+}
+
 /// Host, called every coop tick: run save-slot assignment for any guests whose join was held
 /// during a battle/results screen (once planning returns — and if the stage advanced across
 /// CONTINUE, once the host has stage terms and the guest has reported its new stage's cash, B1)
@@ -1019,6 +1073,7 @@ pub unsafe fn flush_pending_joins() {
         return;
     }
     let cur_stage = unsafe { rd::<i64>(rva::CAMPAIGN_STAGE) };
+    unsafe { pay_carry_debts(cur_stage) };
     let have_terms = terms().is_some();
     let ready: Vec<crate::state::PendingSaveJoin> = {
         let mut st = state::lock();
@@ -1237,7 +1292,10 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                     } else {
                         0.0
                     };
-                    st.planners[pid as usize].restore_cash = Some((f64::from(c_d) + d_join) as f32);
+                    // A carry debt the displaced holder still owed belongs to this slot's money,
+                    // which the owner now takes as an absolute `gmoney`: fold it in there.
+                    let d_debt = s.take_carry_debt(dpid);
+                    st.planners[pid as usize].restore_cash = Some((f64::from(c_d) + d_join + d_debt) as f32);
                     s.where_carry[pid as usize] = if deferred {
                         Some(held_where_carry)
                     } else {
@@ -1349,6 +1407,10 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
         }
         s.assignment = after;
         s.assignment.absent.retain(|slot| !s.holder.contains_key(slot));
+        // A negative restored carry cannot travel in WHERE: `pay_carry_debts` charges it instead.
+        for (p, owed) in s.settle_negative_where_carry() {
+            log.push(format!("RESTORE session={p}: carry {owed:.2} is a debt WHERE cannot carry; charged by CASH_ADJUST once its stage cash is reported."));
+        }
         st.saves = Some(s);
         // B4 & B5: re-derive and re-send slot colours and away slot names whenever save slots change.
         st.colors_dirty = true;
