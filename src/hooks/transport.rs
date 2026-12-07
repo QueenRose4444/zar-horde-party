@@ -939,8 +939,19 @@ unsafe fn host_steam_discover(members: &[u64]) {
             }
         }
         mod_log!("Discovered new Steam lobby member slot {pid} (steam_id={sid}, name {pname:?}); waiting for its Hello.");
-        unsafe {
-            let _ = steam_lobby::accept_session(sid);
+    }
+    // Accept every waiting guest's session, the new ones and those whose request had not arrived
+    // at the last poll (B-RS1: on real Steam it comes 0.4-0.6 s after the lobby shows the member).
+    let pending = state::lock().pending_steam_accepts(members);
+    for (pid, sid) in pending {
+        if unsafe { steam_lobby::accept_session(sid) } {
+            let mut st = state::lock();
+            let p = &mut st.peers[pid as usize];
+            if p.active && p.steam_id == sid {
+                p.steam_accepted = true;
+                drop(st);
+                mod_log!("Accepted Steam session of slot {pid} (steam_id={sid}).");
+            }
         }
     }
     for (sid, occupied, max_players) in full_refusals {

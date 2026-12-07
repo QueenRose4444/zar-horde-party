@@ -138,6 +138,10 @@ pub struct PeerSlot {
     pub loadout: [u8; LOADOUT_BYTES],
     pub loadout_known: bool,
     pub sent_initial_sync: bool,
+    /// Host, Steam: AcceptSessionWithUser succeeded for this guest. On real Steam the guest's
+    /// session request arrives after the lobby poll sees it, so the host keeps trying until this
+    /// is set or the guest has spoken (B-RS1).
+    pub steam_accepted: bool,
     /// In the current battle's lockstep (listed in the battle table). Players who join during a
     /// battle are spectators until the next battle on every machine.
     pub battle_member: bool,
@@ -186,6 +190,7 @@ impl PeerSlot {
             loadout: [0u8; LOADOUT_BYTES],
             loadout_known: false,
             sent_initial_sync: false,
+            steam_accepted: false,
             battle_member: false,
             left_final: None,
             player_key: None,
@@ -908,6 +913,26 @@ impl ModState {
 
     /// Find existing slot by SteamID, or allocate the lowest free guest slot `1..max_players`.
     /// A guest that left is not re-added while it is still listed in `departed_sids`.
+    /// Host, Steam (B-RS1): guests still in the lobby whose session the host has not accepted yet
+    /// and who have not spoken. Real Steam delivers a member's session request 0.4-0.6 s after the
+    /// lobby shows it, so one accept at discovery finds nothing pending and vanilla then ignores the
+    /// request ("not from the peer nor a member of my lobby"); the host retries these every poll.
+    pub fn pending_steam_accepts(&self, members: &[u64]) -> Vec<(u8, u64)> {
+        let limit = self.session_config.max_players.min(MAX_SUPPORTED_PLAYERS);
+        (1..limit)
+            .filter_map(|i| {
+                let p = &self.peers[i];
+                let waiting = p.active
+                    && p.steam_id != 0
+                    && !p.steam_accepted
+                    && !p.hello_seen
+                    && !p.is_modded
+                    && members.contains(&p.steam_id);
+                waiting.then_some((i as u8, p.steam_id))
+            })
+            .collect()
+    }
+
     pub fn find_or_alloc_steam_guest(&mut self, steam_id: u64) -> Option<(u8, bool)> {
         if steam_id == 0 {
             return None;
@@ -1240,6 +1265,27 @@ mod tests {
         st.departed_sids.clear(); // left the lobby, then came back
         assert_eq!(st.find_or_alloc_steam_guest(111), Some((1, true)));
         assert_eq!(st.find_or_alloc_steam_guest(0), None);
+    }
+
+    #[test]
+    fn steam_accept_retried_until_accepted_or_spoken() {
+        // B-RS1: the second guest's session request arrives after discovery; keep retrying it.
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.find_or_alloc_steam_guest(111);
+        st.find_or_alloc_steam_guest(222);
+        st.find_or_alloc_steam_guest(333);
+        let members = [10, 111, 222, 333];
+        assert_eq!(st.pending_steam_accepts(&members), vec![(1, 111), (2, 222), (3, 333)]);
+        st.peers[1].steam_accepted = true; // accepted
+        st.peers[2].is_modded = true; // its MOD_HELLO got through (vanilla accepted it)
+        assert_eq!(st.pending_steam_accepts(&members), vec![(3, 333)]);
+        assert!(st.pending_steam_accepts(&[10, 111, 222]).is_empty()); // 333 left the lobby
+        st.peers[3].hello_seen = true;
+        assert!(st.pending_steam_accepts(&members).is_empty());
+        // A fresh slot starts unaccepted.
+        st.mark_departed(1, None, false);
+        st.find_or_alloc_steam_guest(444);
+        assert_eq!(st.pending_steam_accepts(&[444]), vec![(1, 444)]);
     }
 
     #[test]
