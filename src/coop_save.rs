@@ -1098,8 +1098,12 @@ pub fn partition_snapshot_lines(
     let mut active: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     let mut parked: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     let mut group: Vec<String> = Vec::new();
+    // Identical lines are counted (T-106): copy k of a line goes to the book's k-th builder, so two
+    // identical lines of two slots are saved once in each slot.
+    let mut copies = crate::plan::CopyIndex::default();
     for l in all_owned {
-        match owners.get(&l) {
+        let k = copies.next(&l);
+        match owners.nth(&l, k) {
             Some(o) if active_guests.contains(&o) => active.entry(o).or_default().push(l),
             Some(o) if crate::plan::parked_slot(o).is_some_and(|slot| parked_slots.contains(&slot)) => {
                 let slot = crate::plan::parked_slot(o).unwrap();
@@ -2219,5 +2223,67 @@ mod tests {
         // `split_where_carry` keeps positive values whole.
         assert_eq!(split_where_carry(5637.30), (5637.30, 0.0));
         assert_eq!(split_where_carry(-0.01), (0.0, -0.01));
+    }
+
+    #[test]
+    fn t106_identical_lines_of_two_slots_round_trip_through_save_and_load() {
+        use crate::plan::{parked_owner, OwnerBook};
+        // P2 (slot 1, player 1) and away P4 (slot 3) each own a copy of the same zone; the host's
+        // third copy is on the board only (host lines are never saved).
+        let l = "p zone = 4 13719.676 10811.434 14181.428 10811.434 14181.428 10442.032 13719.676 10442.032 1 1 1 1".to_string();
+        let g = "p garrison = 14019.649 9889.729 1".to_string();
+        let mut owners = OwnerBook::default();
+        owners.add(&l, 1);
+        owners.add(&g, parked_owner(3));
+        owners.add(&l, parked_owner(3));
+        let owned = vec![l.clone(), g.clone(), l.clone()];
+        let board = vec![l.clone(), g.clone(), l.clone(), l.clone()];
+        let snap = partition_snapshot_lines(&owners, &owned, &board, &[1], &[3]);
+        assert!(snap.extra_owned.is_empty() && snap.group.is_empty(), "{snap:?}");
+        assert_eq!(snap.active.get(&1), Some(&vec![l.clone()]));
+        assert_eq!(snap.parked.get(&3), Some(&vec![g.clone(), l.clone()]));
+        assert_eq!(snap.total_guest_builds(), 3);
+        let live = |slot: u8, id: PlayerId, lines: Vec<String>| LiveSlot {
+            slot,
+            ids: vec![id],
+            name: format!("ZAR-P{}", slot + 1),
+            color: [1, 2, 3],
+            cash: 100.0,
+            carry: 0.0,
+            granted: true,
+            lines,
+        };
+        let saved = build_save_book(
+            "Miami__FL",
+            3,
+            ResumeKind::Board,
+            3,
+            vec![live(1, STEAM_P2, snap.active[&1].clone()), live(3, STEAM_P4, snap.parked[&3].clone())],
+            snap.group.clone(),
+            7,
+        );
+        let reloaded = coop_book::from_ini(&coop_book::to_ini(&saved)).expect("the record reloads");
+        assert_eq!(reloaded.slot(1).unwrap().lines, vec![l.clone()]);
+        assert_eq!(reloaded.slot(3).unwrap().lines, vec![g.clone(), l.clone()]);
+        // The continue: vanilla's owned list holds both copies; each slot gets one (save_hooks
+        // `apply_after_resume`: one book copy per owned line).
+        let saved_lines: Vec<(u8, Vec<String>)> = reloaded.slots.iter().map(|s| (s.slot, s.lines.clone())).collect();
+        let (keys, missing) = match_lines(&saved_lines, &owned);
+        assert!(missing.is_empty(), "{missing:?}");
+        let mut again = OwnerBook::default();
+        for (line, key) in owned.iter().zip(&keys) {
+            let owner = match key {
+                Some(1) => 1,
+                Some(s) => parked_owner(*s),
+                None => panic!("every owned line has a slot"),
+            };
+            again.add(line, owner);
+        }
+        let mut copies = again.owners_of(&l).to_vec();
+        copies.sort_unstable();
+        assert_eq!(copies, vec![1, parked_owner(3)]);
+        assert_eq!(again.owners_of(&g), &[parked_owner(3)]);
+        let snap2 = partition_snapshot_lines(&again, &owned, &board, &[1], &[3]);
+        assert_eq!((snap2.active, snap2.parked), (snap.active, snap.parked));
     }
 }

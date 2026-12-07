@@ -169,18 +169,93 @@ pub fn line_owner(line: &str, lookup: &dyn Fn(&str) -> Option<u8>) -> Option<u8>
 /// not own is the host's and not another guest's still on its way. Plain lines are left out: every
 /// machine names them the host's without a lookup (`line_owner`), and a host entry sent after the
 /// book must never override a guest's entry for the same line (review T-49 finding 3).
+/// Identical lines are counted (T-106): a `p ` line the board holds more times than the book and
+/// the owned list gets one host entry per extra copy, after the book's (a host zone snapped onto
+/// a guest's zone is the host's, not that guest's).
 pub fn host_line_entries(board: &str, guest_lines: &[String], book: &[(u64, u8)]) -> Vec<(u64, u8)> {
-    let guests: std::collections::HashSet<&str> = guest_lines.iter().map(String::as_str).collect();
-    let booked: std::collections::HashSet<u64> = book.iter().map(|&(h, _)| h).collect();
-    let mut v: Vec<(u64, u8)> = board
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| l.starts_with("p ") && is_board_line(l) && !guests.contains(l) && !booked.contains(&line_hash(l)))
-        .map(|l| (line_hash(l), HOST))
-        .collect();
+    use std::collections::HashMap;
+    let mut guests: HashMap<&str, usize> = HashMap::new();
+    for l in guest_lines {
+        *guests.entry(l.as_str()).or_insert(0) += 1;
+    }
+    let mut booked: HashMap<u64, usize> = HashMap::new();
+    for &(h, _) in book {
+        *booked.entry(h).or_insert(0) += 1;
+    }
+    let mut on_board: HashMap<&str, usize> = HashMap::new();
+    for l in board.lines().map(|l| l.trim_end_matches('\r')).filter(|l| l.starts_with("p ") && is_board_line(l)) {
+        *on_board.entry(l).or_insert(0) += 1;
+    }
+    let mut v: Vec<(u64, u8)> = Vec::new();
+    for (l, n) in on_board {
+        let h = line_hash(l);
+        let known = guests.get(l).copied().unwrap_or(0).max(booked.get(&h).copied().unwrap_or(0));
+        v.extend(std::iter::repeat_n((h, HOST), n.saturating_sub(known)));
+    }
     v.sort_unstable();
-    v.dedup();
     v
+}
+
+/// The guest's `owner_map` from `OWNER_MAP` entries: each line's builders in the order sent (one
+/// per copy, oldest first, T-106).
+pub fn owner_map_from(entries: &[(u64, u8)]) -> std::collections::HashMap<u64, Vec<u8>> {
+    let mut m: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
+    for &(h, p) in entries {
+        m.entry(h).or_default().push(p);
+    }
+    m
+}
+
+/// `line_owner` for copy `k` (0 = the first on the board) of identical lines (T-106).
+pub fn line_owner_nth(line: &str, k: usize, lookup: &dyn Fn(&str, usize) -> Option<u8>) -> Option<u8> {
+    if line.starts_with("p ") {
+        lookup(line, k)
+    } else {
+        lookup(&format!("p {line}"), k).or(Some(HOST))
+    }
+}
+
+/// The builder of each of `lines` (board order), counting identical lines (T-106): copy `k` of a
+/// line gets `lookup(line, k)`, so of two identical lines each shows its own builder.
+pub fn copy_owners(lines: &[&str], lookup: &dyn Fn(&str, usize) -> Option<u8>) -> Vec<Option<u8>> {
+    let mut copies = crate::plan::CopyIndex::default();
+    lines.iter().map(|l| line_owner_nth(l, copies.next(l), lookup)).collect()
+}
+
+/// Corners of one zone: in board coordinates (plus the world origin) and as stored.
+pub type ZoneCorners = (Vec<(f32, f32)>, Vec<(f32, f32)>);
+
+/// Pair every zone (`zones`, in the game's zone order; None = unreadable) with its board zone line
+/// (`lines`, from `zone_lines`): `(line index, matched by the board-coordinate corners)`. Zones on
+/// the same spot are counted (T-106): the k-th zone with a polygon takes the k-th board line with
+/// that polygon, so two identical zones get one line each; a zone with no free line left shares
+/// the first one, as before.
+pub fn pair_zones_with_lines(zones: &[Option<ZoneCorners>], lines: &[(&str, Vec<(f32, f32)>)]) -> Vec<Option<(usize, bool)>> {
+    let mut taken = vec![false; lines.len()];
+    let pick = |pts: &[(f32, f32)], taken: &[bool]| {
+        let mut first = None;
+        for (i, (_, z)) in lines.iter().enumerate() {
+            if same_polygon(z, pts, 0.05) {
+                if !taken[i] {
+                    return Some(i);
+                }
+                first.get_or_insert(i);
+            }
+        }
+        first
+    };
+    zones
+        .iter()
+        .map(|z| {
+            let (abs, raw) = z.as_ref()?;
+            let (i, by_abs) = match pick(abs, &taken) {
+                Some(i) => (i, true),
+                None => (pick(raw, &taken)?, false),
+            };
+            taken[i] = true;
+            Some((i, by_abs))
+        })
+        .collect()
 }
 
 /// The owners to name for a change that touched other players' builds: every known owner of the
@@ -1254,5 +1329,50 @@ mod tests {
         let w1_rev = [(12500.0f32, 10600.0), (12400.0, 10600.0)];
         assert!(same_zone_footprint(&w1, &w1_rev, 0.05));
         assert!(!same_zone_footprint(&w1, &rect, 0.05));
+    }
+
+    #[test]
+    fn t106_identical_zones_each_show_their_own_builder() {
+        // The host's zone snapped exactly onto P4's (player 3): two identical board lines.
+        let l = "p zone = 4 10.000 10.000 20.000 10.000 20.000 0.000 10.000 0.000 1 1 1 1";
+        let board = format!("money = 5\np garrison = 1.000 2.000 1\n{l}\np zone = 2 10.000 10.000 20.000 10.000\n{l}\n");
+        // The host's lookup: the book holds one copy of P4's, the owned list one.
+        let mut book = crate::plan::OwnerBook::default();
+        book.set(l, 3);
+        let owned = vec![l.to_string()];
+        let host_lookup = |line: &str, k: usize| match book.nth(line, k) {
+            Some(o) => Some(o),
+            None if k < crate::plan::count_of(&owned, line) => None,
+            None => Some(HOST),
+        };
+        let lines = zone_lines(&board);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| *t).collect();
+        let pts = zone_points(l).unwrap();
+        let shifted: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (x - 5.0, y - 5.0)).collect();
+        // Two zone objects on the same spot (found by the stored corners), then the wall.
+        let zones = vec![Some((shifted.clone(), pts.clone())), Some((shifted, pts.clone())), None];
+        let paired = pair_zones_with_lines(&zones, &lines);
+        assert_eq!(paired, vec![Some((0, false)), Some((2, false)), None]);
+        let owners = copy_owners(&texts, &host_lookup);
+        assert_eq!(owners, vec![Some(3), Some(HOST), Some(HOST)]);
+        // Before T-106 both zones took the first line and its builder.
+        assert_eq!(zone_owner(&pts, &board, &|x| host_lookup(x, 0)), Some(3));
+        // A third zone with no line left shares the first, as before.
+        let three = vec![Some((pts.clone(), pts.clone())); 3];
+        assert_eq!(pair_zones_with_lines(&three, &lines), vec![Some((0, true)), Some((2, true)), Some((0, true))]);
+        // The owner map sends both copies: P4's from the book, then the host's.
+        let book_entries = [(line_hash(l), 3u8)];
+        let host = host_line_entries(&board, &owned, &book_entries);
+        assert!(host.contains(&(line_hash(l), HOST)), "{host:?}");
+        assert_eq!(host.iter().filter(|e| e.0 == line_hash(l)).count(), 1);
+        let mut all = book_entries.to_vec();
+        all.extend(host);
+        let map = owner_map_from(&all);
+        assert_eq!(map[&line_hash(l)], vec![3, HOST]);
+        // Without a duplicate nothing changes: a booked line gets no host entry.
+        let single = format!("money = 5\n{l}\n");
+        assert!(host_line_entries(&single, &owned, &book_entries).is_empty());
+        // Two copies the host built itself: two host entries.
+        assert_eq!(host_line_entries(&board, &[], &[]).iter().filter(|e| e.0 == line_hash(l)).count(), 2);
     }
 }

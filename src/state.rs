@@ -302,8 +302,9 @@ pub struct ModState {
 
     // ---- Each player as themselves (names, colours, cursors; cosmetic only) ----
     /// Guest: who built each guest-side board line (`players::line_hash` of the `p ...` text ->
-    /// player id), from the host's OWNER_MAP.
-    pub owner_map: std::collections::HashMap<u64, u8>,
+    /// the builder of each copy of that line, oldest first, T-106), from the host's OWNER_MAP
+    /// (`players::owner_map_from`).
+    pub owner_map: std::collections::HashMap<u64, Vec<u8>>,
     /// Host: digest of the last OWNER_MAP sent, and when the book was last checked.
     pub owner_map_digest_sent: Option<u64>,
     pub owner_map_checked_ms: u64,
@@ -1110,17 +1111,25 @@ impl ModState {
     /// Who built a guest-side (`p ...`) board line: the host's owner book, or on a guest the
     /// owner map the host sent.
     pub fn guest_line_owner(&self, line: &str, is_host: bool) -> Option<u8> {
+        self.guest_line_owner_nth(line, 0, is_host)
+    }
+
+    /// The builder of copy `k` of identical guest-side board lines (T-106; 0 = the first copy on
+    /// the board). On a guest, a copy past the map's list has the list's last builder.
+    pub fn guest_line_owner_nth(&self, line: &str, k: usize, is_host: bool) -> Option<u8> {
         if is_host {
-            self.owners.get(line)
+            self.owners.nth(line, k)
         } else {
-            self.owner_map.get(&crate::players::line_hash(line)).copied()
+            let v = self.owner_map.get(&crate::players::line_hash(line))?;
+            v.get(k).or(v.last()).copied()
         }
     }
 
-    /// Host: the owner book as `OWNER_MAP` entries (sorted, so equal books encode alike).
+    /// Host: the owner book as `OWNER_MAP` entries, one per copy of a line (T-106), sorted by line
+    /// so equal books encode alike; a line's copies keep their order (oldest first).
     pub fn owner_map_entries(&self) -> Vec<(u64, u8)> {
         let mut v: Vec<(u64, u8)> = self.owners.iter().map(|(l, p)| (crate::players::line_hash(l), p)).collect();
-        v.sort_unstable();
+        v.sort_by_key(|e| e.0);
         v
     }
 
@@ -1451,7 +1460,7 @@ mod tests {
         st.owners.set(line, 1);
         assert_eq!(st.guest_line_owner(line, true), Some(1));
         assert_eq!(st.guest_line_owner(line, false), None);
-        st.owner_map = st.owner_map_entries().into_iter().collect();
+        st.owner_map = crate::players::owner_map_from(&st.owner_map_entries());
         assert_eq!(st.guest_line_owner(line, false), Some(1));
         st.reset_session();
         assert!(st.owner_map.is_empty() && !st.money_live && !st.name_override_active);
@@ -1624,5 +1633,27 @@ mod tests {
         // Merging into an existing key sums their baselines.
         st.reassign_reprice_base(2, 1);
         assert_eq!(st.reprice_base, vec![(1, 505.2)]);
+    }
+
+    #[test]
+    fn t106_owner_map_carries_each_copy_of_identical_lines() {
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        let l = "p zone = 4 10.000 10.000 20.000 10.000 20.000 0.000 10.000 0.000 1 1 1 1";
+        let g = "p garrison = 1.000 2.000 1";
+        st.owners.add(l, 3);
+        st.owners.add(l, 1);
+        st.owners.set(g, 3);
+        let entries = st.owner_map_entries();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        // The guest's map keeps both copies of the zone, in the book's order.
+        st.owner_map = crate::players::owner_map_from(&entries);
+        assert_eq!(st.owner_map[&crate::players::line_hash(l)], vec![3, 1]);
+        assert_eq!(st.guest_line_owner_nth(l, 0, false), Some(3));
+        assert_eq!(st.guest_line_owner_nth(l, 1, false), Some(1));
+        assert_eq!(st.guest_line_owner_nth(l, 2, false), Some(1));
+        assert_eq!(st.guest_line_owner(g, false), Some(3));
+        // On the host the book answers per copy.
+        assert_eq!(st.guest_line_owner_nth(l, 1, true), Some(1));
+        assert_eq!(st.guest_line_owner_nth(l, 2, true), None);
     }
 }

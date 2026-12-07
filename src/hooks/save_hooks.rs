@@ -812,7 +812,8 @@ unsafe fn apply_after_resume() {
                 },
                 _ => GROUP,
             };
-            st.owners.set(line, owner);
+            // One copy per owned line: identical lines of two slots stay two copies (T-106).
+            st.owners.add(line, owner);
             *count.entry(owner).or_insert(0) += 1;
         }
         mod_log!(

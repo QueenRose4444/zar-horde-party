@@ -289,21 +289,30 @@ unsafe extern "C" fn after_ui_text_pass(ctx: *mut c_void) {
 /// `OWNED_LINES` (D-24); a line in `owned` without a book entry is unknown (`None`), and any other
 /// line is the host's own. On a guest, its own lines (`owned`) are `me`, else `owner_map`.
 pub(crate) fn owner_lookup<'a>(st: &'a ModState, is_host: bool, owned: &'a [String], me: u8) -> impl Fn(&str) -> Option<u8> + 'a {
-    move |line: &str| {
-        if is_host {
-            if let Some(o) = st.owners.get(line) {
-                return Some(o);
-            }
-            if owned.iter().any(|l| l == line) {
-                return None;
-            }
-            return Some(plan::HOST);
+    move |line: &str| copy_owner(st, is_host, owned, me, line, 0)
+}
+
+/// `owner_lookup` for copy `k` (0 = the first on the board) of identical lines (T-106): on the
+/// host, the book's `k`-th builder, then unknown while the owned list holds more copies, then the
+/// host; on a guest, `me` for its own copies, then the owner map's `k`-th builder.
+pub(crate) fn owner_lookup_nth<'a>(st: &'a ModState, is_host: bool, owned: &'a [String], me: u8) -> impl Fn(&str, usize) -> Option<u8> + 'a {
+    move |line: &str, k: usize| copy_owner(st, is_host, owned, me, line, k)
+}
+
+fn copy_owner(st: &ModState, is_host: bool, owned: &[String], me: u8, line: &str, k: usize) -> Option<u8> {
+    if is_host {
+        if let Some(o) = st.owners.nth(line, k) {
+            return Some(o);
         }
-        if owned.iter().any(|l| l == line) {
-            Some(me)
-        } else {
-            st.guest_line_owner(line, false)
+        if k < plan::count_of(owned, line) {
+            return None;
         }
+        return Some(plan::HOST);
+    }
+    if k < plan::count_of(owned, line) {
+        Some(me)
+    } else {
+        st.guest_line_owner_nth(line, k, false)
     }
 }
 
@@ -393,6 +402,8 @@ struct ZoneCache {
     key: (usize, isize, usize, i64),
     at_ms: u64,
     owners: Vec<Option<u8>>,
+    /// Each zone's board line (when its builder is known).
+    zone_line: Vec<Option<String>>,
 }
 
 static ZONE_CACHE: Mutex<Option<ZoneCache>> = Mutex::new(None);
@@ -416,26 +427,32 @@ unsafe fn refresh_zone_owners() {
     let board = unsafe { read_str(board_ptr) };
     let lines = players::zone_lines(&board);
     let own = unsafe { owned_lines() };
-    let owners: Vec<Option<u8>> = {
+    let corners: Vec<Option<players::ZoneCorners>> = (0..zones.1.clamp(0, 100_000)).map(|i| unsafe { zone_corners(i) }).collect();
+    // T-106: two zones on the same spot (a host zone snapped onto a guest's) are two identical
+    // board lines; each zone takes its own line and each line copy its own builder.
+    let paired = players::pair_zones_with_lines(&corners, &lines);
+    let (owners, zone_line): (Vec<Option<u8>>, Vec<Option<String>>) = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
-        let lookup = owner_lookup(&st, host, &own, me);
-        (0..zones.1.clamp(0, 100_000))
-            .map(|i| {
-                let (abs, raw) = unsafe { zone_corners(i) }?;
-                let by_abs = players::zone_owner_in(&abs, &lines, &lookup);
-                let found = by_abs.or_else(|| players::zone_owner_in(&raw, &lines, &lookup));
+        let lookup = owner_lookup_nth(&st, host, &own, me);
+        let texts: Vec<&str> = lines.iter().map(|(l, _)| *l).collect();
+        let line_owners = players::copy_owners(&texts, &lookup);
+        paired
+            .iter()
+            .map(|p| {
+                let Some((i, by_abs)) = *p else { return (None, None) };
+                let found = line_owners[i];
                 if found.is_some() && LOGGED_ZONE_MATCH.swap(1, Ordering::Relaxed) == 0 {
                     mod_log!(
                         "Zone owners: zone lines match zone corners {} the world origin.",
-                        if by_abs.is_some() { "plus" } else { "without" }
+                        if by_abs { "plus" } else { "without" }
                     );
                 }
-                found
+                (found, found.map(|_| texts[i].to_string()))
             })
-            .collect()
+            .unzip()
     };
-    *ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneCache { key, at_ms: now, owners });
+    *ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneCache { key, at_ms: now, owners, zone_line });
 }
 
 /// The builder of zone `zone` (None: nobody known, or no such zone), read from the cache without
@@ -450,6 +467,20 @@ unsafe fn zone_owners_of(zones: &[i64]) -> Vec<Option<u8>> {
     let c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let owners: &[Option<u8>] = c.as_ref().map_or(&[], |c| &c.owners);
     zones.iter().map(|&z| usize::try_from(z).ok().and_then(|i| owners.get(i).copied().flatten())).collect()
+}
+
+/// The board line and builder of each of `zones` (None: no line with a known builder).
+unsafe fn zone_lines_and_owners_of(zones: &[i64]) -> Vec<Option<(String, u8)>> {
+    unsafe { refresh_zone_owners() };
+    let c = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = c.as_ref() else { return vec![None; zones.len()] };
+    zones
+        .iter()
+        .map(|&z| {
+            let i = usize::try_from(z).ok()?;
+            Some((c.zone_line.get(i)?.clone()?, c.owners.get(i).copied().flatten()?))
+        })
+        .collect()
 }
 
 static ORIG_REFUND_SELECTION: AtomicUsize = AtomicUsize::new(0);
@@ -702,27 +733,22 @@ unsafe extern "C" fn detour_confirm_delete_zones(ctx: *mut c_void) {
         unsafe { orig(ctx) };
         return;
     }
-    let host = is_host();
     let host_ctrl = host_controls_absent() && plan_host::in_planning_now();
     let selected = unsafe { read_i64_list(rva::ZONE_SELECTION, rva::ZONE_SELECTION_LEN) };
-    let board = unsafe { read_str(game::ptr_at::<OdinSlice<u8>>(rva::LAST_BOARD)) };
-    let zlines = players::zone_lines(&board);
-    let own = unsafe { owned_lines() };
+    // Each selected zone's own line and builder (T-106: of two identical zones, each its own).
+    let matched_all = unsafe { zone_lines_and_owners_of(&selected) };
     let (names, parked_sel, host_sel, parked_lines, parked_area, host_area) = {
         let st = state::lock();
         let me = lockstep::local_player_id(&st);
-        let lookup = owner_lookup(&st, host, &own, me);
         let mut ids: Vec<u8> = Vec::new();
         let mut ps = 0usize;
         let mut hs = 0usize;
         let mut plines: Vec<String> = Vec::new();
         let mut p_area = 0.0f64;
         let mut h_area = 0.0f64;
-        for &z in &selected {
-            let Some((abs, raw)) = (unsafe { zone_corners(z) }) else { continue };
-            let matched = players::zone_line_and_owner_in(&abs, &zlines, &lookup)
-                .or_else(|| players::zone_line_and_owner_in(&raw, &zlines, &lookup));
+        for matched in &matched_all {
             let Some((line, o)) = matched else { continue };
+            let o = *o;
             let canon = plan::canonical_p_line(line);
             let area = plan::line_size(&canon).unwrap_or(0.0);
             if host_ctrl && plan::parked_slot(o).is_some() {

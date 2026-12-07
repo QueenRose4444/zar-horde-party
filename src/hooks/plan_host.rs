@@ -1203,11 +1203,13 @@ unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void, want: &dyn Fn(u8
     out
 }
 
-/// Owner key of every owned-list line, in list order.
+/// Owner key of every owned-list line, in list order (copy k of identical lines: the book's k-th
+/// builder, T-106).
 fn owner_keys(st: &ModState) -> Vec<u8> {
+    let mut copies = plan::CopyIndex::default();
     unsafe { game::read_string_list(rva::OWNED_LINES) }
         .iter()
-        .map(|l| st.owners.get(l).unwrap_or(UNKNOWN_OWNER))
+        .map(|l| st.owners.nth(l, copies.next(l)).unwrap_or(UNKNOWN_OWNER))
         .collect()
 }
 
@@ -1567,7 +1569,8 @@ unsafe fn coop_away_bracket_close(b0: AwaySnap, ctx: *mut c_void) {
             .map(|b| {
                 b.removes
                     .iter()
-                    .filter_map(|l| st.owners.get(l).filter(|&o| plan::parked_slot(o).is_some()).map(|o| (l.clone(), o)))
+                    .zip(st.owners.removal_owners(&b.removes, b.sender))
+                    .filter_map(|(l, o)| o.filter(|&o| plan::parked_slot(o).is_some()).map(|o| (l.clone(), o)))
                     .collect()
             })
             .unwrap_or_default();
@@ -1660,14 +1663,23 @@ unsafe fn recipient_vals(st: &ModState, pid: u8, vanilla_flag: u8) -> RecipientV
 fn owners_for_plans(st: &ModState) -> std::borrow::Cow<'_, plan::OwnerBook> {
     let Some(b) = st.plan_batch.as_ref() else { return std::borrow::Cow::Borrowed(&st.owners) };
     let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    let new: Vec<&String> = owned.iter().filter(|l| st.owners.get(l).is_none() && !b.before.contains(l)).collect();
+    // Copies of a line beyond both the book's and the batch base's are the batch's (T-106:
+    // identical lines are counted, so a guest's copy of another player's line is its own).
+    let mut new: Vec<&String> = Vec::new();
+    for l in &owned {
+        let known = st.owners.count(l).max(plan::count_of(&b.before, l));
+        let extra = plan::count_of(&owned, l).saturating_sub(known);
+        if new.iter().filter(|n| **n == l).count() < extra {
+            new.push(l);
+        }
+    }
     if new.is_empty() {
         return std::borrow::Cow::Borrowed(&st.owners);
     }
     let mut book = st.owners.clone();
     let owner = if b.orphaned { ORPHAN } else { b.sender };
     for l in new {
-        book.set(l, owner);
+        book.add(l, owner);
     }
     std::borrow::Cow::Owned(book)
 }

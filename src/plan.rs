@@ -323,10 +323,60 @@ pub struct HostChange {
     pub board_changed: bool,
 }
 
+/// How many times `line` is in `list`.
+pub fn count_of(list: &[String], line: &str) -> usize {
+    list.iter().filter(|l| l.as_str() == line).count()
+}
+
+/// The copies of `a` that `b` does not hold, counting identical lines (`[L, L] - [L] = [L]`), in
+/// `a`'s order. Without identical lines this is `a` minus every line of `b`.
+pub fn multiset_minus<'a>(a: &'a [String], b: &[String]) -> Vec<&'a String> {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for l in b {
+        *left.entry(l.as_str()).or_insert(0) += 1;
+    }
+    a.iter()
+        .filter(|l| match left.get_mut(l.as_str()) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// Numbers the copies of identical board lines while a board is walked in order (T-106): `next`
+/// gives 0 for the first copy of a line (compared as `canonical_p_line`), 1 for the second, ...
+#[derive(Debug, Default)]
+pub struct CopyIndex(HashMap<String, usize>);
+
+impl CopyIndex {
+    pub fn next(&mut self, line: &str) -> usize {
+        let n = self.0.entry(canonical_p_line(line)).or_insert(0);
+        let k = *n;
+        *n += 1;
+        k
+    }
+}
+
 /// Host: which player built each guest-side board line (keyed by the owned-list text, `p ...`).
+///
+/// Identical lines are counted (T-106): a host zone snapped exactly onto a guest's zone gives two
+/// identical board lines, and two guests can do the same. The book holds one builder per copy,
+/// oldest first. The rule for which board copy is whose:
+/// - the book's copies of a text are the FIRST copies of that text on the board, in book order;
+///   any further identical copy is the host's own (host lines never enter the owned list, so never
+///   the book);
+/// - a removal by a player who owns a copy takes that player's copy (`removal_owners`). Vanilla's
+///   refund edit (`- p <line>`) removes the first matching board copy, so a guest's refund removes
+///   the copy that was shown as theirs, and the copies left keep their builders;
+/// - when the host deletes one copy (the board loses a copy, the owned list does not), the book's
+///   copies stay as long as the board still holds them: the host's copy is the one that went.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerBook {
-    map: HashMap<String, u8>,
+    /// Builder of each copy of a line, oldest first. Never holds an empty list.
+    map: HashMap<String, Vec<u8>>,
     /// Lines whose ownership is tracked against `LAST_BOARD` even if vanilla dropped them from
     /// `OWNED_LINES` (e.g. a parked build upgraded or moved by the host under D-24). Protected
     /// from `OWNED_LINES`-only pruning in `apply_change` until removed from `LAST_BOARD`.
@@ -334,21 +384,80 @@ pub struct OwnerBook {
 }
 
 impl OwnerBook {
+    /// The builder of the first copy of `line`.
     pub fn get(&self, line: &str) -> Option<u8> {
-        self.map.get(line).copied()
+        self.map.get(line).and_then(|v| v.first().copied())
     }
 
+    /// The builder of copy `k` (0 = the first) of `line`; None past the book's copies.
+    pub fn nth(&self, line: &str, k: usize) -> Option<u8> {
+        self.map.get(line).and_then(|v| v.get(k).copied())
+    }
+
+    /// How many copies of `line` the book holds.
+    pub fn count(&self, line: &str) -> usize {
+        self.map.get(line).map_or(0, Vec::len)
+    }
+
+    /// The builder of every copy of `line`, oldest first.
+    pub fn owners_of(&self, line: &str) -> &[u8] {
+        self.map.get(line).map_or(&[], Vec::as_slice)
+    }
+
+    /// `line` is `pid`'s, one copy (any other copies are dropped).
     pub fn set(&mut self, line: &str, pid: u8) {
-        self.map.insert(line.to_string(), pid);
+        self.map.insert(line.to_string(), vec![pid]);
     }
 
+    /// One more copy of `line`, built by `pid`.
+    pub fn add(&mut self, line: &str, pid: u8) {
+        self.map.entry(line.to_string()).or_default().push(pid);
+    }
+
+    /// Drop every copy of `line`; returns the first copy's builder.
     pub fn remove(&mut self, line: &str) -> Option<u8> {
         self.board_tracked.remove(line);
-        self.map.remove(line)
+        self.map.remove(line).and_then(|v| v.first().copied())
     }
 
+    /// Drop one copy of `line` built by `owner` (the first such copy). `board_tracked` is cleared
+    /// once no copy is left.
+    fn remove_copy(&mut self, line: &str, owner: u8) {
+        if let Some(v) = self.map.get_mut(line)
+            && let Some(i) = v.iter().position(|&o| o == owner)
+        {
+            v.remove(i);
+            if v.is_empty() {
+                self.map.remove(line);
+            }
+        }
+        if !self.map.contains_key(line) {
+            self.board_tracked.remove(line);
+        }
+    }
+
+    /// The builder of each copy that `removed` takes away when `actor` removes those lines, in
+    /// order (None: the book holds no copy left): `actor`'s own copy when it has one (a guest's
+    /// refund removes its own copy), else the first copy left.
+    pub fn removal_owners<S: AsRef<str>>(&self, removed: &[S], actor: u8) -> Vec<Option<u8>> {
+        let mut left: HashMap<&str, Vec<u8>> = HashMap::new();
+        removed
+            .iter()
+            .map(|l| {
+                let l = l.as_ref();
+                let v = left.entry(l).or_insert_with(|| self.owners_of(l).to_vec());
+                if v.is_empty() {
+                    return None;
+                }
+                let i = v.iter().position(|&o| o == actor).unwrap_or(0);
+                Some(v.remove(i))
+            })
+            .collect()
+    }
+
+    /// Copies in the book (identical lines counted).
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.values().map(Vec::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -362,7 +471,7 @@ impl OwnerBook {
 
     /// True if any entry in the book currently belongs to a parked (away) save slot.
     pub fn has_parked(&self) -> bool {
-        self.map.values().any(|&o| parked_slot(o).is_some())
+        self.map.values().flatten().any(|&o| parked_slot(o).is_some())
     }
 
     /// True if any line is tracked against `LAST_BOARD` independently of vanilla's `OWNED_LINES`
@@ -425,14 +534,7 @@ impl OwnerBook {
             return None;
         }
         let mut added: Vec<String> = self
-            .map
-            .iter()
-            .filter(|&(l, &o)| {
-                o != HOST
-                    && !owned_now.iter().any(|x| x == l)
-                    && board_live.iter().any(|b| b == l)
-            })
-            .map(|(l, _)| l.clone())
+            .missing_copies(owned_now, |_| true, |l| board_live.iter().any(|b| b == l))
             .collect();
         if added.is_empty() {
             return None;
@@ -449,6 +551,7 @@ impl OwnerBook {
     pub fn prune_to_board(&mut self, owned: &[String], board: &[String]) -> bool {
         let before_tracked = self.board_tracked.len();
         let before_map = self.map.len();
+        // Text-based (a line is kept with all its copies): the count is kept by `apply_change`.
         self.board_tracked.retain(|l| owned.contains(l) || board.contains(l));
         self.map
             .retain(|l, _| owned.contains(l) || (self.board_tracked.contains(l) && board.contains(l)));
@@ -469,27 +572,45 @@ impl OwnerBook {
         board_live: &[String],
         hide_parked: bool,
     ) -> (Vec<bool>, Vec<String>) {
+        // Copy k of an owned line is the book's copy k (T-106).
+        let mut copies = CopyIndex::default();
         let keep: Vec<bool> = owned_now
             .iter()
-            .map(|l| !(hide_parked && self.get(l).is_some_and(|o| parked_slot(o).is_some())))
+            .map(|l| {
+                let k = copies.next(l);
+                !(hide_parked && self.nth(l, k).is_some_and(|o| parked_slot(o).is_some()))
+            })
             .collect();
         let mut extra: Vec<String> = self
-            .map
-            .iter()
-            .filter(|&(l, &o)| {
-                o != HOST
-                    && !(hide_parked && parked_slot(o).is_some())
-                    && !owned_now.iter().any(|x| x == l)
-                    && if board_live.is_empty() {
+            .missing_copies(
+                owned_now,
+                |o| !(hide_parked && parked_slot(o).is_some()),
+                |l| {
+                    if board_live.is_empty() {
                         self.board_tracked.contains(l)
                     } else {
                         board_live.iter().any(|b| b == l)
                     }
-            })
-            .map(|(l, _)| l.clone())
+                },
+            )
             .collect();
         extra.sort();
         (keep, extra)
+    }
+
+    /// The book's non-host copies (those `want` accepts) that `owned_now` does not hold, counting
+    /// identical lines, for lines `on_board` accepts: one item per missing copy.
+    fn missing_copies<'a>(
+        &'a self,
+        owned_now: &'a [String],
+        want: impl Fn(u8) -> bool + 'a,
+        on_board: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = String> + 'a {
+        self.map.iter().flat_map(move |(l, v)| {
+            let n = v.iter().filter(|&&o| o != HOST && want(o)).count();
+            let missing = if n == 0 || !on_board(l) { 0 } else { n.saturating_sub(count_of(owned_now, l)) };
+            std::iter::repeat_n(l.clone(), missing)
+        })
     }
 
     /// Extra lines in the owner book to include when vanilla builds a co-op snapshot
@@ -502,55 +623,48 @@ impl OwnerBook {
     ///   `owned_now` (untracked stale entries are still omitted).
     pub fn snapshot_extra_owned(&self, owned_now: &[String], board_live: &[String]) -> Vec<String> {
         let mut extra: Vec<String> = self
-            .map
-            .iter()
-            .filter(|&(l, &o)| {
-                o != HOST
-                    && !owned_now.iter().any(|x| x == l)
-                    && if board_live.is_empty() {
+            .missing_copies(
+                owned_now,
+                |_| true,
+                |l| {
+                    if board_live.is_empty() {
                         self.board_tracked.contains(l)
                     } else {
                         board_live.iter().any(|b| b == l)
                     }
-            })
-            .map(|(l, _)| l.clone())
+                },
+            )
             .collect();
         extra.sort();
         extra
     }
 
-    /// Every `(line, builder)` entry, in no particular order.
+    /// Every `(line, builder)` entry, one per copy (a line's copies oldest first), lines in no
+    /// particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, u8)> + '_ {
-        self.map.iter().map(|(l, p)| (l.as_str(), *p))
+        self.map.iter().flat_map(|(l, v)| v.iter().map(move |p| (l.as_str(), *p)))
     }
 
     /// A player left: their builds stay on the board but nobody may edit them.
     pub fn orphan_player(&mut self, pid: u8) -> usize {
-        let mut n = 0;
-        for v in self.map.values_mut() {
-            if *v == pid {
-                *v = ORPHAN;
-                n += 1;
-            }
-        }
-        n
+        self.reassign(pid, ORPHAN)
     }
 
     /// Every line of `from` becomes `to`'s (a save slot parked or taken back). Returns how many.
     pub fn reassign(&mut self, from: u8, to: u8) -> usize {
         let mut n = 0;
-        for v in self.map.values_mut() {
-            if *v == from {
-                *v = to;
+        for o in self.map.values_mut().flatten() {
+            if *o == from {
+                *o = to;
                 n += 1;
             }
         }
         n
     }
 
-    /// Lines of `pid` (for logs and tests).
+    /// Lines of `pid`, one per copy (for logs and tests).
     pub fn lines_of(&self, pid: u8) -> Vec<String> {
-        let mut v: Vec<String> = self.map.iter().filter(|(_, p)| **p == pid).map(|(l, _)| l.clone()).collect();
+        let mut v: Vec<String> = self.iter().filter(|(_, p)| *p == pid).map(|(l, _)| l.to_string()).collect();
         v.sort();
         v
     }
@@ -564,10 +678,14 @@ impl OwnerBook {
     /// one player, else it stays unknown; it is never the host's (nothing reads player 0's planner
     /// slot, so a refund there would be lost). Returns the removed lines with their previous owner
     /// (None = unknown).
+    /// Identical lines are counted (T-106): a list that loses one of two copies removed one copy
+    /// (`actor`'s own when it has one, `removal_owners`), and a new copy of a line the book holds
+    /// is one more copy, not a change of the old copy's builder.
     pub fn apply_change(&mut self, before: &[String], after: &[String], actor: u8) -> Vec<(String, Option<u8>)> {
-        let removed: Vec<&String> = before.iter().filter(|l| !after.contains(l)).collect();
-        let added: Vec<&String> = after.iter().filter(|l| !before.contains(l)).collect();
-        let removed_out: Vec<(String, Option<u8>)> = removed.iter().map(|l| ((*l).clone(), self.get(l))).collect();
+        let removed: Vec<&String> = multiset_minus(before, after);
+        let added: Vec<&String> = multiset_minus(after, before);
+        let removed_out: Vec<(String, Option<u8>)> =
+            removed.iter().zip(self.removal_owners(&removed, actor)).map(|(l, o)| ((*l).clone(), o)).collect();
         // Pair foreign removals with their most similar new line.
         let mut taken = vec![false; added.len()];
         let mut inherit: Vec<Option<u8>> = vec![None; added.len()];
@@ -608,29 +726,71 @@ impl OwnerBook {
                 }
             }
         }
-        for (line, _) in &removed_out {
-            self.map.remove(line);
-            self.board_tracked.remove(line);
-        }
-        for (i, a) in added.iter().enumerate() {
-            match inherit[i] {
-                Some(o) => {
-                    self.map.insert((*a).clone(), o);
+        for (line, owner) in &removed_out {
+            match owner {
+                Some(o) => self.remove_copy(line, *o),
+                None => {
+                    if !self.map.contains_key(line) {
+                        self.board_tracked.remove(line);
+                    }
                 }
-                None if actor != HOST => {
-                    self.map.insert((*a).clone(), actor);
-                }
-                None => {}
             }
         }
-        // Drop entries for lines no longer in the owned list, keeping `board_tracked` lines (D-24
-        // host-upgraded/moved parked builds, even after their owner returns) and unremoved parked
-        // lines intact across guest batches.
-        self.map.retain(|l, o| {
-            after.contains(l)
-                || self.board_tracked.contains(l)
-                || (parked_slot(*o).is_some() && !removed_out.iter().any(|(r, _)| r == l))
-        });
+        // Copies of an added line that the book holds beyond `before` (a D-24 line kept against
+        // `LAST_BOARD`, a parked line hidden from the list) come back into the list: that copy gets
+        // the new builder, as a single line always did, and no copy is added.
+        let mut back: HashMap<&str, (usize, usize)> = HashMap::new();
+        for a in &added {
+            back.entry(a.as_str()).or_insert_with(|| {
+                let in_before = count_of(before, a);
+                (in_before, self.count(a).saturating_sub(in_before))
+            });
+        }
+        for (i, a) in added.iter().enumerate() {
+            let owner = match inherit[i] {
+                Some(o) => Some(o),
+                None if actor != HOST => Some(actor),
+                None => None,
+            };
+            let (at, left) = back.get_mut(a.as_str()).expect("every added line has an entry");
+            if *left > 0 {
+                if let (Some(o), Some(v)) = (owner, self.map.get_mut(a.as_str()))
+                    && let Some(slot) = v.get_mut(*at)
+                {
+                    *slot = o;
+                }
+                *at += 1;
+                *left -= 1;
+            } else if let Some(o) = owner {
+                self.add(a, o);
+            }
+        }
+        // Drop copies of lines no longer in the owned list (beyond the copies it still holds),
+        // keeping `board_tracked` lines (D-24 host-upgraded/moved parked builds, even after their
+        // owner returns) and unremoved parked lines intact across guest batches.
+        let mut in_after: HashMap<&str, usize> = HashMap::new();
+        for l in after {
+            *in_after.entry(l.as_str()).or_insert(0) += 1;
+        }
+        let tracked = &self.board_tracked;
+        for (l, v) in self.map.iter_mut() {
+            if tracked.contains(l) {
+                continue;
+            }
+            let parked_kept = !removed_out.iter().any(|(r, _)| r == l);
+            let mut room = in_after.get(l.as_str()).copied().unwrap_or(0);
+            v.retain(|o| {
+                if parked_kept && parked_slot(*o).is_some() {
+                    true
+                } else if room > 0 {
+                    room -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.map.retain(|_, v| !v.is_empty());
         removed_out
     }
 
@@ -654,11 +814,11 @@ impl OwnerBook {
         host_controls_parked: bool,
         allow_move_fallback: bool,
     ) -> HostChange {
+        // One entry per parked copy (T-106: identical lines are counted).
         let mut parked_entries: Vec<(String, u8)> = self
-            .map
             .iter()
-            .filter(|(_, o)| parked_slot(**o).is_some())
-            .map(|(l, o)| (l.clone(), *o))
+            .filter(|(_, o)| parked_slot(*o).is_some())
+            .map(|(l, o)| (l.to_string(), o))
             .collect();
         parked_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -723,19 +883,24 @@ impl OwnerBook {
                 continue;
             }
             // Don't match a line already owned by an active guest or group.
-            if self.map.get(l).is_some_and(|&o| parked_slot(o).is_none()) {
+            if self.get(l).is_some_and(|o| parked_slot(o).is_none()) {
                 continue;
             }
             b_added.push(l.clone());
         }
 
+        // A parked copy stays while the board still holds a copy of its line for it (T-106: when
+        // the host deletes one of two identical copies, the host's copy is the one that went).
         let mut kept_parked: Vec<(String, u8)> = Vec::new();
         let mut gone_parked: Vec<(String, u8)> = Vec::new();
+        let mut on_board = after_counts.clone();
         for (line, owner) in parked_entries {
-            if after_counts.get(line.as_str()).copied().unwrap_or(0) > 0 {
-                kept_parked.push((line, owner));
-            } else {
-                gone_parked.push((line, owner));
+            match on_board.get_mut(line.as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    kept_parked.push((line, owner));
+                }
+                _ => gone_parked.push((line, owner)),
             }
         }
 
@@ -867,7 +1032,7 @@ impl OwnerBook {
                     continue;
                 }
                 if let Some(cand) = board_after.iter().find(|cand| {
-                    !self.map.contains_key(cand.as_str())
+                    self.count(cand) == 0
                         && !batch_add_set.contains(cand.as_str())
                         && !claimed_existing.contains(cand.as_str())
                         && same_build_place(old, cand)
@@ -912,8 +1077,7 @@ impl OwnerBook {
         }
         for (((old, owner), m), extras) in gone_parked.into_iter().zip(matched).zip(split_extras) {
             parked_excluded.insert(old.clone());
-            self.map.remove(&old);
-            self.board_tracked.remove(&old);
+            self.remove_copy(&old, owner);
             match m {
                 Some(new) => {
                     parked_excluded.insert(new.clone());
@@ -949,13 +1113,15 @@ impl OwnerBook {
 
         // Restore kept and updated parked entries; mark board_tracked whenever absent from OWNED_LINES.
         for (l, o) in kept_parked {
-            self.map.insert(l.clone(), o);
+            if !self.owners_of(&l).contains(&o) {
+                self.add(&l, o);
+            }
             if !owned_after.contains(&l) {
                 self.board_tracked.insert(l);
             }
         }
         for (_, new, o) in &out.parked_updated {
-            self.map.insert(new.clone(), *o);
+            self.add(new, *o);
             if !owned_after.contains(new) {
                 self.board_tracked.insert(new.clone());
             }
@@ -1274,9 +1440,10 @@ fn similarity(a: &str, b: &str) -> usize {
     ta.iter().filter(|t| t.len() >= 4 && tb.contains(t)).count()
 }
 
-/// How a `g ` board line is shown to `recipient`: their own (`g`, editable) or not (`p`).
-fn guest_line_prefix(line_p: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> &'static str {
-    match owners.get(line_p) {
+/// How a guest board line built by `owner` is shown to `recipient`: their own (`g`, editable) or
+/// not (`p`).
+fn guest_line_prefix(owner: Option<u8>, recipient: u8, shared: bool) -> &'static str {
+    match owner {
         Some(o) if o == recipient => "g ",
         Some(GROUP) => "g ",
         Some(o) if o == ORPHAN || parked_slot(o).is_some() => "p ",
@@ -1294,25 +1461,45 @@ fn guest_line_prefix(line_p: &str, recipient: u8, owners: &OwnerBook, shared: bo
 /// D-24: also checks `p ` and plain board lines against `owners`, so an away player's build that
 /// was upgraded or moved by the host (and may no longer sit in vanilla's `OWNED_LINES`) still
 /// goes out as `p ` while parked and returns as `g ` when its owner rejoins.
-fn rewrite_board_line(line: &str, recipient: u8, owners: &OwnerBook, shared: bool) -> String {
+/// T-106: `copy` is which copy of identical board lines this is (`CopyIndex`, board order): copy
+/// `k` has the book's `k`-th builder, and a copy past the book's (a `g ` line whose text the book
+/// holds fewer times than the board) is the host's own, so it goes out as `p `.
+fn rewrite_board_line(line: &str, recipient: u8, owners: &OwnerBook, shared: bool, copy: usize) -> String {
     if let Some(rest) = line.strip_prefix("g ") {
         let key = format!("p {rest}");
-        format!("{}{rest}", guest_line_prefix(&key, recipient, owners, shared))
+        let prefix = match owners.nth(&key, copy) {
+            None if owners.count(&key) > 0 => "p ",
+            o => guest_line_prefix(o, recipient, shared),
+        };
+        format!("{prefix}{rest}")
     } else if let Some(rest) = line.strip_prefix("p ") {
-        if owners.get(line).is_some() {
-            format!("{}{rest}", guest_line_prefix(line, recipient, owners, shared))
-        } else {
-            line.to_string()
+        match owners.nth(line, copy) {
+            Some(o) => format!("{}{rest}", guest_line_prefix(Some(o), recipient, shared)),
+            None => line.to_string(),
         }
     } else if crate::players::is_board_line(line) {
-        let key = format!("p {line}");
-        if owners.get(&key).is_some() {
-            format!("{}{line}", guest_line_prefix(&key, recipient, owners, shared))
-        } else {
-            line.to_string()
+        match owners.nth(&format!("p {line}"), copy) {
+            Some(o) => format!("{}{line}", guest_line_prefix(Some(o), recipient, shared)),
+            None => line.to_string(),
         }
     } else {
         line.to_string()
+    }
+}
+
+/// `rewrite_board_line` over a whole text, numbering identical board lines as it goes.
+fn rewrite_board_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    recipient: u8,
+    owners: &OwnerBook,
+    shared: bool,
+    out: &mut String,
+) {
+    let mut copies = CopyIndex::default();
+    for line in lines {
+        let copy = if crate::players::is_board_line(line) { copies.next(line) } else { 0 };
+        out.push_str(&rewrite_board_line(line, recipient, owners, shared, copy));
+        out.push('\n');
     }
 }
 
@@ -1329,13 +1516,7 @@ fn is_per_guest_line(line: &str) -> bool {
 /// guest's cash together, which no single guest may get).
 pub fn rewrite_plan_text(text: &str, recipient: u8, owners: &OwnerBook, shared: bool, v: &RecipientVals) -> String {
     let mut out = String::with_capacity(text.len() + 64);
-    for line in text.lines() {
-        if is_per_guest_line(line) {
-            continue;
-        }
-        out.push_str(&rewrite_board_line(line, recipient, owners, shared));
-        out.push('\n');
-    }
+    rewrite_board_lines(text.lines().filter(|l| !is_per_guest_line(l)), recipient, owners, shared, &mut out);
     if let Some(c) = v.restore_cash {
         out.push_str(&format!("gmoney = {}\n", money_to_text(c)));
     }
@@ -1369,6 +1550,7 @@ pub fn rewrite_start_text(
     cash: Option<f32>,
 ) -> String {
     let mut out = String::with_capacity(text.len() + 32);
+    let mut copies = CopyIndex::default();
     for line in text.lines() {
         if value_of(line, "gmoney").is_some() {
             continue;
@@ -1384,7 +1566,8 @@ pub fn rewrite_start_text(
                 continue;
             }
         }
-        out.push_str(&rewrite_board_line(line, recipient, owners, shared));
+        let copy = if crate::players::is_board_line(line) { copies.next(line) } else { 0 };
+        out.push_str(&rewrite_board_line(line, recipient, owners, shared, copy));
         out.push('\n');
     }
     if let Some(c) = cash {
@@ -1600,12 +1783,13 @@ pub fn split_weights(removed: &[String], added: &[String], idx: &[usize]) -> Vec
 
 /// Whether vanilla on `sender` was shown `line` (a removed line of its edit) as its partner's, so
 /// it counted that line's loss in its `owed`: the host's plain lines and every `p ` line, not the
-/// sender's own `g ` lines (see `guest_line_prefix`).
-fn shown_as_partner(line: &str, sender: u8, owners: &OwnerBook, shared: bool) -> bool {
+/// sender's own `g ` lines (see `guest_line_prefix`). `owner` is the builder of the removed copy
+/// (`OwnerBook::removal_owners`).
+fn shown_as_partner(line: &str, owner: Option<u8>, sender: u8, shared: bool) -> bool {
     if !line.starts_with("p ") {
         return true;
     }
-    match owners.get(line) {
+    match owner {
         Some(o) if o == sender => false,
         Some(GROUP) => false,
         Some(o) if o == ORPHAN || parked_slot(o).is_some() => true,
@@ -1683,18 +1867,17 @@ pub fn decide_edit(
     shared: bool,
     present_guests: &[u8],
 ) -> EditDecision {
-    let owner_of = |l: &String| owners.get(l);
+    // The builder of each removed copy, in `info.removed` order: the sender's own copy of a line
+    // when it has one (T-106: of two identical lines, the sender's refund takes its own).
+    let rem_owner: Vec<Option<u8>> = owners.removal_owners(&info.removed, sender);
     let is_foreign = |o: Option<u8>| matches!(o, Some(o) if o != sender && is_guest_owner(o));
     let is_parked = |o: Option<u8>| matches!(o, Some(o) if parked_slot(o).is_some());
     let is_orphan = |o: Option<u8>| o == Some(ORPHAN);
     // F16 / D-24: also enter the owed-split path when an edit cuts a parked or orphaned build so
     // the host never silently pockets its `owed` (parked splits across present team; orphan drops).
     let touches_special_owed = info.owed.is_some_and(|v| v > 0.0)
-        && info.removed.iter().any(|l| {
-            let o = owner_of(l);
-            is_parked(o) || is_orphan(o)
-        });
-    if !info.removed.iter().any(|l| is_foreign(owner_of(l))) && !touches_special_owed {
+        && rem_owner.iter().any(|&o| is_parked(o) || is_orphan(o));
+    if !rem_owner.iter().any(|&o| is_foreign(o)) && !touches_special_owed {
         return EditDecision::Plain;
     }
     let add_to = |out: &mut Vec<(u8, f32)>, o: u8, v: f32| match out.iter_mut().find(|(p, _)| *p == o) {
@@ -1706,7 +1889,7 @@ pub fn decide_edit(
     let mut counted_mask = vec![false; info.removed.len()];
     if let Some(owed) = info.owed.filter(|v| *v > 0.0) {
         let counted: Vec<usize> =
-            (0..info.removed.len()).filter(|&i| shown_as_partner(&info.removed[i], sender, owners, shared)).collect();
+            (0..info.removed.len()).filter(|&i| shown_as_partner(&info.removed[i], rem_owner[i], sender, shared)).collect();
         if counted.is_empty() {
             // Nothing here vanilla can have counted (texts that did not match): the host keeps it.
             if !shared {
@@ -1719,7 +1902,7 @@ pub fn decide_edit(
             for (&i, wi) in counted.iter().zip(&w) {
                 counted_mask[i] = true;
                 let share = (f64::from(owed) * wi / total) as f32;
-                match owner_of(&info.removed[i]) {
+                match rem_owner[i] {
                     o if is_foreign(o) => add_to(&mut credit, o.unwrap_or_default(), share),
                     // D-24 / F16: away player's build refund splits equally among present team.
                     o if is_parked(o) => {
@@ -1756,8 +1939,14 @@ pub fn decide_edit(
     };
     // The sale check sees only what `owed` did not count.
     let sources = piece_sources(&info.removed, &info.added);
-    let removed: Vec<String> =
-        info.removed.iter().zip(&counted_mask).filter(|(_, c)| !**c).map(|(l, _)| l.clone()).collect();
+    let (removed, removed_owner): (Vec<String>, Vec<Option<u8>>) = info
+        .removed
+        .iter()
+        .zip(&rem_owner)
+        .zip(&counted_mask)
+        .filter(|(_, c)| !**c)
+        .map(|((l, o), _)| (l.clone(), *o))
+        .unzip();
     let added: Vec<String> = info
         .added
         .iter()
@@ -1768,8 +1957,7 @@ pub fn decide_edit(
     let pairs = pair_similar(&removed, &added);
     let mut sold: Vec<u8> = Vec::new();
     let mut other_change = added.len() > pairs.iter().flatten().count();
-    for (l, p) in removed.iter().zip(&pairs) {
-        let o = owner_of(l);
+    for (&o, p) in removed_owner.iter().zip(&pairs) {
         match (p, is_foreign(o)) {
             (None, true) => sold.push(o.unwrap_or_default()),
             (Some(_), true) => {}
@@ -1827,16 +2015,25 @@ pub fn accepted_transfers(transfers: Vec<Transfer>, refused: &[u32]) -> (Vec<Tra
 /// queued edits, so the list the tick re-derives can show the batch's new lines (seen live) and
 /// lack the lines it removes, next to the host's change. Those are the batch's, measured when it
 /// finishes: the new lines are left out of both lists, the removed ones are kept in `after`.
+/// A removed line already gone from both lists (vanilla applied the batch's removal before the
+/// tick read its list: a guest refunding its own build) is put in both, so the host's change
+/// leaves its builder in the book and the batch measures the removal (T-106 side finding: the
+/// host never logged `batch from player N done` for a guest's own refund). Identical lines are
+/// counted: the batch's new copies leave the lists, not every copy of the text.
 pub fn host_change_lists(
     tick_before: &[String],
     tick_after: &[String],
     batch_adds: &[String],
     batch_removes: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let before: Vec<String> = tick_before.iter().filter(|l| !batch_adds.contains(l)).cloned().collect();
-    let mut after: Vec<String> = tick_after.iter().filter(|l| !batch_adds.contains(l)).cloned().collect();
+    let mut before: Vec<String> = multiset_minus(tick_before, batch_adds).into_iter().cloned().collect();
+    let mut after: Vec<String> = multiset_minus(tick_after, batch_adds).into_iter().cloned().collect();
     for l in batch_removes {
-        if before.contains(l) && !after.contains(l) {
+        let (b, a) = (count_of(&before, l), count_of(&after, l));
+        if b > a {
+            after.push(l.clone());
+        } else if b == 0 && a == 0 {
+            before.push(l.clone());
             after.push(l.clone());
         }
     }
@@ -1857,16 +2054,33 @@ pub fn batch_base_after_host_tick(
     host_after: &[String],
     owners: &OwnerBook,
 ) -> Vec<String> {
-    let host_removed: Vec<&String> = host_before.iter().filter(|l| !host_after.contains(l)).collect();
+    let host_removed: Vec<&String> = multiset_minus(host_before, host_after);
     let piece_of_removed =
         |l: &String| host_removed.iter().any(|r| line_kind(r) == line_kind(l) && similarity(r, l) > 0);
+    // Identical lines are counted (T-106): a copy `host_before` held stays in the base while the
+    // old base held that many copies; a copy beyond `host_before` is new.
+    let counts = |list: &[String]| {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for l in list {
+            *m.entry(l.clone()).or_insert(0) += 1;
+        }
+        m
+    };
+    let take = |m: &mut HashMap<String, usize>, l: &str| match m.get_mut(l) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    };
+    let (mut before_left, mut old_left) = (counts(host_before), counts(old_base));
     host_after
         .iter()
         .filter(|l| {
-            if host_before.contains(l) {
-                old_base.contains(l)
+            if take(&mut before_left, l) {
+                take(&mut old_left, l)
             } else {
-                owners.get(l).is_some() || piece_of_removed(l)
+                owners.count(l) > 0 || piece_of_removed(l)
             }
         })
         .cloned()
@@ -2374,8 +2588,8 @@ mod tests {
         }
         // D-24 / F16: selling a parked build splits its refund equally among every present player
         // (host + active guests); a group build splits among active guests.
-        assert!(!shown_as_partner(ZB, 1, &b, false));
-        assert!(shown_as_partner(ZA, 1, &b, true));
+        assert!(!shown_as_partner(ZB, b.get(ZB), 1, false));
+        assert!(shown_as_partner(ZA, b.get(ZA), 1, true));
         let shares = host_refund_shares(&[(ZB.to_string(), Some(GROUP))], &[], &[1, 2]);
         assert_eq!(shares.len(), 2);
         assert!((shares.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-9);
@@ -3790,5 +4004,182 @@ mod tests {
         g2.apply_change(&[away_wall.clone()], &[host_chained.clone(), away_snapped.clone()], 2);
         assert_eq!(g2.get(&away_snapped), Some(1));
         assert_eq!(g2.get(&host_chained), Some(2));
+    }
+
+    // ---- T-106: identical board lines (a host zone snapped exactly onto a guest's zone) ----
+
+    /// P4's zone in the v0.1.6 test 4c, and the host's identical copy of it.
+    const L4C: &str = "p zone = 4 13719.676 10811.434 14181.428 10811.434 14181.428 10442.032 13719.676 10442.032 1 1 1 1";
+    const W4C: &str = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
+    const G4C: &str = "p garrison = 14019.649 9889.729 1";
+
+    /// A host Plan with P4's garrison and zone, the host's wall, then the host's copy of the zone
+    /// at the end (`second` = how vanilla marked that copy).
+    fn plan_4c(second: &str) -> String {
+        format!("money = 1\ng {}\ng {}\n{W4C}\n{second} {}\n", &G4C[2..], &L4C[2..], &L4C[2..])
+    }
+
+    fn zone_prefixes(text: &str) -> Vec<String> {
+        text.lines().filter(|l| l.ends_with(&L4C[2..])).map(|l| l[..2].to_string()).collect()
+    }
+
+    #[test]
+    fn t106_each_owner_gets_exactly_one_own_copy_of_identical_lines() {
+        // P4 (player 3) owns one copy; the host built the other.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 3);
+        b.set(L4C, 3);
+        for second in ["g", "p"] {
+            for shared in [false, true] {
+                let t = rewrite_plan_text(&plan_4c(second), 3, &b, shared, &RecipientVals::default());
+                assert_eq!(zone_prefixes(&t), vec!["g ", "p "], "{second} shared={shared}: {t}");
+                let other = rewrite_plan_text(&plan_4c(second), 2, &b, false, &RecipientVals::default());
+                assert_eq!(zone_prefixes(&other), vec!["p ", "p "], "{other}");
+            }
+        }
+        // The battle-start text counts copies the same way.
+        let s = rewrite_start_text(&plan_4c("g"), 3, &b, false, None, None);
+        assert_eq!(zone_prefixes(&s), vec!["g ", "p "], "{s}");
+        // Two guests with identical lines: the second guest's copy is a new copy, its own.
+        let mut two = OwnerBook::default();
+        assert!(two.apply_change(&[], &lines(&[L4C]), 1).is_empty());
+        assert!(two.apply_change(&lines(&[L4C]), &lines(&[L4C, L4C]), 2).is_empty());
+        assert_eq!(two.owners_of(L4C), &[1, 2]);
+        assert_eq!((two.len(), two.lines_of(1).len(), two.lines_of(2).len()), (2, 1, 1));
+        let text = format!("money = 1\ng {}\ng {}\n", &L4C[2..], &L4C[2..]);
+        let to1 = rewrite_plan_text(&text, 1, &two, false, &RecipientVals::default());
+        let to2 = rewrite_plan_text(&text, 2, &two, false, &RecipientVals::default());
+        assert_eq!(zone_prefixes(&to1), vec!["g ", "p "]);
+        assert_eq!(zone_prefixes(&to2), vec!["p ", "g "]);
+        // The same in the save snapshot's owner order and the reprice owner keys (copy k = book k).
+        assert_eq!((two.nth(L4C, 0), two.nth(L4C, 1), two.nth(L4C, 2)), (Some(1), Some(2), None));
+    }
+
+    #[test]
+    fn t106_a_refund_removes_the_refunders_copy_and_leaves_the_other() {
+        // Host + P4: P4's refund (`- p L`) takes P4's copy; the host's copy stays the host's.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 3);
+        b.set(L4C, 3);
+        let removed = b.apply_change(&lines(&[G4C, L4C]), &lines(&[G4C]), 3);
+        assert_eq!(removed, vec![(L4C.to_string(), Some(3))]);
+        assert_eq!(b.count(L4C), 0);
+        // Vanilla removed the first copy; the one left is the host's, shown as a partner line.
+        let t = rewrite_plan_text(&format!("money = 1\ng {}\n{W4C}\n{L4C}\n", &G4C[2..]), 3, &b, false, &RecipientVals::default());
+        assert_eq!(zone_prefixes(&t), vec!["p "], "{t}");
+        // Two guests: P3's refund takes P3's copy even though P2's is first in the book.
+        let mut two = OwnerBook::default();
+        two.add(L4C, 1);
+        two.add(L4C, 2);
+        let removed = two.apply_change(&lines(&[L4C, L4C]), &lines(&[L4C]), 2);
+        assert_eq!(removed, vec![(L4C.to_string(), Some(2))]);
+        assert_eq!(two.owners_of(L4C), &[1]);
+        // The host deleting one of two copies (the owned list keeps P4's copy) leaves P4's.
+        let mut h = OwnerBook::default();
+        h.set(L4C, 3);
+        assert!(h.apply_change(&lines(&[L4C]), &lines(&[L4C]), HOST).is_empty());
+        assert_eq!(h.owners_of(L4C), &[3]);
+        // P4 away (D-24): the host's duplicate keeps P4's copy, deleting one copy is the host's
+        // own sale, deleting the last copy is P4's (a parked removal for the team split).
+        let mut p = OwnerBook::default();
+        p.set(L4C, parked_owner(3));
+        let owned = lines(&[L4C]);
+        let one = lines(&[G4C, L4C, W4C]);
+        let dup = lines(&[G4C, L4C, W4C, L4C]);
+        let hc = p.apply_host_change(&owned, &owned, &one, &dup, &[], true, true);
+        assert!(hc.parked_removed.is_empty() && hc.parked_updated.is_empty(), "{hc:?}");
+        assert_eq!(p.owners_of(L4C), &[parked_owner(3)]);
+        let hc = p.apply_host_change(&owned, &owned, &dup, &one, &[], true, false);
+        assert!(hc.parked_removed.is_empty() && hc.parked_updated.is_empty(), "{hc:?}");
+        assert_eq!(p.owners_of(L4C), &[parked_owner(3)]);
+        let gone = lines(&[G4C, W4C]);
+        let hc = p.apply_host_change(&owned, &[], &one, &gone, &[], true, false);
+        assert_eq!(hc.parked_removed, vec![(L4C.to_string(), parked_owner(3))]);
+        assert_eq!(p.count(L4C), 0);
+    }
+
+    #[test]
+    fn t106_no_money_is_attributed_twice_for_identical_lines() {
+        let mut two = OwnerBook::default();
+        two.add(L4C, 1);
+        two.add(L4C, 2);
+        // Shared mode: P3 (2) sells its own copy. Before T-106 the book named P2 (1) the builder,
+        // so P3's own refund was charged back and given to P2.
+        let text = format!("money = {}\n- {L4C}\n", money_to_text(400.0));
+        let e = parse_edit_text(&text);
+        assert_eq!(decide_edit(5, 2, &e, &text, &two, base(300.0), true, &[1, 2]), EditDecision::Plain);
+        assert_eq!(decide_edit(5, 1, &e, &text, &two, base(300.0), true, &[1, 2]), EditDecision::Plain);
+        // Per player: an owed cut of one copy by the other guest goes to that copy's builder once.
+        let cut = format!("money = 1\n- {L4C}\nowed = {}\n", money_to_text(60.0));
+        let e = parse_edit_text(&cut);
+        let mut one = OwnerBook::default();
+        one.set(L4C, 1);
+        match decide_edit(6, 2, &e, &cut, &one, base(300.0), false, &[1, 2]) {
+            EditDecision::Move { transfer, .. } => assert_eq!(transfer.credit, vec![(1, 60.0)]),
+            d => panic!("{d:?}"),
+        }
+        // Both copies in one shared edit: one is the seller's own, so the sale is refused, not
+        // charged twice.
+        let both = format!("money = {}\n- {L4C}\n- {L4C}\n", money_to_text(500.0));
+        let e = parse_edit_text(&both);
+        assert!(matches!(decide_edit(7, 2, &e, &both, &two, base(300.0), true, &[1, 2]), EditDecision::Refuse(_)));
+        // The host selling one copy: one builder's share, the whole refund once.
+        let mut h = two.clone();
+        let removed = h.apply_change(&lines(&[L4C, L4C]), &lines(&[L4C]), HOST);
+        assert_eq!(removed.len(), 1);
+        let shares = host_refund_shares(&removed, &[], &[1, 2]);
+        assert_eq!(shares, vec![(1, 1.0)]);
+        assert_eq!(h.owners_of(L4C), &[2]);
+    }
+
+    #[test]
+    fn t106_a_guests_own_refund_seen_by_a_host_tick_is_measured_by_its_batch() {
+        // P4's batch removes its zone; vanilla applied the removal before the host's planning tick
+        // read the owned list, so the zone is in neither of the tick's lists.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 3);
+        b.set(L4C, 3);
+        let batch_before = lines(&[G4C, L4C]);
+        let (hb, ha) = host_change_lists(&lines(&[G4C]), &lines(&[G4C]), &[], &lines(&[L4C]));
+        assert_eq!((hb.clone(), ha.clone()), (lines(&[G4C, L4C]), lines(&[G4C, L4C])));
+        assert!(b.apply_change(&hb, &ha, HOST).is_empty());
+        assert_eq!(b.get(L4C), Some(3), "the host's tick leaves P4's zone to the batch");
+        let base = batch_base_after_host_tick(&batch_before, &hb, &ha, &b);
+        assert_eq!(base, batch_before);
+        // The batch then sees the removal with its builder (`Plan: batch from player 3 done`).
+        assert_eq!(b.apply_change(&base, &lines(&[G4C]), 3), vec![(L4C.to_string(), Some(3))]);
+        // A guest's identical copy added during a host tick stays the batch's, and the old copy
+        // keeps its builder.
+        let mut two = OwnerBook::default();
+        two.set(L4C, 1);
+        for tick_before in [lines(&[L4C]), lines(&[L4C, L4C])] {
+            let mut t = two.clone();
+            let (hb, ha) = host_change_lists(&tick_before, &lines(&[L4C, L4C]), &lines(&[L4C]), &[]);
+            t.apply_change(&hb, &ha, HOST);
+            assert_eq!(t.owners_of(L4C), &[1]);
+            let base = batch_base_after_host_tick(&lines(&[L4C]), &hb, &ha, &t);
+            assert_eq!(base, lines(&[L4C]));
+            t.apply_change(&base, &lines(&[L4C, L4C]), 2);
+            assert_eq!(t.owners_of(L4C), &[1, 2]);
+        }
+    }
+
+    #[test]
+    fn t106_book_sync_lists_count_copies() {
+        let mut b = OwnerBook::default();
+        b.add(L4C, 1);
+        b.add(L4C, parked_owner(3));
+        let board = lines(&[L4C, L4C, L4C]);
+        // One copy in the real owned list: the other is missing (once, not per line).
+        let (desired, added) = b.desired_vanilla_owned_lines(&lines(&[L4C]), &board).unwrap();
+        assert_eq!((desired.len(), added), (2, lines(&[L4C])));
+        assert!(b.desired_vanilla_owned_lines(&lines(&[L4C, L4C]), &board).is_none());
+        // Hidden away copy: copy 1 of the owned list is the away player's.
+        let (keep, extra) = b.effective_vanilla_owned_lines(&lines(&[L4C, L4C]), &board, true);
+        assert_eq!((keep, extra), (vec![true, false], vec![]));
+        assert_eq!(b.snapshot_extra_owned(&lines(&[L4C]), &board), lines(&[L4C]));
+        assert_eq!(b.reassign(parked_owner(3), 3), 1);
+        assert_eq!(b.owners_of(L4C), &[1, 3]);
+        assert_eq!(b.removal_owners(&lines(&[L4C, L4C, L4C]), 3), vec![Some(3), Some(1), None]);
     }
 }

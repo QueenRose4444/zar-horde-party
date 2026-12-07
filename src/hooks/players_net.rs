@@ -92,7 +92,7 @@ pub fn handle(is_host: bool, sender_id: u8, payload: &[u8]) -> bool {
                 && let Some(entries) = protocol::decode_owner_map(payload)
             {
                 let n = entries.len();
-                state::lock().owner_map = entries.into_iter().collect();
+                state::lock().owner_map = players::owner_map_from(&entries);
                 if crate::logger::verbose() {
                     mod_log!("Owner map from the host: {n} build line(s).");
                 }
