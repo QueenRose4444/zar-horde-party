@@ -847,8 +847,10 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
     out
 }
 
-/// After vanilla processed `b`'s edits: record ownership, refused seqs and money moves.
-unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
+/// After vanilla processed `b`'s edits: record ownership, refused seqs and money moves. Returns the
+/// owner keys whose owned lines the batch added, removed or re-owned (B-REPRICE: a sale or a move,
+/// not a reprice).
+unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) -> Vec<u8> {
     let sender = b.sender;
     // A sender who left while its batch was open (review finding 4): even if a newcomer has its
     // slot now, the batch's new lines are nobody's and nothing of it goes to that slot.
@@ -857,6 +859,8 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
         mod_log!("Plan: batch of player {sender}, who left before vanilla processed it, finished as nobody's.");
     }
     let after = unsafe { game::read_string_list(rva::OWNED_LINES) };
+    // B-REPRICE: each line's builder before the book takes the batch in.
+    let keyed_before = keyed_lines(st, &b.before);
     let board_now = if st.owners.has_board_tracked() {
         plan::board_lines_of_text(&unsafe { read_last_board() })
     } else {
@@ -872,6 +876,7 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
     {
         mark_partner_index_dirty();
     }
+    let touched = plan::owners_with_changed_lines(&keyed_before, &keyed_lines(st, &after));
     // The batch's Plan showed its new lines as the sender's (owners_for_plans); if one went to
     // another builder (a moved or cut line keeps its builder), send the Plan again.
     let reowned = after.iter().any(|l| !b.before.contains(l) && st.owners.get(l) != Some(sender));
@@ -950,6 +955,7 @@ unsafe fn finish_batch(st: &mut ModState, b: PlanBatch) {
             st.owners.lines_of(sender).len()
         );
     }
+    touched
 }
 
 /// Feed one queued edit to vanilla's case 0xe (appends to 0x734128, sets 0x7345a8).
@@ -1297,11 +1303,18 @@ unsafe fn unit_values_by_builder(keys: &[u8], ctx: *mut c_void, want: &dyn Fn(u8
 /// Owner key of every owned-list line, in list order (copy k of identical lines: the book's k-th
 /// builder, T-106).
 fn owner_keys(st: &ModState) -> Vec<u8> {
+    owner_keys_of(st, &unsafe { game::read_string_list(rva::OWNED_LINES) })
+}
+
+/// Owner key of each of `lines` (an owned list), in order, by the book as it is now.
+fn owner_keys_of(st: &ModState, lines: &[String]) -> Vec<u8> {
     let mut copies = plan::CopyIndex::default();
-    unsafe { game::read_string_list(rva::OWNED_LINES) }
-        .iter()
-        .map(|l| st.owners.nth(l, copies.next(l)).unwrap_or(UNKNOWN_OWNER))
-        .collect()
+    lines.iter().map(|l| st.owners.nth(l, copies.next(l)).unwrap_or(UNKNOWN_OWNER)).collect()
+}
+
+/// `lines` paired with their owner keys (`owner_keys_of`).
+fn keyed_lines(st: &ModState, lines: &[String]) -> Vec<(String, u8)> {
+    lines.iter().cloned().zip(owner_keys_of(st, lines)).collect()
 }
 
 /// Per-builder change of unit value since the last check; `None` when there was no last check.
@@ -1322,6 +1335,13 @@ fn value_deltas(base: &[(u8, f32)], now: &[(u8, f32)]) -> Option<Vec<(u8, f32)>>
 /// `sub_1403ed700` call (0x1403ed7a0, charged or not) and after a guest batch (0x14039c203). Kept
 /// with one guest too, so the base is current when a second one joins (review finding 8).
 unsafe fn rebase_unit_values(ctx: *mut c_void) -> Option<Vec<(u8, f32)>> {
+    let (base, now) = unsafe { rebase_unit_values_measured(ctx) }?;
+    value_deltas(&base, &now)
+}
+
+/// `rebase_unit_values`, giving the old base and the new measure themselves (`(base, now)`; the
+/// base is empty when there was no last check). `None` when nothing was measured.
+unsafe fn rebase_unit_values_measured(ctx: *mut c_void) -> Option<(Vec<(u8, f32)>, Vec<(u8, f32)>)> {
     let keys = {
         let st = state::lock();
         if st.active_guests().is_empty() && !st.owners.has_parked() {
@@ -1331,9 +1351,32 @@ unsafe fn rebase_unit_values(ctx: *mut c_void) -> Option<Vec<(u8, f32)>> {
     };
     let now = unsafe { unit_values_by_builder(&keys, ctx, &|_| true) };
     let mut st = state::lock();
-    let deltas = value_deltas(&st.reprice_base, &now);
-    st.reprice_base = now;
-    deltas
+    let base = std::mem::replace(&mut st.reprice_base, now.clone());
+    Some((base, now))
+}
+
+/// B-REPRICE (T-119): after a guest batch, vanilla re-takes its partner base (0x14039bfac..
+/// 0x14039c203) without billing anyone: right in 2P, where the only partner is the sender, who paid
+/// for its own units locally. With several guests, the sender's edit can change ANOTHER guest's
+/// unit values (a zone sold around its garrison): that guest is charged (dearer) or credited
+/// (cheaper) here, as vanilla charges a unit's owner for anyone else's edit. The host's own units
+/// are not in the owned list (vanilla charged them at 0x14039bf8f); away units go through the
+/// D-24 bracket. `touched` = owner keys whose owned lines the batch added, removed or re-owned.
+unsafe fn settle_batch_reprice(ctx: *mut c_void, sender: u8, touched: &[u8]) {
+    let Some((base, now)) = (unsafe { rebase_unit_values_measured(ctx) }) else { return };
+    let mut st = state::lock();
+    let guests = st.active_guests();
+    let charges = plan::guest_batch_reprice(&base, &now, sender, &guests, touched);
+    if charges.is_empty() {
+        return;
+    }
+    for &(k, d) in &charges {
+        unsafe { add_to(&mut st, k, Field::Reprice, d) };
+        mod_log!("Plan: reprice {d:+.2} of player {k}'s units after player {sender}'s edit charged to player {k}.");
+    }
+    drop(st);
+    // The batch's Plan is already out: send a fresh one with the new reprice.
+    unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
 }
 
 /// `sub_1403ed700(charge, ctx)`: vanilla's reprice of all guest units after a host edit. With
@@ -1997,23 +2040,24 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 let mut b = st.plan_batch.take().unwrap();
                 // B-DUP notices go after the Plan that carries the refusal (sent inside the tick), so
                 // they show after vanilla's own "your last change was undone" line on the guest.
-                let notes = (b.sender, std::mem::take(&mut b.notices), b.orphaned);
-                unsafe { finish_batch(&mut st, b) };
-                Some(notes)
+                let (sender, notices, orphaned) = (b.sender, std::mem::take(&mut b.notices), b.orphaned);
+                let touched = unsafe { finish_batch(&mut st, b) };
+                Some((sender, notices, orphaned, touched))
             }
             None => None,
         }
     };
-    if let Some((sender, notes, orphaned)) = finished.as_ref() {
+    if let Some((sender, notes, orphaned, _)) = finished.as_ref() {
         for n in notes.iter().filter(|_| !*orphaned) {
             mod_log!("Plan: told player {sender}: {n}");
             let pkt = crate::protocol::wrap_envelope(0, 0, &crate::protocol::encode_notice(n));
             unsafe { transport::host_send_raw_to_peer(*sender, &pkt) };
         }
     }
-    if finished.is_some() {
-        // Vanilla re-takes its guest unit total after a batch (0x14039c203); so does the split.
-        unsafe { rebase_unit_values(ctx) };
+    if let Some((sender, _, _, touched)) = finished.as_ref() {
+        // Vanilla re-takes its guest unit total after a batch (0x14039c203); so does the split,
+        // charging any other guest whose units the batch repriced (B-REPRICE).
+        unsafe { settle_batch_reprice(ctx, *sender, touched) };
     }
     let try_start = {
         let mut st = state::lock();
