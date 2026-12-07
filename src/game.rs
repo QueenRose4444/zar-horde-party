@@ -236,6 +236,12 @@ pub mod rva {
     /// it paid a guest batch's own-value change: `LOCAL_MONEY -= v150` (0x14039bf8f), `v150` =
     /// `FN_OWN_UNITS_VALUE` after the batch (0x14039bf63) minus before it (0x14039a3f0).
     pub const RET_COOP_BATCH_FLASH: usize = 0x39bf9f;
+    /// `sub_14029dac0(plot i64, type u8, ctx) -> bool`: the plot/area type pick (planning UI:
+    /// `sub_1403fb9b0`, `sub_1404c0310`). Returns early (no money) when `BATTLE_PHASE` != 0. Flushes
+    /// the zone rebuild, measures `FN_OWN_UNITS_VALUE` before (0x14029dc7c), sets the plot's type,
+    /// measures again (0x14029de60) and does `LOCAL_MONEY -= after - before` (0x14029de79), then
+    /// removes the unit `sub_140285740` found on the plot, if any (no refund). T-82 (v0.1.6).
+    pub const FN_PLOT_PICK: usize = 0x29dac0;
 
     // Return addresses inside callers of swap_partner_stock & apply_battle_cmd
     pub const RET_BATTLE_START_SWAP_IN: usize = 0x36e7ef;
@@ -869,6 +875,14 @@ pub const HOOK_SPECS: &[HookSpec] = &[
         prologue: &[
             0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98,
             0x04, 0x00, 0x00,
+        ],
+    },
+    HookSpec {
+        name: "plot_pick",
+        rva: rva::FN_PLOT_PICK,
+        prologue: &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00, 0x66,
+            0x0F, 0x29, 0xB4, 0x24, 0xB0, 0x00, 0x00, 0x00,
         ],
     },
     HookSpec {

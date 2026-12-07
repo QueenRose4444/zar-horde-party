@@ -892,6 +892,27 @@ pub fn reclaim(
     out
 }
 
+/// T-63 (v0.1.6): `reclaim` writes a displaced player's `REASSIGN ... -> fresh (cash=...)` line with
+/// `cfg.fresh_cash` (fresh money for the new player count), but the host gives what
+/// `coop_save::displaced_new_cash` works out (with `money_rescale = recompute` and a changed player
+/// count: fresh money for the count the money is kept at). Rewrite the cash of the last such line
+/// for `session` to `cash`, the amount actually given. Returns false when there is no such line.
+pub fn set_reassign_fresh_cash(log: &mut [String], session: u8, cash: f64) -> bool {
+    const FRESH: &str = "-> fresh (cash=";
+    let head = format!("REASSIGN session={session} ");
+    for l in log.iter_mut().rev() {
+        if !l.starts_with(&head) {
+            continue;
+        }
+        let Some(i) = l.find(FRESH) else { continue };
+        let start = i + FRESH.len();
+        let Some(len) = l[start..].find(',') else { continue };
+        l.replace_range(start..start + len, &format!("{cash:.2}"));
+        return true;
+    }
+    false
+}
+
 /// Battle start: every provisional takeover becomes final.
 pub fn confirm(assignment: &Assignment) -> Assignment {
     confirm_where(assignment, |_| true)
@@ -2196,5 +2217,45 @@ mod tests {
             "expected real fresh cash in REASSIGN log, got: {:?}",
             after.log
         );
+    }
+
+    #[test]
+    fn reassign_line_shows_the_fresh_cash_actually_given_after_a_count_change() {
+        // T-63: money_rescale = recompute, the player count changed (4 -> 3 here: the host keeps
+        // the money at the old count, target_n = n_old = 4). The join builds its AssignConfig
+        // with fresh(n_new) = fresh(3), but the displaced player is given fresh(target_n).
+        let fresh = |n: u32| 12000.0 / f64::from(n);
+        let (n_new, n_old) = (3u32, 4u32);
+        let rescale_ok = true;
+        let target_n = if rescale_ok { n_old } else { n_new };
+        let book = sample_4p_book();
+        let mut cfg = cfg_takeover();
+        cfg.fresh_cash = fresh(n_new);
+        let initial = assign(
+            &book,
+            &[
+                joiner(0, Some(STEAM_HOST), "Rose", false),
+                joiner(1, Some(STEAM_P2), "Alice", false),
+                joiner(2, Some(STEAM_P3), "Bob", false),
+                joiner(3, Some(STEAM_SAM), "Sam", true),
+            ],
+            &cfg,
+        );
+        let after = reclaim(&book, &initial, &joiner(4, Some(LOCAL_P4), "Carol", true), &cfg);
+        let (dpid, dnew) = after.per_joiner[3];
+        assert!(matches!(dnew, Outcome::Fresh { .. }));
+        let (given, _) = crate::coop_save::displaced_new_cash(dnew, None, n_old, target_n, rescale_ok, false, Some(fresh(target_n)), None)
+            .expect("fresh terms given");
+        assert_eq!(given, 3000.0);
+        let mut log = after.log.clone();
+        let line = |log: &[String]| log.iter().find(|l| l.starts_with("REASSIGN session=3 ")).cloned().unwrap_or_default();
+        // What v0.1.5 printed: fresh(n_new), not what the player got.
+        assert!(line(&log).contains("-> fresh (cash=4000.00, no absent slot)"), "{log:?}");
+        assert!(set_reassign_fresh_cash(&mut log, dpid, given));
+        assert!(line(&log).contains("-> fresh (cash=3000.00, no absent slot)"), "{log:?}");
+        assert_eq!(log.len(), after.log.len());
+        // Other sessions' lines and a missing line are left alone.
+        assert!(!set_reassign_fresh_cash(&mut log, 1, 1.0));
+        assert_eq!(log.iter().filter(|l| l.contains("cash=1.00")).count(), 0);
     }
 }

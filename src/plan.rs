@@ -1888,6 +1888,48 @@ pub fn keyed_deltas(before: &[(u8, f32)], after: &[(u8, f32)], excluded: &[u8]) 
         .collect()
 }
 
+/// What to do with vanilla's guest-unit reprice of a host edit when the per-builder split was not
+/// accepted (`reprice_split` is `None`), T-85 (v0.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsplitReprice {
+    /// The edit removed or sold an away (parked) build: vanilla's reprice is (part of) that build's
+    /// units leaving the guest set, not a reprice anyone owes. Nobody is charged; debug line only.
+    ParkedEdit,
+    /// The mod's own per-builder measure of the same call shows no present guest's units changed
+    /// value: vanilla's reprice is away units it still counted at its last base (the first host
+    /// edit after a player left: their units are hidden now, so vanilla sees them vanish). Nobody
+    /// is charged; debug line only.
+    NoGuestChange,
+    /// One guest in the game: it is all theirs.
+    SoleGuest(u8),
+    /// Several guests and no way to split it: nobody is charged, WARN.
+    Warn,
+}
+
+/// T-85: decide `UnsplitReprice`.
+/// - `parked_removed`: the host's edit removed at least one away build line
+///   (`HostChange::parked_removed`);
+/// - `deltas`: the per-builder value changes `detour_reprice_calc` measured for this reprice and
+///   could not match to vanilla's total (`None` = not measured). A guest missing from it is 0.
+///
+/// Both quiet cases are checked before the one-guest rule: with one guest and an away build's
+/// units leaving vanilla's view, the whole away value would otherwise be charged (negative: paid)
+/// to that guest, which breaks the team total.
+pub fn unsplit_reprice(guests: &[u8], parked_removed: bool, deltas: Option<&[(u8, f32)]>) -> UnsplitReprice {
+    if parked_removed {
+        return UnsplitReprice::ParkedEdit;
+    }
+    let guest_delta = |g: u8| deltas.and_then(|d| d.iter().find(|e| e.0 == g)).map_or(0.0, |e| e.1);
+    if deltas.is_some() && guests.iter().all(|&g| guest_delta(g).abs() < REPRICE_EPS) {
+        return UnsplitReprice::NoGuestChange;
+    }
+    if let [g] = guests {
+        UnsplitReprice::SoleGuest(*g)
+    } else {
+        UnsplitReprice::Warn
+    }
+}
+
 /// Which of a guest's planning values a money move changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoneyField {
@@ -1985,6 +2027,29 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].0, p4);
         assert!((d[0].1 + 34.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unsplit_reprice_of_an_away_removal_is_skipped_quietly() {
+        // T-85, v0.1.5 live2 test 2: the host deleted away P4's zone with P2 and P3 present;
+        // vanilla's reprice -447.4 (minus P4's whole away value) could not be split. Quiet skip.
+        let p4 = parked_owner(3);
+        let live2: &[(u8, f32)] = &[(1, 0.0), (2, 0.0), (p4, 0.0)];
+        assert_eq!(unsplit_reprice(&[1, 2], true, Some(live2)), UnsplitReprice::ParkedEdit);
+        // With one guest the old rule would have handed that guest P4's 447.4: skipped too.
+        assert_eq!(unsplit_reprice(&[1], true, None), UnsplitReprice::ParkedEdit);
+        // v0.1.6 live: P4 left, then the host's first edit (a garrison placed nowhere near any
+        // guest build): vanilla's reprice -583.6 = P4's units leaving its view, nobody's changed.
+        assert_eq!(unsplit_reprice(&[1, 2], false, Some(live2)), UnsplitReprice::NoGuestChange);
+        assert_eq!(unsplit_reprice(&[1], false, Some(&[(1, 0.004), (p4, 0.0)])), UnsplitReprice::NoGuestChange);
+        // A guest's units did change and it still could not be split: as before.
+        let real: &[(u8, f32)] = &[(1, -33.2), (2, 0.0), (p4, 0.0)];
+        assert_eq!(unsplit_reprice(&[1, 2], false, Some(real)), UnsplitReprice::Warn);
+        assert_eq!(unsplit_reprice(&[1], false, Some(real)), UnsplitReprice::SoleGuest(1));
+        // Not measured: the one-guest rule and the WARN stay as they were.
+        assert_eq!(unsplit_reprice(&[2], false, None), UnsplitReprice::SoleGuest(2));
+        assert_eq!(unsplit_reprice(&[1, 2], false, None), UnsplitReprice::Warn);
+        assert_eq!(unsplit_reprice(&[], false, None), UnsplitReprice::Warn);
     }
 
     const ZA: &str = "p zone = 3 11029.544 11491.918 11105.043 11552.317 11135.242 11452.659 1 1 1";

@@ -1219,6 +1219,10 @@ unsafe fn on_guest_joined_inner(pid: u8, deferred: bool) {
                         }
                         return;
                     };
+                    // T-63: the REASSIGN line shows what the displaced player is given.
+                    if matches!(dnew, Outcome::Fresh { .. }) {
+                        coop_book::set_reassign_fresh_cash(&mut log, dpid, new_cash);
+                    }
                     let moved = st.owners.reassign(dpid, pid);
                     st.reassign_reprice_base(dpid, pid);
                     owners_changed = true;

@@ -31,6 +31,8 @@ type FnShareCheck = unsafe extern "C" fn(u8, *mut c_void);
 type FnSettingsHash = unsafe extern "C" fn() -> u64;
 type FnRepriceCalc = unsafe extern "C" fn(u8, *mut c_void) -> f32;
 type FnOwnUnitsValue = unsafe extern "C" fn(*mut c_void) -> f64;
+/// `sub_14029dac0(plot, type, ctx)`: returns a bool in AL; the whole RAX is passed back.
+type FnPlotPick = unsafe extern "C" fn(i64, u8, *mut c_void) -> u64;
 type FnSyncOwnedLines =
     unsafe extern "C" fn(*const OdinSlice<OdinSlice<u8>>, *const OdinSlice<u8>, *mut c_void);
 
@@ -73,6 +75,7 @@ pub fn reset_session() {
     OWNED_LINES_DIRTY.store(false, Ordering::SeqCst);
     PARTNER_INDEX_FOR_BATTLE.store(false, Ordering::SeqCst);
     LAST_COOP_TICK_PLANNING.store(false, Ordering::SeqCst);
+    *UNSPLIT_DELTAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// True while the stage is actively in planning (not in battle and not on results).
@@ -938,7 +941,20 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
         }
     }
     let split = st.reprice_split.take();
+    let unsplit_deltas = UNSPLIT_DELTAS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let (dg, dr, dp) = (gift - snap.gift, rgift - snap.rgift, reprice - snap.reprice);
+    // Take vanilla's own change to the resident guest's values back now, before anything below
+    // adds to them: the split of an away build's refund (`add_to` -> `COOP_GIFT` for the resident)
+    // used to run first and be wiped by this reset when the same tick also had a vanilla reprice
+    // (`dp != 0`), so the resident guest lost its share (v0.1.6 live: 279.02 of an 837.07 refund).
+    // Everything vanilla did here is handed out again below from `dg`, `dr` and `dp`.
+    if dg != 0.0 || dr != 0.0 || dp != 0.0 {
+        unsafe {
+            wr(rva::COOP_GIFT, snap.gift);
+            wr(rva::COOP_RGIFT, snap.rgift);
+            wr(rva::COOP_REPRICE, snap.reprice);
+        }
+    }
     let guests = st.active_guests();
     let has_parked_now = st.owners.has_parked();
 
@@ -1064,15 +1080,15 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     if dg == 0.0 && dr == 0.0 && dp == 0.0 {
         return;
     }
-    unsafe {
-        wr(rva::COOP_GIFT, snap.gift);
-        wr(rva::COOP_RGIFT, snap.rgift);
-        wr(rva::COOP_REPRICE, snap.reprice);
-    }
+    // (Vanilla's own changes to the resident's values were taken back above, right after `dg`,
+    // `dr` and `dp` were read.)
     // Vanilla gives one total for every guest line the host's edit removed: split it by what
     // each line lost (a zone's area, a garrison's units; a cut zone keeps its pieces) over all
     // of them, so a departed builder's share is not handed to someone else (T-27), and a parked
     // builder's share splits equally among every present player (F16 / D-24).
+    let parked_removed_any = !hc.parked_removed.is_empty();
+    let mut parked_removed_owners: Vec<u8> = hc.parked_removed.iter().map(|&(_, o)| o).collect();
+    parked_removed_owners.dedup();
     let mut removed: Vec<(String, Option<u8>)> = hc.owned_removed;
     for (l, po) in hc.parked_removed {
         removed.push((l, Some(po)));
@@ -1120,10 +1136,30 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
                     rp.guest_charges
                 );
             }
-            None if guests.len() == 1 => unsafe { add_to(st, guests[0], Field::Reprice, dp) },
-            None => mod_log!(
-                "WARN: reprice {dp} of guest units after a host edit could not be split by builder; not charged."
-            ),
+            None => match plan::unsplit_reprice(&guests, parked_removed_any, unsplit_deltas.as_deref()) {
+                // T-85: an away build removed in the same edit (e.g. the host deleted an away
+                // player's zone): vanilla's guest-unit reprice is those units leaving, not a charge.
+                plan::UnsplitReprice::ParkedEdit => {
+                    if crate::logger::verbose() {
+                        mod_log!(
+                            "Plan: reprice {dp} of guest units after a host edit that removed away build(s) {parked_removed_owners:?}; not a reprice, not charged."
+                        );
+                    }
+                }
+                // T-85: no present guest's units changed value (the mod's own measure): vanilla's
+                // reprice is away units it still counted, now hidden. Not a charge.
+                plan::UnsplitReprice::NoGuestChange => {
+                    if crate::logger::verbose() {
+                        mod_log!(
+                            "Plan: reprice {dp} of guest units after a host edit, but no present guest's units changed value ({unsplit_deltas:?}): away units leaving vanilla's count; not charged."
+                        );
+                    }
+                }
+                plan::UnsplitReprice::SoleGuest(g) => unsafe { add_to(st, g, Field::Reprice, dp) },
+                plan::UnsplitReprice::Warn => mod_log!(
+                    "WARN: reprice {dp} of guest units after a host edit could not be split by builder; not charged."
+                ),
+            },
         }
     }
 }
@@ -1227,10 +1263,17 @@ unsafe extern "C" fn detour_reprice_calc(charge: u8, ctx: *mut c_void) -> f32 {
                 .map_or(0.0, |d| plan::reprice_counted_total(d, hide_parked));
             mod_log!("Reprice {r} after a host edit; by builder {deltas:?} (sum {total}, hide_parked={hide_parked}).");
         }
+        // T-85: keep a measure that did not match, so `finish_host_tick` can tell a reprice of
+        // away units leaving vanilla's view (no present guest's value moved) from a real one.
+        *UNSPLIT_DELTAS.lock().unwrap_or_else(|e| e.into_inner()) = if accepted.is_none() { deltas } else { None };
         state::lock().reprice_split = accepted;
     }
     r
 }
+
+/// The per-builder measure of the last charged reprice that `accept_reprice_split` did not accept
+/// (T-85); taken by `finish_host_tick`.
+static UNSPLIT_DELTAS: std::sync::Mutex<Option<Vec<(u8, f32)>>> = std::sync::Mutex::new(None);
 
 // ---------------------------------------------------------------- T-76: away builders' reprice share
 
@@ -1371,7 +1414,7 @@ unsafe fn settle_away_credit(what: &str, b0: &AwaySnap, b1: &AwaySnap, money_del
     true
 }
 
-/// A bracket (zone rebuild or co-op tick) is measuring: the other one stays out of it.
+/// A bracket (zone rebuild, plot pick or co-op tick) is measuring: the others stay out of it.
 static AWAY_BRACKET_BUSY: AtomicBool = AtomicBool::new(false);
 static ORIG_ZONE_REBUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REPRICE_FLASH: AtomicUsize = AtomicUsize::new(0);
@@ -1416,6 +1459,49 @@ unsafe extern "C" fn detour_zone_rebuild(ctx: *mut c_void) {
     let money_delta = f64::from(b1.money) - f64::from(b0.money);
     let units_same = b0.units >= 0 && b0.units == b1.units;
     unsafe { settle_away_credit("zone rebuild", &b0, &b1, money_delta, units_same, &[]) };
+}
+
+static ORIG_PLOT_PICK: AtomicUsize = AtomicUsize::new(0);
+
+/// `sub_14029dac0(plot, type, ctx)`, the plot/area type pick (T-82, v0.1.6). Vanilla measures the
+/// own value before (0x14029dc7c) and after (0x14029de60) setting the plot's type and does
+/// `money -= after - before` (0x14029de79); "own" counts the hidden away builds, so an away build
+/// repriced by the pick paid the host. Bracketed exactly like `detour_zone_rebuild`: same arming
+/// (host, planning, `host_controls`, away builds present, not nested), same snaps, same rule. The
+/// pick's own flush of the zone rebuild (0x14029dc63) runs inside this bracket, unbracketed (busy):
+/// its credit is then part of this window's money and own change, so the rule still holds.
+unsafe extern "C" fn detour_plot_pick(plot: i64, kind: u8, ctx: *mut c_void) -> u64 {
+    let orig: FnPlotPick = unsafe { std::mem::transmute(ORIG_PLOT_PICK.load(Ordering::Relaxed)) };
+    let armed = !ctx.is_null()
+        && unsafe { rd::<i64>(rva::BATTLE_PHASE) == 0 }
+        && !AWAY_BRACKET_BUSY.load(Ordering::Relaxed)
+        && host_controls_parked_in_planning();
+    if !armed {
+        return unsafe { orig(plot, kind, ctx) };
+    }
+    AWAY_BRACKET_BUSY.store(true, Ordering::SeqCst);
+    let b0 = unsafe { away_snap(ctx) };
+    let r = unsafe { orig(plot, kind, ctx) };
+    let b1 = unsafe { away_snap(ctx) };
+    AWAY_BRACKET_BUSY.store(false, Ordering::SeqCst);
+    if crate::logger::verbose() {
+        mod_log!(
+            "Plot pick bracket (plot {plot}, type {kind}, picked {}): money {:.2} -> {:.2}, own {:.2} -> {:.2}, units {} -> {}, away {:?} -> {:?}.",
+            r as u8 != 0,
+            b0.money,
+            b1.money,
+            b0.own,
+            b1.own,
+            b0.units,
+            b1.units,
+            b0.parked,
+            b1.parked
+        );
+    }
+    let money_delta = f64::from(b1.money) - f64::from(b0.money);
+    let units_same = b0.units >= 0 && b0.units == b1.units;
+    unsafe { settle_away_credit("plot pick", &b0, &b1, money_delta, units_same, &[]) };
+    r
 }
 
 /// `sub_1403ee1f0(amount, ctx)`, the reprice flash: records the amount when called from the host
@@ -1951,6 +2037,7 @@ pub unsafe fn install() -> Result<usize, String> {
         ("reprice_calc", rva::FN_REPRICE_CALC, detour_reprice_calc as *mut c_void, &ORIG_REPRICE_CALC),
         ("partner_index", rva::FN_PARTNER_INDEX, detour_partner_index as *mut c_void, &ORIG_PARTNER_INDEX),
         ("zone_rebuild", rva::FN_ZONE_REBUILD, detour_zone_rebuild as *mut c_void, &ORIG_ZONE_REBUILD),
+        ("plot_pick", rva::FN_PLOT_PICK, detour_plot_pick as *mut c_void, &ORIG_PLOT_PICK),
         ("reprice_flash", rva::FN_REPRICE_FLASH, detour_reprice_flash as *mut c_void, &ORIG_REPRICE_FLASH),
     ];
     for &(name, fn_rva, detour, slot) in pairs {
