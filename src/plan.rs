@@ -680,7 +680,7 @@ impl OwnerBook {
     /// (None = unknown).
     /// Identical lines are counted (T-106): a list that loses one of two copies removed one copy
     /// (`actor`'s own when it has one, `removal_owners`), and a new copy of a line the book holds
-    /// is one more copy, not a change of the old copy's builder.
+    /// is one more copy, not a change of the old copy's builder (B-DUP: never another player's).
     pub fn apply_change(&mut self, before: &[String], after: &[String], actor: u8) -> Vec<(String, Option<u8>)> {
         let removed: Vec<&String> = multiset_minus(before, after);
         let added: Vec<&String> = multiset_minus(after, before);
@@ -737,33 +737,44 @@ impl OwnerBook {
             }
         }
         // Copies of an added line that the book holds beyond `before` (a D-24 line kept against
-        // `LAST_BOARD`, a parked line hidden from the list) come back into the list: that copy gets
-        // the new builder, as a single line always did, and no copy is added.
-        let mut back: HashMap<&str, (usize, usize)> = HashMap::new();
+        // `LAST_BOARD`, a parked line hidden from the list, or a copy a host tick left out of an
+        // open batch's base) come back into the list. B-DUP: such a copy keeps its builder; a new
+        // copy never takes over another player's copy. A copy of the new builder's own comes back
+        // first; any other copy that is in the list (not parked, not `board_tracked`) comes back as
+        // its builder's; the remaining new copies are the new builder's own. The host's change
+        // (no builder) brings back any copy. Before B-DUP the copy that came back took the new
+        // builder: a host tick that ran before vanilla applied a guest's identical copy left the
+        // first guest's copy out of the batch base, and the second guest got both (live 2026-12-07).
+        let mut back: HashMap<&str, Vec<usize>> = HashMap::new();
         for a in &added {
-            back.entry(a.as_str()).or_insert_with(|| {
-                let in_before = count_of(before, a);
-                (in_before, self.count(a).saturating_sub(in_before))
-            });
+            back.entry(a.as_str()).or_insert_with(|| (count_of(before, a)..self.count(a)).collect());
         }
+        let tracked_now = |l: &str| self.board_tracked.contains(l);
+        let mut new_copies: Vec<(&str, u8)> = Vec::new();
         for (i, a) in added.iter().enumerate() {
             let owner = match inherit[i] {
                 Some(o) => Some(o),
                 None if actor != HOST => Some(actor),
                 None => None,
             };
-            let (at, left) = back.get_mut(a.as_str()).expect("every added line has an entry");
-            if *left > 0 {
-                if let (Some(o), Some(v)) = (owner, self.map.get_mut(a.as_str()))
-                    && let Some(slot) = v.get_mut(*at)
-                {
-                    *slot = o;
+            let book = self.owners_of(a);
+            let left = back.get_mut(a.as_str()).expect("every added line has an entry");
+            let pick = match owner {
+                None => (!left.is_empty()).then_some(0),
+                Some(o) => left.iter().position(|&p| book[p] == o).or_else(|| {
+                    left.iter().position(|&p| !tracked_now(a) && parked_slot(book[p]).is_none())
+                }),
+            };
+            match (pick, owner) {
+                (Some(k), _) => {
+                    left.remove(k);
                 }
-                *at += 1;
-                *left -= 1;
-            } else if let Some(o) = owner {
-                self.add(a, o);
+                (None, Some(o)) => new_copies.push((a.as_str(), o)),
+                (None, None) => {}
             }
+        }
+        for (a, o) in new_copies {
+            self.add(a, o);
         }
         // Drop copies of lines no longer in the owned list (beyond the copies it still holds),
         // keeping `board_tracked` lines (D-24 host-upgraded/moved parked builds, even after their
@@ -1135,6 +1146,135 @@ impl OwnerBook {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------- B-DUP: exact copies
+
+/// The builder of each board copy of `line` (canonical `p ...`), first copy first, by the T-106
+/// rule: the book's copies are the first copies on the board, then copies the owned list holds
+/// that the book does not know (None: a guest line of unknown builder), then the host's. With no
+/// board (`board` empty), the book's copies.
+pub fn board_copy_owners(line: &str, board: &[String], owned: &[String], owners: &OwnerBook) -> Vec<Option<u8>> {
+    let n = if board.is_empty() { owners.count(line) } else { count_of(board, line) };
+    let in_owned = count_of(owned, line);
+    (0..n)
+        .map(|k| match owners.nth(line, k) {
+            Some(o) => Some(o),
+            None if k < in_owned => None,
+            None => Some(HOST),
+        })
+        .collect()
+}
+
+/// Why the host refuses a guest edit under B-DUP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DupRefusal {
+    /// It adds an exact copy of `line`, whose copy on the board is `owner`'s (None: not known).
+    Copies { line: String, owner: Option<u8> },
+    /// It removes a copy of `line` that an earlier edit of the same batch tried to add and the host
+    /// refused: the guest had not heard of the refusal yet, so the copy it removes is not its own.
+    RemovesRefused { line: String },
+}
+
+/// B-DUP (live 2026-12-07): a guest's edit that adds an exact copy of a board line someone else
+/// owns is refused. Vanilla snaps a new zone onto an existing one's corners, so the copy is easy to
+/// make by accident, and two identical lines cannot be told apart fairly: both are refunded by the
+/// text, and the walls inside count towards one copy only (one copy refunded 835.58, the other
+/// 101.50, live step 6). "Someone else" is any copy that is not the sender's: another guest's, the
+/// host's, an away (parked) or departed player's, a shared group (`GROUP`) line (the group copy is
+/// every guest's, the new copy would be the sender's alone) and a line whose builder is not known.
+/// This holds in `per_player` and `shared` modes alike. A copy of the sender's own line is allowed,
+/// as in vanilla. Walks one batch in order: `check` an edit, then `apply` it if it is accepted.
+pub struct DupGuard<'a> {
+    board: &'a [String],
+    owned: &'a [String],
+    owners: &'a OwnerBook,
+    copies: HashMap<String, Vec<Option<u8>>>,
+    refused: Vec<String>,
+}
+
+impl<'a> DupGuard<'a> {
+    /// `board`: the host's board lines (`board_lines_of_text(LAST_BOARD)`), `owned`: its owned list.
+    pub fn new(board: &'a [String], owned: &'a [String], owners: &'a OwnerBook) -> Self {
+        Self { board, owned, owners, copies: HashMap::new(), refused: Vec::new() }
+    }
+
+    fn copies_of(&mut self, line: &str) -> &mut Vec<Option<u8>> {
+        let (board, owned, owners) = (self.board, self.owned, self.owners);
+        self.copies.entry(line.to_string()).or_insert_with(|| board_copy_owners(line, board, owned, owners))
+    }
+
+    /// One copy of a line removed by `sender`: its own when it has one (`removal_owners`).
+    fn take_one(v: &mut Vec<Option<u8>>, sender: u8) {
+        if !v.is_empty() {
+            let i = v.iter().position(|o| *o == Some(sender)).unwrap_or(0);
+            v.remove(i);
+        }
+    }
+
+    /// The reason to refuse `info` from `sender`, if any (nothing is recorded: see `refuse` and
+    /// `apply`). The edit's own removals count first (a line removed and put back is no copy).
+    pub fn check(&mut self, sender: u8, info: &EditInfo) -> Option<DupRefusal> {
+        for r in &info.removed {
+            let key = canonical_p_line(r);
+            if self.refused.contains(&key) && !self.copies_of(&key).contains(&Some(sender)) {
+                return Some(DupRefusal::RemovesRefused { line: key });
+            }
+        }
+        for a in info.added.iter().filter(|a| crate::players::is_board_line(a)) {
+            let key = canonical_p_line(a);
+            let mut v = self.copies_of(&key).clone();
+            for _ in info.removed.iter().filter(|r| canonical_p_line(r) == key) {
+                Self::take_one(&mut v, sender);
+            }
+            if let Some(o) = v.iter().find(|o| **o != Some(sender)) {
+                return Some(DupRefusal::Copies { line: key, owner: *o });
+            }
+        }
+        None
+    }
+
+    /// The host refused `why`: a later removal of that line in the same batch is refused too.
+    pub fn refuse(&mut self, why: &DupRefusal) {
+        if let DupRefusal::Copies { line, .. } = why {
+            self.refused.push(line.clone());
+        }
+    }
+
+    /// `info` from `sender` was accepted: its removals and new copies are on the board now.
+    pub fn apply(&mut self, sender: u8, info: &EditInfo) {
+        for r in &info.removed {
+            Self::take_one(self.copies_of(&canonical_p_line(r)), sender);
+        }
+        for a in info.added.iter().filter(|a| crate::players::is_board_line(a)) {
+            self.copies_of(&canonical_p_line(a)).push(Some(sender));
+        }
+    }
+}
+
+/// B-DUP, the host's own edit (`detour_touch_guard`): the first board line the change from `old`
+/// to `new` (board texts) adds that is an exact copy of a line someone other than the host holds
+/// on `old` (`board_copy_owners`), with that copy's builder (None: not known). `skip` = the lines
+/// an open guest batch adds (vanilla's board can hold them already; they are not the host's).
+pub fn host_copied_line(
+    old: &str,
+    new: &str,
+    owned: &[String],
+    owners: &OwnerBook,
+    skip: &[String],
+) -> Option<(String, Option<u8>)> {
+    let old_l = board_lines_of_text(old);
+    let new_l = board_lines_of_text(new);
+    let skip: Vec<String> = skip.iter().map(|l| canonical_p_line(l)).collect();
+    let added_all: Vec<String> = multiset_minus(&new_l, &old_l).into_iter().cloned().collect();
+    let added: Vec<&String> = multiset_minus(&added_all, &skip);
+    for a in added {
+        let copies = board_copy_owners(a, &old_l, owned, owners);
+        if let Some(o) = copies.iter().find(|o| **o != Some(HOST)) {
+            return Some((a.clone(), *o));
+        }
+    }
+    None
 }
 
 /// Maximum host planning ticks a pending away-build refund may wait for its board diff before
@@ -2022,21 +2162,60 @@ pub fn accepted_transfers(transfers: Vec<Transfer>, refused: &[u32]) -> (Vec<Tra
 /// tick read its list: a guest refunding its own build) is put in both, so the host's change
 /// leaves its builder in the book and the batch measures the removal (T-106 side finding: the
 /// host never logged `batch from player N done` for a guest's own refund). Identical lines are
-/// counted: the batch's new copies leave the lists, not every copy of the text.
+/// counted: the batch's new copies (those beyond `batch_base`) leave the lists, not every copy of
+/// the text (B-DUP: a tick before vanilla applied a guest's copy of another player's line took the
+/// older copy out, and the book lost its builder), and a removal
+/// already applied is told by the copies the batch base (`batch_base`) holds beyond `tick_before`
+/// (C, 2026-12-07: a guest refunding one of its two identical copies left one copy in both lists,
+/// so the old "in neither list" test missed it and the batch logged nothing).
 pub fn host_change_lists(
     tick_before: &[String],
     tick_after: &[String],
     batch_adds: &[String],
     batch_removes: &[String],
+    batch_base: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let mut before: Vec<String> = multiset_minus(tick_before, batch_adds).into_iter().cloned().collect();
-    let mut after: Vec<String> = multiset_minus(tick_after, batch_adds).into_iter().cloned().collect();
+    // Only copies beyond the base are the batch's (B-DUP): a list holding just the copy another
+    // player had before (vanilla has not applied the batch yet) keeps it, so the host's tick does
+    // not drop that player's copy from the book.
+    let without_adds = |list: &[String]| -> Vec<String> {
+        let mut take: HashMap<&str, usize> = HashMap::new();
+        for a in batch_adds {
+            take.entry(a.as_str()).or_insert_with(|| {
+                count_of(batch_adds, a).min(count_of(list, a).saturating_sub(count_of(batch_base, a)))
+            });
+        }
+        list.iter()
+            .filter(|l| match take.get_mut(l.as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    };
+    let mut before: Vec<String> = without_adds(tick_before);
+    let mut after: Vec<String> = without_adds(tick_after);
+    let mut seen: HashSet<&str> = HashSet::new();
     for l in batch_removes {
+        if !seen.insert(l.as_str()) {
+            continue;
+        }
+        let mut r = count_of(batch_removes, l);
         let (b, a) = (count_of(&before, l), count_of(&after, l));
-        if b > a {
-            after.push(l.clone());
-        } else if b == 0 && a == 0 {
+        // Removed before the tick read its list: the base holds copies `tick_before` lacks (with
+        // no base copy known, a line in neither list counts as one, as before).
+        let base_n = count_of(batch_base, l).max(usize::from(b == 0 && a == 0));
+        let gone_already = r.min(base_n.saturating_sub(b));
+        for _ in 0..gone_already {
             before.push(l.clone());
+            after.push(l.clone());
+        }
+        r -= gone_already;
+        // Removed during the tick: put back in `after`.
+        for _ in 0..r.min(b.saturating_sub(a)) {
             after.push(l.clone());
         }
     }
@@ -2088,6 +2267,30 @@ pub fn batch_base_after_host_tick(
         })
         .cloned()
         .collect()
+}
+
+/// The owner book as an open batch's Plans must show it (`owners_for_plans`): what `finish_batch`
+/// will record, worked out now on a copy (vanilla sends the batch's Plan inside its coop tick,
+/// before `finish_batch`). `before` = the batch base, `removes` = the batch's removed lines,
+/// `owned` = the owned list now, `board` = the Plan's board lines, `actor` = the sender (`ORPHAN`
+/// for an orphaned batch). None when the owned list has not changed from the base (the book as it
+/// is). Removals count too (A): a guest's refund of one of two identical copies leaves the other
+/// copy's builder in place, not the refunder.
+pub fn batch_plan_book(
+    owners: &OwnerBook,
+    before: &[String],
+    removes: &[String],
+    owned: &[String],
+    board: &[String],
+    actor: u8,
+) -> Option<OwnerBook> {
+    if multiset_minus(owned, before).is_empty() && multiset_minus(before, owned).is_empty() {
+        return None;
+    }
+    let mut book = owners.clone();
+    let eff_before = book.batch_effective_before(before, removes, board);
+    book.apply_change(&eff_before, owned, actor);
+    Some(book)
 }
 
 /// Replace the `money = ` value of an edit text.
@@ -2846,7 +3049,7 @@ mod tests {
         let mut raw = book();
         raw.apply_change(&base, &tick_after, HOST);
         assert_eq!(raw.get(ZB_NEW), Some(1));
-        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[ZB_NEW]), &[]);
+        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[ZB_NEW]), &[], &base);
         assert_eq!((hb.clone(), ha.clone()), (lines(&[ZA, ZB]), lines(&[ZA_CUT, ZB])));
         let removed = owners.apply_change(&hb, &ha, HOST);
         assert_eq!(removed, vec![(ZA.to_string(), Some(1))]);
@@ -2869,7 +3072,7 @@ mod tests {
         let mut owners = book();
         let base = lines(&[ZA, ZB]);
         let tick_after = lines(&[GB]);
-        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[GB]), &lines(&[ZB]));
+        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[GB]), &lines(&[ZB]), &base);
         assert_eq!((hb.clone(), ha.clone()), (lines(&[ZA, ZB]), lines(&[ZB])));
         let removed = owners.apply_change(&hb, &ha, HOST);
         assert_eq!(removed, vec![(ZA.to_string(), Some(1))]);
@@ -2889,7 +3092,7 @@ mod tests {
         let mut base: Vec<String> = Vec::new();
         let adds = lines(&[ZA]);
         for tick_before in [Vec::new(), lines(&[ZA]), lines(&[ZA])] {
-            let (hb, ha) = host_change_lists(&tick_before, &lines(&[ZA]), &adds, &[]);
+            let (hb, ha) = host_change_lists(&tick_before, &lines(&[ZA]), &adds, &[], &base);
             assert!(owners.apply_change(&hb, &ha, HOST).is_empty());
             base = batch_base_after_host_tick(&base, &hb, &ha, &owners);
             assert!(base.is_empty());
@@ -3016,7 +3219,7 @@ mod tests {
         let p2 = "p zone = 3 11135.242 11452.659 11080.300 11470.400 11090.500 11460.600 1 1 1";
         let base = lines(&[ZA, ZB]);
         let tick_after = lines(&[p1, p2, ZB_NEW]);
-        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[ZB_NEW]), &[]);
+        let (hb, ha) = host_change_lists(&base, &tick_after, &lines(&[ZB_NEW]), &[], &base);
         let removed = owners.apply_change(&hb, &ha, HOST);
         assert_eq!(removed.len(), 2);
         assert_eq!((owners.get(p1), owners.get(p2)), (Some(1), None));
@@ -4167,7 +4370,7 @@ mod tests {
         b.set(G4C, 3);
         b.set(L4C, 3);
         let batch_before = lines(&[G4C, L4C]);
-        let (hb, ha) = host_change_lists(&lines(&[G4C]), &lines(&[G4C]), &[], &lines(&[L4C]));
+        let (hb, ha) = host_change_lists(&lines(&[G4C]), &lines(&[G4C]), &[], &lines(&[L4C]), &batch_before);
         assert_eq!((hb.clone(), ha.clone()), (lines(&[G4C, L4C]), lines(&[G4C, L4C])));
         assert!(b.apply_change(&hb, &ha, HOST).is_empty());
         assert_eq!(b.get(L4C), Some(3), "the host's tick leaves P4's zone to the batch");
@@ -4181,7 +4384,7 @@ mod tests {
         two.set(L4C, 1);
         for tick_before in [lines(&[L4C]), lines(&[L4C, L4C])] {
             let mut t = two.clone();
-            let (hb, ha) = host_change_lists(&tick_before, &lines(&[L4C, L4C]), &lines(&[L4C]), &[]);
+            let (hb, ha) = host_change_lists(&tick_before, &lines(&[L4C, L4C]), &lines(&[L4C]), &[], &lines(&[L4C]));
             t.apply_change(&hb, &ha, HOST);
             assert_eq!(t.owners_of(L4C), &[1]);
             let base = batch_base_after_host_tick(&lines(&[L4C]), &hb, &ha, &t);
@@ -4208,5 +4411,223 @@ mod tests {
         assert_eq!(b.reassign(parked_owner(3), 3), 1);
         assert_eq!(b.owners_of(L4C), &[1, 3]);
         assert_eq!(b.removal_owners(&lines(&[L4C, L4C, L4C]), 3), vec![Some(3), Some(1), None]);
+    }
+
+    // ---- B-DUP: exact copies of another player's line (live 2026-12-07, T-106 test step 8) ----
+
+    /// The live step 8 zone (P2 = player 1 built it; P3 = player 2 drew the snapped copy).
+    const L8: &str = "p zone = 4 14504.617 9823.671 14759.729 9823.671 14759.729 9625.251 14504.617 9625.251 1 1 1 1";
+
+    fn edit_info(body: &str) -> EditInfo {
+        parse_edit_text(&format!("money = 1\n{body}"))
+    }
+
+    #[test]
+    fn bdup_a_second_guests_identical_line_is_refused() {
+        let mut b = OwnerBook::default();
+        b.set(G4C, 2);
+        b.set(L8, 1);
+        let owned = lines(&[G4C, L8]);
+        let board = lines(&[W4C, G4C, L8]);
+        let mut g = DupGuard::new(&board, &owned, &b);
+        let add = edit_info(&format!("+ {L8}\n"));
+        assert_eq!(g.check(2, &add), Some(DupRefusal::Copies { line: L8.to_string(), owner: Some(1) }));
+        // The guest's own copy is allowed (vanilla behaviour); so is a line nobody has.
+        assert_eq!(g.check(1, &add), None);
+        assert_eq!(g.check(2, &edit_info("+ p zone = 2 1.5 1.5 2.5 2.5\n")), None);
+        // A host line (on the board, in no list), an away player's, a group line and one of an
+        // unknown builder all count as someone else's.
+        let host_line = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
+        let mut g = DupGuard::new(&board, &owned, &b);
+        let w = edit_info(&format!("+ {host_line}\n"));
+        assert_eq!(g.check(2, &w), Some(DupRefusal::Copies { line: host_line.to_string(), owner: Some(HOST) }));
+        for owner in [parked_owner(3), GROUP, ORPHAN] {
+            let mut p = OwnerBook::default();
+            p.set(L8, owner);
+            let mut g = DupGuard::new(&board, &owned, &p);
+            assert_eq!(g.check(2, &add), Some(DupRefusal::Copies { line: L8.to_string(), owner: Some(owner) }));
+        }
+        let empty = OwnerBook::default();
+        let mut g = DupGuard::new(&board, &owned, &empty);
+        assert_eq!(g.check(2, &add), Some(DupRefusal::Copies { line: L8.to_string(), owner: None }));
+        // A guest's line sent as a plain or `g ` line is the same line.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        assert!(g.check(2, &edit_info(&format!("+ g {}\n", &L8[2..]))).is_some());
+        // No board read: the book's copies still count.
+        let mut g = DupGuard::new(&[], &owned, &b);
+        assert!(g.check(2, &add).is_some());
+    }
+
+    #[test]
+    fn bdup_batch_order_counts_earlier_edits() {
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        let owned = lines(&[L8]);
+        let board = lines(&[L8]);
+        // Player 1 refunds its zone, then draws it again in the same batch: no copy is left, so
+        // its new zone is its own.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        let sell = edit_info(&format!("- {L8}\n"));
+        assert_eq!(g.check(1, &sell), None);
+        g.apply(1, &sell);
+        assert_eq!(g.check(2, &edit_info(&format!("+ {L8}\n"))), None, "the board has no copy any more");
+        // Player 2's copy refused, then its removal of "its" copy (sent before it heard of the
+        // refusal) is refused too: the copy it would take is player 1's.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        let add = edit_info(&format!("+ {L8}\n"));
+        let why = g.check(2, &add).unwrap();
+        g.refuse(&why);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesRefused { line: L8.to_string() }));
+        // Two copies of its own in one batch are fine.
+        let mut g = DupGuard::new(&board, &owned, &b);
+        assert_eq!(g.check(1, &add), None);
+        g.apply(1, &add);
+        assert_eq!(g.check(1, &add), None);
+        // Another guest's copy made earlier in the batch is not the sender's either.
+        let none = OwnerBook::default();
+        let mut g = DupGuard::new(&[], &[], &none);
+        let w = edit_info("+ p zone = 2 1.5 1.5 2.5 2.5\n");
+        g.apply(1, &w);
+        assert!(g.check(2, &w).is_some());
+    }
+
+    #[test]
+    fn bdup_a_new_copy_never_takes_another_players_copy() {
+        // The live sequence: P2 (1) owns L; a host tick ran while P3's (2) batch waited, before
+        // vanilla applied P3's identical copy, and took P2's copy out of the batch base (`owned
+        // lines 4 -> 6`). Before B-DUP P3 then owned both copies and refunded P2's 553.15.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 1);
+        b.set(L8, 1);
+        let base = lines(&[G4C, L8]);
+        let (hb, ha) = host_change_lists(&base, &base, &lines(&[L8]), &[], &base);
+        assert!(b.apply_change(&hb, &ha, HOST).is_empty());
+        assert_eq!(b.owners_of(L8), &[1], "the host's tick keeps P2's copy in the book");
+        let base = batch_base_after_host_tick(&base, &hb, &ha, &b);
+        assert_eq!(base, lines(&[G4C, L8]), "and in the batch base");
+        assert!(b.apply_change(&base, &lines(&[G4C, L8, L8]), 2).is_empty());
+        assert_eq!(b.owners_of(L8), &[1, 2]);
+        assert_eq!((b.lines_of(1).len(), b.lines_of(2).len()), (2, 1));
+        // Defense in depth: even with a base that misses P2's copy (the book still has it), the new
+        // copy is P3's own and P2's stays P2's (the T-106 code gave P3 both).
+        let mut d = OwnerBook::default();
+        d.set(G4C, 1);
+        d.set(L8, 1);
+        assert!(d.apply_change(&lines(&[G4C]), &lines(&[G4C, L8, L8]), 2).is_empty());
+        assert_eq!(d.owners_of(L8), &[1, 2]);
+        // The Plans: each guest has one own copy; P3's refund takes P3's copy, and a second refund
+        // by P3 finds no copy of its own (shown as `p`, so vanilla's guard refuses it on P3).
+        let text = format!("money = 1\ng {}\ng {}\n", &L8[2..], &L8[2..]);
+        let pre = |t: &str| t.lines().filter(|l| l.ends_with(&L8[2..])).map(|l| l[..2].to_string()).collect::<Vec<_>>();
+        assert_eq!(pre(&rewrite_plan_text(&text, 1, &b, false, &RecipientVals::default())), vec!["g ", "p "]);
+        assert_eq!(pre(&rewrite_plan_text(&text, 2, &b, false, &RecipientVals::default())), vec!["p ", "g "]);
+        let removed = b.apply_change(&lines(&[G4C, L8, L8]), &lines(&[G4C, L8]), 2);
+        assert_eq!(removed, vec![(L8.to_string(), Some(2))]);
+        assert_eq!(b.owners_of(L8), &[1]);
+        let text1 = format!("money = 1\ng {}\n", &L8[2..]);
+        assert_eq!(pre(&rewrite_plan_text(&text1, 2, &b, false, &RecipientVals::default())), vec!["p "]);
+        // The old "re-entering copy" case still works: the builder's own copy comes back without a
+        // new copy (one copy, not two), and the host's change brings any copy back unchanged.
+        let mut own = OwnerBook::default();
+        own.set(L8, 1);
+        own.apply_change(&[], &lines(&[L8]), 1);
+        assert_eq!(own.owners_of(L8), &[1]);
+        own.apply_change(&[], &lines(&[L8]), HOST);
+        assert_eq!(own.owners_of(L8), &[1]);
+        // An away (parked) copy outside the list stays the away player's; the new copy is the
+        // new builder's.
+        let mut away = OwnerBook::default();
+        away.set(L8, parked_owner(3));
+        away.apply_change(&[], &lines(&[L8]), 2);
+        let mut o = away.owners_of(L8).to_vec();
+        o.sort_unstable();
+        assert_eq!(o, vec![2, parked_owner(3)]);
+    }
+
+    #[test]
+    fn bdup_own_duplicate_stays_allowed_and_counted() {
+        // Player 1 copies its own zone; a host tick before vanilla applied it took the old copy
+        // out of the base too. Both copies are player 1's.
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        let base = lines(&[L8]);
+        let (hb, ha) = host_change_lists(&base, &base, &lines(&[L8]), &[], &base);
+        b.apply_change(&hb, &ha, HOST);
+        let base = batch_base_after_host_tick(&base, &hb, &ha, &b);
+        b.apply_change(&base, &lines(&[L8, L8]), 1);
+        assert_eq!(b.owners_of(L8), &[1, 1]);
+    }
+
+    #[test]
+    fn bdup_host_copy_of_a_guest_or_away_line_is_caught() {
+        let host_wall = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
+        let old = format!("money = 1\n{G4C}\n{host_wall}\n{L8}\n");
+        let new = format!("{old}{L8}\n");
+        let owned = lines(&[G4C, L8]);
+        let mut b = OwnerBook::default();
+        b.set(G4C, 2);
+        b.set(L8, 1);
+        assert_eq!(host_copied_line(&old, &new, &owned, &b, &[]), Some((L8.to_string(), Some(1))));
+        // An away player's line (D-24, hidden from the list or not) counts too.
+        let mut p = OwnerBook::default();
+        p.set(L8, parked_owner(3));
+        assert_eq!(host_copied_line(&old, &new, &[], &p, &[]), Some((L8.to_string(), Some(parked_owner(3)))));
+        // A guest line of unknown builder: caught, owner unknown.
+        assert_eq!(host_copied_line(&old, &new, &owned, &OwnerBook::default(), &[]), Some((L8.to_string(), None)));
+        // The host's own line copied: allowed; so is a carried (plain) host line.
+        let own = format!("{old}{host_wall}\n");
+        assert_eq!(host_copied_line(&old, &own, &owned, &b, &[]), None);
+        let carried = "zone = 2 1.5 1.5 2.5 2.5";
+        let old_c = format!("{old}{carried}\n");
+        assert_eq!(host_copied_line(&old_c, &format!("{old_c}p {carried}\n"), &owned, &b, &[]), None);
+        // A guest's copy queued in an open batch is not the host's edit.
+        assert_eq!(host_copied_line(&old, &new, &owned, &b, &lines(&[L8])), None);
+        // Nothing new, or a new line nobody has: nothing to undo.
+        assert_eq!(host_copied_line(&old, &old, &owned, &b, &[]), None);
+        assert_eq!(host_copied_line(&old, &format!("{old}p zone = 2 9.5 9.5 8.5 8.5\n"), &owned, &b, &[]), None);
+    }
+
+    #[test]
+    fn bdup_c_a_refund_of_one_of_two_copies_seen_by_a_host_tick_is_the_batchs() {
+        // C (live 16175131): P3 (2) refunds one of its two copies; vanilla applied it before the
+        // host's tick read the list, which still holds the other copy, so "in neither list"
+        // missed it and the batch logged nothing.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 2);
+        b.add(L8, 2);
+        b.add(L8, 2);
+        let base = lines(&[G4C, L8, L8]);
+        let now = lines(&[G4C, L8]);
+        let (hb, ha) = host_change_lists(&now, &now, &[], &lines(&[L8]), &base);
+        assert_eq!((hb.clone(), ha.clone()), (base.clone(), base.clone()));
+        assert!(b.apply_change(&hb, &ha, HOST).is_empty());
+        assert_eq!(b.count(L8), 2, "the host's tick leaves the refund to the batch");
+        let base = batch_base_after_host_tick(&base, &hb, &ha, &b);
+        assert_eq!(base.len(), 3);
+        assert_eq!(b.apply_change(&base, &now, 2), vec![(L8.to_string(), Some(2))]);
+        // The tick seeing the removal itself still works (removed during the tick).
+        let (hb, ha) = host_change_lists(&lines(&[G4C, L8, L8]), &now, &[], &lines(&[L8]), &lines(&[G4C, L8, L8]));
+        assert_eq!((hb.len(), ha.len()), (3, 3));
+    }
+
+    #[test]
+    fn bdup_a_the_batch_plan_shows_a_refunded_copy_gone() {
+        // A (live Plan v3 -> player 3, ack 2): P4 (3) refunds its copy; the host's copy is left.
+        // The Plan sent inside the tick, before `finish_batch`, must show the copy left as the
+        // host's (`p`), not P4's.
+        let mut b = OwnerBook::default();
+        b.set(G4C, 3);
+        b.set(L4C, 3);
+        let before = lines(&[G4C, L4C]);
+        let owned = lines(&[G4C]);
+        let board = lines(&[G4C, W4C, L4C]);
+        let shown = batch_plan_book(&b, &before, &lines(&[L4C]), &owned, &board, 3).unwrap();
+        assert_eq!(shown.count(L4C), 0);
+        let t = rewrite_plan_text(&format!("money = 1\ng {}\n{W4C}\n{L4C}\n", &G4C[2..]), 3, &shown, false, &RecipientVals::default());
+        assert_eq!(zone_prefixes(&t), vec!["p "], "{t}");
+        // The batch's new lines are the sender's, as before; an unchanged list keeps the book.
+        let shown = batch_plan_book(&b, &before, &[], &lines(&[G4C, L4C, L8]), &board, 3).unwrap();
+        assert_eq!(shown.get(L8), Some(3));
+        assert!(batch_plan_book(&b, &before, &[], &before, &board, 3).is_none());
     }
 }

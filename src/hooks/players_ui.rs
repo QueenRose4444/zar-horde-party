@@ -352,6 +352,30 @@ unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const O
     } else {
         unsafe { orig(old, new, ctx) }
     };
+    if r as u32 == 0 && modded && host {
+        // B-DUP: the host's edit may not add an exact copy of a line someone else holds (vanilla
+        // snaps a new zone onto an existing one's corners). Vanilla undoes the change on a nonzero
+        // answer and flashes "coop.flash.not_yours" with `peer_name`; the mod's own notice follows.
+        // Away players' lines count too, also under `absent_builds = host_controls`.
+        let (old_s, new_s) = unsafe { (read_str(old), read_str(new)) };
+        let own = unsafe { owned_lines() };
+        let hit = {
+            let st = state::lock();
+            let skip: Vec<String> = st.plan_batch.as_ref().map(|b| b.adds.clone()).unwrap_or_default();
+            plan::host_copied_line(&old_s, &new_s, &own, &st.owners, &skip)
+                .map(|(line, o)| (line, o, o.map_or_else(|| "another player".to_string(), |o| st.name_of(o))))
+        };
+        if let Some((line, o, who)) = hit {
+            mod_log!(
+                "Touch guard: the host's edit adds an exact copy of {who}'s {} (owner {o:?}): undone (B-DUP).",
+                plan::line_kind(&line)
+            );
+            unsafe { ui::begin_name_override(&who) };
+            crate::hooks::transport::queue_tell(players::duplicate_notice(&who, &line));
+            return 1;
+        }
+        return r;
+    }
     if r as u32 == 0 || !modded {
         return r;
     }

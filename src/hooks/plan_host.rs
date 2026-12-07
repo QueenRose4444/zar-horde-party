@@ -671,6 +671,8 @@ struct PreBatch {
     frame: Option<usize>,
     /// Edits whose money was moved into the host's count.
     converted: usize,
+    /// B-DUP notices for the sender, sent once vanilla has answered the batch.
+    notices: Vec<String>,
 }
 
 /// The host's player count its guest cash mirrors are for, and the stage-cash term per count
@@ -681,8 +683,11 @@ type Frames<'a> = Option<(usize, &'a dyn Fn(usize) -> f32)>;
 /// money cannot be told apart (T2-11, T2-16, review finding 7). `edits` may hold the sender's
 /// MONEY_FRAME notes between its edits: each edit's money is moved into the host's count from the
 /// count the guest's money was for when it sent that edit (review finding 2).
-fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames) -> PreBatch {
+/// B-DUP: an edit that adds an exact copy of a line someone else owns on `board` (the host's board
+/// lines; `owned` = its owned list) is refused, with a notice for the sender (`plan::DupGuard`).
+fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames, board: &[String], owned: &[String]) -> PreBatch {
     let shared = shared(st);
+    let mut dups = plan::DupGuard::new(board, owned, &st.owners);
     let present_guests = st.active_guests();
     let slot = &st.planners[sender as usize];
     let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
@@ -696,6 +701,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
         last: base,
         frame: slot.money_n,
         converted: 0,
+        notices: Vec::new(),
     };
     for e in edits {
         if let Some(n) = crate::protocol::decode_money_frame(&e) {
@@ -726,10 +732,33 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
             }
         }
         out.edit_bases.push((m.a, base));
-        let decision = plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared, &present_guests);
+        let decision = match dups.check(sender, &info) {
+            Some(why) => {
+                match &why {
+                    plan::DupRefusal::Copies { line, owner } => {
+                        let who = owner.map_or_else(|| "another player".to_string(), |o| st.name_of(o));
+                        mod_log!(
+                            "Plan: edit #{} from player {sender} adds an exact copy of {who}'s {} (owner {owner:?}): refused (B-DUP).",
+                            m.a,
+                            plan::line_kind(line)
+                        );
+                        out.notices.push(crate::players::duplicate_notice(&who, line));
+                    }
+                    plan::DupRefusal::RemovesRefused { line } => mod_log!(
+                        "Plan: edit #{} from player {sender} removes the {} copy the host refused earlier in this batch: refused (B-DUP).",
+                        m.a,
+                        plan::line_kind(line)
+                    ),
+                }
+                dups.refuse(&why);
+                EditDecision::Refuse("it copies another player's build exactly (B-DUP)")
+            }
+            None => plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared, &present_guests),
+        };
         if !matches!(decision, EditDecision::Refuse(_)) {
             out.adds.extend(info.added.iter().cloned());
             out.removes.extend(info.removed.iter().cloned());
+            dups.apply(sender, &info);
         }
         match decision {
             EditDecision::Plain => out.fed.push(e),
@@ -890,7 +919,7 @@ unsafe fn finish_host_tick(st: &mut ModState, snap: HostTickSnap, board_override
     // finding 4). Host ticks can run several times while a batch waits.
     let (host_before, host_after, batch_adds) = match st.plan_batch.as_ref() {
         Some(b) => {
-            let (hb, ha) = plan::host_change_lists(&snap.owned, &after, &b.adds, &b.removes);
+            let (hb, ha) = plan::host_change_lists(&snap.owned, &after, &b.adds, &b.removes, &b.before);
             (hb, ha, b.adds.clone())
         }
         None => (snap.owned.clone(), after, Vec::new()),
@@ -1659,35 +1688,24 @@ unsafe fn recipient_vals(st: &ModState, pid: u8, vanilla_flag: u8) -> RecipientV
 /// The owner book as the Plans of an open batch must show it: vanilla sends the batch's Plan inside
 /// the coop tick (0x14039c4b2), before `finish_batch` records who built the new lines, so lines the
 /// batch added are shown as its sender's already (a guest whose own new zone came back as another
-/// player's could not refund it until some later Plan).
-fn owners_for_plans(st: &ModState) -> std::borrow::Cow<'_, plan::OwnerBook> {
+/// player's could not refund it until some later Plan), and the copies it removed are gone (A,
+/// 2026-12-07: a guest's refund of its copy of two identical zones got a Plan that still showed
+/// the copy left, the host's, as its own, `g`). `plan_board` = the Plan's own board lines
+/// (`LAST_BOARD` is not updated yet when vanilla sends it).
+fn owners_for_plans<'a>(st: &'a ModState, plan_board: &[String]) -> std::borrow::Cow<'a, plan::OwnerBook> {
     let Some(b) = st.plan_batch.as_ref() else { return std::borrow::Cow::Borrowed(&st.owners) };
     let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
-    // Copies of a line beyond both the book's and the batch base's are the batch's (T-106:
-    // identical lines are counted, so a guest's copy of another player's line is its own).
-    let mut new: Vec<&String> = Vec::new();
-    for l in &owned {
-        let known = st.owners.count(l).max(plan::count_of(&b.before, l));
-        let extra = plan::count_of(&owned, l).saturating_sub(known);
-        if new.iter().filter(|n| **n == l).count() < extra {
-            new.push(l);
-        }
-    }
-    if new.is_empty() {
-        return std::borrow::Cow::Borrowed(&st.owners);
-    }
-    let mut book = st.owners.clone();
     let owner = if b.orphaned { ORPHAN } else { b.sender };
-    for l in new {
-        book.add(l, owner);
+    match plan::batch_plan_book(&st.owners, &b.before, &b.removes, &owned, plan_board, owner) {
+        Some(book) => std::borrow::Cow::Owned(book),
+        None => std::borrow::Cow::Borrowed(&st.owners),
     }
-    std::borrow::Cow::Owned(book)
 }
 
 /// One guest's copy of a host Plan payload.
 unsafe fn plan_for(st: &ModState, msg: &PlanMsg, pid: u8) -> Vec<u8> {
     let v = unsafe { recipient_vals(st, pid, msg.flag) };
-    let owners = owners_for_plans(st);
+    let owners = owners_for_plans(st, &plan::board_lines_of_text(&msg.text_str()));
     let text = plan::rewrite_plan_text(&msg.text_str(), pid, &owners, shared(st), &v);
     let m = PlanMsg { b: v.ack, flag: u8::from(v.batch_refused), text: text.into_bytes(), ..msg.clone() };
     m.encode()
@@ -1812,7 +1830,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
         match unsafe { take_batch(&mut st) } {
             Some((sender, edits)) if edits.iter().all(|e| crate::protocol::decode_money_frame(e).is_some()) => {
                 // Only money-frame notes (their edits were dropped): nothing for vanilla.
-                let pre = preprocess_batch(&st, sender, edits, None);
+                let pre = preprocess_batch(&st, sender, edits, None, &[], &[]);
                 st.planners[sender as usize].money_n = pre.frame;
                 None
             }
@@ -1826,7 +1844,10 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 } else {
                     None
                 };
-                let pre = preprocess_batch(&st, sender, edits, frames);
+                // B-DUP: the board and owned list the batch's new lines are checked against.
+                let board = plan::board_lines_of_text(&unsafe { read_last_board() });
+                let owned = unsafe { game::read_string_list(rva::OWNED_LINES) };
+                let pre = preprocess_batch(&st, sender, edits, frames, &board, &owned);
                 st.planners[sender as usize].money_n = pre.frame;
                 unsafe { clear_live_refused() };
                 // In the Plan vanilla sends for this batch (inside the tick) already.
@@ -1835,7 +1856,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                     // Vanilla sees nothing to answer: have it send the Plan anyway.
                     unsafe { wr::<u8>(rva::COOP_RESEND_PLAN, 1) };
                 }
-                let mut b = PlanBatch::new(sender, unsafe { game::read_string_list(rva::OWNED_LINES) }, transport::now_ms());
+                let mut b = PlanBatch::new(sender, owned, transport::now_ms());
                 b.adds = pre.adds;
                 b.removes = pre.removes;
                 b.transfers = pre.transfers;
@@ -1843,6 +1864,7 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 b.edit_bases = pre.edit_bases;
                 b.last = pre.last;
                 b.fed = pre.fed.len();
+                b.notices = pre.notices;
                 st.plan_batch = Some(b);
                 Some((sender, pre.fed))
             }
@@ -1877,17 +1899,27 @@ unsafe extern "C" fn detour_coop_tick(dt: f32, ctx: *mut c_void) {
                 if b.waited == 1 {
                     mod_log!("Plan: player {}'s edits wait: vanilla skipped its edit branch this tick (host UI busy).", b.sender);
                 }
-                false
+                None
             }
             Some(_) => {
-                let b = st.plan_batch.take().unwrap();
+                let mut b = st.plan_batch.take().unwrap();
+                // B-DUP notices go after the Plan that carries the refusal (sent inside the tick), so
+                // they show after vanilla's own "your last change was undone" line on the guest.
+                let notes = (b.sender, std::mem::take(&mut b.notices), b.orphaned);
                 unsafe { finish_batch(&mut st, b) };
-                true
+                Some(notes)
             }
-            None => false,
+            None => None,
         }
     };
-    if finished {
+    if let Some((sender, notes, orphaned)) = finished.as_ref() {
+        for n in notes.iter().filter(|_| !*orphaned) {
+            mod_log!("Plan: told player {sender}: {n}");
+            let pkt = crate::protocol::wrap_envelope(0, 0, &crate::protocol::encode_notice(n));
+            unsafe { transport::host_send_raw_to_peer(*sender, &pkt) };
+        }
+    }
+    if finished.is_some() {
         // Vanilla re-takes its guest unit total after a batch (0x14039c203); so does the split.
         unsafe { rebase_unit_values(ctx) };
     }
@@ -2117,7 +2149,7 @@ mod tests {
             edit(2, 330.0, "+ p garrison = 2000.5 2000.5 1
 "),
         ];
-        let pre = preprocess_batch(&st, 1, edits, Some((3, &cash_for)));
+        let pre = preprocess_batch(&st, 1, edits, Some((3, &cash_for)), &[], &[]);
         assert_eq!((pre.frame, pre.converted), (Some(3), 1));
         assert_eq!(monies(&pre.fed), vec![350.0, 330.0]);
         // The balances a shared-mode sale is valued on are all for 3 players too.
@@ -2127,11 +2159,33 @@ mod tests {
 
         // The other order: the guest rescaled to 3 before the host did (the host is still at 4).
         st.planners[1].money_n = Some(3);
-        let pre = preprocess_batch(&st, 1, vec![edit(3, 330.0, "")], Some((4, &cash_for)));
+        let pre = preprocess_batch(&st, 1, vec![edit(3, 330.0, "")], Some((4, &cash_for)), &[], &[]);
         assert_eq!(monies(&pre.fed), vec![230.0]);
 
         // money_rescale = keep (no frames): nothing moves.
-        let pre = preprocess_batch(&st, 1, vec![edit(4, 330.0, "")], None);
+        let pre = preprocess_batch(&st, 1, vec![edit(4, 330.0, "")], None, &[], &[]);
         assert_eq!((monies(&pre.fed), pre.converted), (vec![330.0], 0));
+    }
+
+    #[test]
+    fn bdup_batch_refuses_an_exact_copy_with_a_notice() {
+        // Live 2026-12-07 step 8: player 1 owns a zone; player 2's zone snapped exactly onto it.
+        let zone = "p zone = 4 14504.617 9823.671 14759.729 9823.671 14759.729 9625.251 14504.617 9625.251 1 1 1 1";
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.owners.set(zone, 1);
+        let board = vec![zone.to_string()];
+        let owned = board.clone();
+        let copy = edit(2, 900.0, &format!("+ {zone}\n"));
+        let wall = edit(3, 880.0, "+ p zone = 2 1.5 1.5 2.5 2.5\n");
+        let pre = preprocess_batch(&st, 2, vec![copy.clone(), wall], None, &board, &owned);
+        assert_eq!(pre.mod_refused, vec![2]);
+        assert_eq!(pre.fed.len(), 1, "the unrelated wall is still fed");
+        assert_eq!(pre.adds, vec!["p zone = 2 1.5 1.5 2.5 2.5".to_string()]);
+        assert_eq!(pre.notices.len(), 1);
+        assert!(pre.notices[0].contains("'s zone is already there"), "{:?}", pre.notices);
+        // The builder's own copy is fed as before, with no notice.
+        let pre = preprocess_batch(&st, 1, vec![copy], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty() && pre.notices.is_empty());
+        assert_eq!(pre.fed.len(), 1);
     }
 }

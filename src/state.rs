@@ -59,6 +59,9 @@ pub struct PlanBatch {
     pub fed: usize,
     /// Watchdog WARN lines written so far.
     pub warned: u64,
+    /// B-DUP notices for the sender (its edits the host refused as exact copies), sent after the
+    /// batch's Plan.
+    pub notices: Vec<String>,
 }
 
 impl PlanBatch {
@@ -78,6 +81,7 @@ impl PlanBatch {
             cash_moved: 0.0,
             fed: 0,
             warned: 0,
+            notices: Vec::new(),
         }
     }
 }

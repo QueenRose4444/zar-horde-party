@@ -841,6 +841,18 @@ pub fn refused_no_mod_notice(who: &str) -> String {
     format!("CO-OP: {} can't join: no More Players mod.", short_name(who.trim(), 12))
 }
 
+/// B-DUP: the notice for a player whose new build was an exact copy of `who`'s `line` (vanilla
+/// snapped it onto theirs) and was undone. At most 54 characters, like the notices above.
+pub fn duplicate_notice(who: &str, line: &str) -> String {
+    let what = match line.split_once(" = ").map(|(k, _)| k.strip_prefix("p ").or_else(|| k.strip_prefix("g ")).unwrap_or(k)) {
+        Some("zone") if zone_points(line).is_some_and(|p| p.len() == 2) => "wall",
+        Some("zone") => "zone",
+        Some("garrison") => "garrison",
+        _ => "build",
+    };
+    format!("CO-OP: {}'s {what} is already there", short_name(who.trim(), 19))
+}
+
 /// Notice sent to a joiner refused because the lobby is already at `max_players` (T-73).
 pub fn lobby_full_notice(occupied: usize, max_players: usize) -> String {
     format!("Lobby is full ({occupied}/{max_players})")
@@ -1131,6 +1143,12 @@ mod tests {
         assert_eq!(no_mod_notice("Player 2"), "CO-OP: Player 2 has no More Players: 2P game.");
         // 944 px at about 15.7 px a character from x = 32: 54 characters at most.
         assert!(no_mod_notice("A very long Steam persona name").chars().count() <= 54);
+        // B-DUP notices name the kind of build.
+        let zone = "p zone = 4 1 1 2 1 2 2 1 2 1 1 1 1";
+        assert_eq!(duplicate_notice("ZAR-P2", zone), "CO-OP: ZAR-P2's zone is already there");
+        assert_eq!(duplicate_notice("ZAR-P4 (away)", "zone = 2 1 1 2 1"), "CO-OP: ZAR-P4 (away)'s wall is already there");
+        assert_eq!(duplicate_notice("Ryla", "g garrison = 1 2 3"), "CO-OP: Ryla's garrison is already there");
+        assert!(duplicate_notice("A very long Steam persona name", "p garrison = 1 2 3").chars().count() <= 54);
         assert!(refused_no_mod_notice("A very long Steam persona name").chars().count() <= 54);
         assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no More Players mod.");
         assert_eq!(lobby_full_notice(4, 4), "Lobby is full (4/4)");
