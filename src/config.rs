@@ -250,7 +250,7 @@ impl Default for ModConfig {
     }
 }
 
-pub const DEFAULT_CONFIG_INI: &str = r#"# Zombies Aren't Real -- More Players Co-op Mod (mods/configs/zar-more-players.ini)
+pub const DEFAULT_CONFIG_INI: &str = r#"# Zombies Aren't Real -- Horde Party Co-op Mod (mods/configs/zar-more-players.ini)
 # winhttp.dll goes beside zombies-arent-real.exe; this file lives in mods/configs/ (created on first launch).
 # Remove winhttp.dll at any time to return to 100% vanilla with no save impact.
 # Host settings automatically sync to all connected guests.
@@ -323,7 +323,7 @@ carry_share = vanilla_half
 # builds in Ownership View (Shift+V). Everyone in the session sees the colour you pick here.
 #   auto = the default colour of your player slot below (p1 = host, p2 = first guest, ...)
 #   or one of: blue, orange, green, purple, gold, cyan, pink, coral, red, lime, white, brown
-# Also on Settings > MODS > MORE PLAYERS ("My colour"), which a guest can change too.
+# Also on Settings > MODS > HORDE PARTY ("My colour"), which a guest can change too.
 mine = auto
 # Default colour of each player slot (R G B, 0-255), for players who keep "auto"
 p1 = 70 170 255

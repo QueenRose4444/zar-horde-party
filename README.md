@@ -1,4 +1,6 @@
-# Zombies Aren't Real: More Players
+# Zombies Aren't Real: Horde Party
+
+*(Called "More Players" up to v0.1.9.)*
 
 Play **Zombies Aren't Real** co-op with **up to 8 players** instead of 2.
 
@@ -19,7 +21,7 @@ Money stays fair however many of you play, every player keeps their own builds i
 
 **Easy way**
 
-1. Download the zip from [Releases](https://github.com/QueenRose4444/zar-more-players/releases) and unzip it.
+1. Download the zip from [Releases](https://github.com/QueenRose4444/zar-horde-party/releases) and unzip it.
 2. Double-click `install.bat`.
 
 `install.bat` finds the game through Steam, copies `winhttp.dll` into the game folder and checks that the copy is exact. If another mod's `winhttp.dll` is already there, it keeps it as `winhttp.dll.before-more-players`. If it cannot find the game, it asks you to paste the game folder.

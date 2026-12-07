@@ -96,7 +96,7 @@ unsafe fn start_mod() {
     game::set_base(exe_base);
 
     mod_log!(
-        "=== Zombies Aren't Real More Players v{} initializing (base=0x{:x}, dir={}) ===",
+        "=== Zombies Aren't Real Horde Party v{} initializing (base=0x{:x}, dir={}) ===",
         env!("CARGO_PKG_VERSION"),
         exe_base,
         game_dir.display()
@@ -136,7 +136,7 @@ unsafe fn start_mod() {
     unsafe { install_more_players(&exe_path(), cfg_allow_unknown, t0) };
 
     // 3. The shared loader (D-09): mods/*.dll and scripts/*.asi, after our own hooks so a mod that
-    //    patches the same functions cannot switch More Players off. Runs on every build: each mod
+    //    patches the same functions cannot switch Horde Party off. Runs on every build: each mod
     //    checks the game build itself.
     modkit::loader::load_all(&game_dir);
 }
@@ -175,7 +175,7 @@ unsafe fn install_more_players(exe_path: &std::path::Path, cfg_allow_unknown: bo
     if !all_ok || (!known && !allow_unknown) {
         mod_log!("Mod NOT installed: the game is running unmodified (solo and 2-player co-op work as normal).");
         build_check::notify_player(
-            "Zombies Aren't Real has updated, and this version of the More Players mod was made for an \
+            "Zombies Aren't Real has updated, and this version of the Horde Party mod was made for an \
              older build, so it has switched itself off. The game runs normally (solo and 2-player co-op).\n\n\
              Update the mod to play with 3 or more players."
                 .to_string(),

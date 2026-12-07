@@ -838,16 +838,16 @@ pub fn menu_roster_label(players: usize) -> Option<String> {
     (players >= 3).then(|| format!("{players}P"))
 }
 
-/// The host's notice for a player whose game has no More Players. Short enough for the status
+/// The host's notice for a player whose game has no Horde Party. Short enough for the status
 /// line of a narrow (944 px) window: at most 54 characters.
 pub fn no_mod_notice(who: &str) -> String {
-    format!("CO-OP: {} has no More Players: 2P game.", short_name(who.trim(), 12))
+    format!("CO-OP: {} has no Horde Party: 2P game.", short_name(who.trim(), 12))
 }
 
-/// The host's notice for a player refused for having no More Players in a 3+ player game (same
+/// The host's notice for a player refused for having no Horde Party in a 3+ player game (same
 /// 54-character limit).
 pub fn refused_no_mod_notice(who: &str) -> String {
-    format!("CO-OP: {} can't join: no More Players mod.", short_name(who.trim(), 12))
+    format!("CO-OP: {} can't join: no Horde Party mod.", short_name(who.trim(), 12))
 }
 
 /// B-DUP: the notice for a player whose new build was an exact copy of `who`'s `line` (vanilla
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(menu_roster_label(3).as_deref(), Some("3P"));
         // Vanilla cuts the button's name at 16 bytes; "8P" is shorter than most names.
         assert!(menu_roster_label(8).unwrap().len() <= 3);
-        assert_eq!(no_mod_notice("Player 2"), "CO-OP: Player 2 has no More Players: 2P game.");
+        assert_eq!(no_mod_notice("Player 2"), "CO-OP: Player 2 has no Horde Party: 2P game.");
         // 944 px at about 15.7 px a character from x = 32: 54 characters at most.
         assert!(no_mod_notice("A very long Steam persona name").chars().count() <= 54);
         // B-DUP notices name the kind of build.
@@ -1216,7 +1216,7 @@ mod tests {
         assert!(notices_to_show(n("late"), &mut held, true, true, 10_000).is_empty());
         assert_eq!(notices_to_show(Vec::new(), &mut held, true, true, 10_000 + NOTICE_HOLD_MAX_MS), n("late"));
         assert!(refused_no_mod_notice("A very long Steam persona name").chars().count() <= 54);
-        assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no More Players mod.");
+        assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no Horde Party mod.");
         assert_eq!(lobby_full_notice(4, 4), "Lobby is full (4/4)");
         assert_eq!(lobby_full_notice(8, 8), "Lobby is full (8/8)");
         assert!(lobby_full_notice(8, 8).chars().count() <= 54);

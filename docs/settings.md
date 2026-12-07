@@ -29,8 +29,8 @@ The mod leaves `zombies-arent-real.exe`, `steam_api64.dll` and `config.ini` unto
 
 Open **Settings** (main menu or in game) and pick **MODS** under GAME FILES. The page uses the game's own buttons, toggles and colours.
 
-- The row of buttons at the top lists every loaded mod: **MORE PLAYERS** and **CO-OP SAVES** first, then each file from `mods/` and `scripts/`. A file that failed to load is listed with the reason, in red.
-- **More Players** shows: max players, who can change builds (ownership), money mode, **Co-op bonus** (`+0%` to `+100%` in steps of 10), bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour).
+- The row of buttons at the top lists every loaded mod: **HORDE PARTY** and **CO-OP SAVES** first, then each file from `mods/` and `scripts/`. A file that failed to load is listed with the reason, in red.
+- **Horde Party** shows: max players, who can change builds (ownership), money mode, **Co-op bonus** (`+0%` to `+100%` in steps of 10), bonus per extra player, money each (fixed), money multiplier, what happens when players join or leave, how much of the host's solo savings the host keeps, and **My colour** (shown in that colour).
 - Rows that do not apply to the chosen money mode are greyed out. For example, `When players join/leave` is greyed out in `PER PLAYER` mode.
 - A note under the rows shows what each player gets (for example *Each player gets 75% of a solo stage's money*). While you are in a stage it also shows a dollar estimate (for example *about $4,917 each this stage*). A second note shows the skill-point share (for example *Skill points each: 63% of solo (vanilla 50%)*, from `sp_coop_bonus_percent`).
 - `<` and `>` change a value. The change is written to `mods/configs/zar-more-players.ini` at once and applied:

@@ -6,7 +6,7 @@
 //! loader already loaded), then `zar_mod_info()` if
 //! exported (settings rows on the Mods page, see `abi.rs`). Every step and failure is written to
 //! `mods/logs/mod-loader.log`, whatever `debug_log` says. A file that fails to load is listed on
-//! the Mods page as failed and skipped; it does not stop the game or More Players.
+//! the Mods page as failed and skipped; it does not stop the game or Horde Party.
 
 use std::fs::File;
 use std::io::Write;
@@ -211,7 +211,7 @@ unsafe fn load_one(c: &Candidate, game_dir: &Path, log: &mut LoaderLog) {
     registry::add(entry);
 }
 
-/// Load every mod file. Safe to call once, from the init thread, after More Players' own hooks.
+/// Load every mod file. Safe to call once, from the init thread, after Horde Party' own hooks.
 pub fn load_all(game_dir: &Path) {
     let mut log = LoaderLog::open(game_dir);
     let mut skip = vec!["winhttp.dll".to_string()];
@@ -222,7 +222,7 @@ pub fn load_all(game_dir: &Path) {
     }
     let found = discover(game_dir, &skip);
     log.line(&format!(
-        "More Players v{} mod loader: {} file(s) in mods/*.dll and scripts/*.asi",
+        "Horde Party v{} mod loader: {} file(s) in mods/*.dll and scripts/*.asi",
         env!("CARGO_PKG_VERSION"),
         found.len()
     ));

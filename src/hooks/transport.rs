@@ -1083,7 +1083,7 @@ unsafe fn host_on_unmodded_hello(pid: u8, name: &str) -> bool {
         unsafe { ui::restore_hud_peer_name() };
         state::set_vanilla_session(true);
         mod_log!(
-            "Host: {who} (slot {pid}) has no More Players mod (or another version): plain vanilla 2-player co-op; {} other connecting guest(s) dropped.",
+            "Host: {who} (slot {pid}) has no Horde Party mod (or another version): plain vanilla 2-player co-op; {} other connecting guest(s) dropped.",
             others.len()
         );
         for o in others {
@@ -1101,7 +1101,7 @@ unsafe fn host_on_unmodded_hello(pid: u8, name: &str) -> bool {
         queue_tell(crate::players::no_mod_notice(&who));
         true
     } else {
-        unsafe { host_refuse_guest(pid, "refused: no More Players mod (or another version) in a modded game") };
+        unsafe { host_refuse_guest(pid, "refused: no Horde Party mod (or another version) in a modded game") };
         queue_tell(crate::players::refused_no_mod_notice(&who));
         false
     }
@@ -1200,7 +1200,7 @@ unsafe fn process_incoming_packet(
         let modded = state::lock().host_modded == Some(true);
         if !modded {
             state::set_vanilla_session(true);
-            mod_log!("Guest: the host has no More Players mod (or another version): plain vanilla 2-player co-op.");
+            mod_log!("Guest: the host has no Horde Party mod (or another version): plain vanilla 2-player co-op.");
             return Some((sender_id, payload));
         }
     }

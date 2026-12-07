@@ -4,7 +4,7 @@
 //! page is open (tab 9), replaces the tab's content with ours; the menu dispatcher sends our
 //! actions (0xE0..0xFE) here; the settings draw adds the free text (setting names, values, notes)
 //! after the game drew its widgets. Everything a player changes is written to the mod's ini at
-//! once and applied through the mod's own path (More Players: the hot-reload path).
+//! once and applied through the mod's own path (Horde Party: the hot-reload path).
 
 pub mod ui;
 
@@ -59,7 +59,7 @@ struct Page {
     last_check_ms: u64,
     /// Why the values can't be changed right now (co-op guest), shown as a note.
     read_only: Option<String>,
-    /// Extra notes from the value source (More Players: the money line).
+    /// Extra notes from the value source (Horde Party: the money line).
     info: Vec<(String, (u8, u8, u8))>,
     /// Last config read from `zar-more-players.ini`, so the money summary updates dynamically with
     /// the current stage's solo grant even when the ini has not changed (D-23).
@@ -144,7 +144,7 @@ fn refresh_values(pg: &mut Page) {
                 pg.values = more_players::values_for(&m.settings, &cfg);
                 // One line each (49 characters fit), so the notes end above the key hints.
                 pg.read_only = Some(if state::vanilla_session() || modded == Some(false) {
-                    "The host has no More Players: vanilla 2P rules.".into()
+                    "The host has no Horde Party: vanilla 2P rules.".into()
                 } else {
                     "Host's settings, read only (My colour is yours).".into()
                 });

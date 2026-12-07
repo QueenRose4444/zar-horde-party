@@ -1,4 +1,4 @@
-//! More Players' own rows on the Mods page.
+//! Horde Party' own rows on the Mods page.
 
 use std::path::Path;
 
@@ -51,7 +51,7 @@ pub fn settings() -> Vec<SettingDef> {
     ]
 }
 
-/// The co-op save rows (their own page, "CO-OP SAVES": the More Players page is full). Ranges and
+/// The co-op save rows (their own page, "CO-OP SAVES": the Horde Party page is full). Ranges and
 /// values are what `ModConfig::parse` accepts in `[saves]`.
 pub fn saves_settings() -> Vec<SettingDef> {
     vec![
@@ -220,8 +220,8 @@ pub fn save_and_apply(game_dir: &Path, def: &SettingDef, value: &str) -> Result<
 
 pub fn entry() -> ModEntry {
     ModEntry {
-        name: "More Players".into(),
-        name_upper: "MORE PLAYERS".into(),
+        name: "Horde Party".into(),
+        name_upper: "HORDE PARTY".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "Co-op for 3 to 8 players".into(),
         file: "winhttp.dll".into(),
@@ -231,13 +231,13 @@ pub fn entry() -> ModEntry {
     }
 }
 
-/// The CO-OP SAVES page: the same ini and the same host-controlled sync as More Players.
+/// The CO-OP SAVES page: the same ini and the same host-controlled sync as Horde Party.
 pub fn saves_entry() -> ModEntry {
     ModEntry {
         name: "Co-op Saves".into(),
         name_upper: "CO-OP SAVES".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        description: "Per-player co-op saves (part of More Players)".into(),
+        description: "Per-player co-op saves (part of Horde Party)".into(),
         file: "winhttp.dll".into(),
         status: Status::Builtin,
         settings: saves_settings(),

@@ -44,7 +44,7 @@ pub fn notify_player(text: String) {
     std::thread::spawn(move || {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
         let body: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = "More Players mod".encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "Horde Party mod".encode_utf16().chain(Some(0)).collect();
         unsafe {
             MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
         }

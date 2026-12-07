@@ -1,4 +1,4 @@
-//! Every mod the Mods page lists: More Players itself, then each file the loader tried.
+//! Every mod the Mods page lists: Horde Party itself, then each file the loader tried.
 //!
 //! Entries are only ever added, never removed or edited, so string data handed to the game's widget
 //! list (`name_upper`) stays valid for the life of the process.
