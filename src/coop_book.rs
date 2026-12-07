@@ -45,6 +45,9 @@ pub const MAX_SLOT_MONEY: f64 = 1e7;
 /// with no lower limit, and the save writes that value as is. Rejecting it at load would throw the
 /// whole slot away, so negative values down to `-MAX_SLOT_MONEY` load normally (v0.1.6 part 3).
 pub fn validate_slot_money(cash: f64, carry: f64) -> Result<(), String> {
+    // A huge value (1e308) printed with `{}` is 309 digits long; the log gets the short form.
+    let show = |v: f64| if v.abs() < 1e12 { format!("{v}") } else { format!("{v:e}") };
+    let (cash_s, carry_s, total_s) = (show(cash), show(carry), show(cash + carry));
     if !cash.is_finite() {
         return Err(format!("non-finite float for 'cash': {cash}"));
     }
@@ -52,14 +55,14 @@ pub fn validate_slot_money(cash: f64, carry: f64) -> Result<(), String> {
         return Err(format!("non-finite float for 'carry': {carry}"));
     }
     if cash.abs() > MAX_SLOT_MONEY {
-        return Err(format!("'cash' {cash} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
+        return Err(format!("'cash' {cash_s} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
     if carry.abs() > MAX_SLOT_MONEY {
-        return Err(format!("'carry' {carry} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
+        return Err(format!("'carry' {carry_s} exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
     let total = cash + carry;
     if !total.is_finite() || total.abs() > MAX_SLOT_MONEY {
-        return Err(format!("'cash' + 'carry' ({total}) exceeds maximum magnitude {MAX_SLOT_MONEY}"));
+        return Err(format!("'cash' + 'carry' ({total_s}) exceeds maximum magnitude {MAX_SLOT_MONEY}"));
     }
     Ok(())
 }
@@ -2546,6 +2549,15 @@ mod tests {
                 p.invalid_slots[0].reason
             );
         }
+    }
+
+    #[test]
+    fn huge_money_error_is_short() {
+        // T-98: the log line for a 1e308 slot printed all 309 digits.
+        let e = validate_slot_money(1e308, 0.0).unwrap_err();
+        assert!(e.contains("1e308") && e.len() < 100, "{e}");
+        let e = validate_slot_money(5e6, 6e6).unwrap_err();
+        assert!(e.contains("11000000"), "{e}");
     }
 
     #[test]
