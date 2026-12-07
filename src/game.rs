@@ -343,6 +343,12 @@ pub mod rva {
     pub const COOP_REPRICE_ACK: usize = 0x734328; // f32
     /// Set when the edit queue has entries to process (host) / a Plan arrived (guest).
     pub const COOP_EDITS_PENDING: usize = 0x7345a8; // u8
+    /// u8, guest: the Plan waiting in `COOP_EDITS_PENDING` refused one of this guest's edits. The
+    /// Plan handler ORs it in (0x14033feb5) before it sets `COOP_EDITS_PENDING` (0x14033fefd); the
+    /// coop tick clears it (0x140399c5e) when it applies that Plan and then writes
+    /// "coop.flash.plan_refused" ("{name} changed the plan at the same moment - your last change
+    /// was undone") with `tell_player` (0x140399d1b).
+    pub const COOP_PLAN_REFUSED: usize = 0x7345a9; // u8
     /// Host: the partner's settings hash from its READY (`sub_140328e40` value).
     pub const COOP_PEER_SETTINGS: usize = 0x7345e0; // u64
     /// Host: resend the Plan at the end of the next coop tick (set by PLAN_WANT).
@@ -458,6 +464,17 @@ pub mod rva {
     pub const PLAN_KEY_MISMATCH: usize = 0x7345d9;
     /// The board text as last diffed by the planning tick (`string`; 0x1403a5a88, 0x1403a5b43).
     pub const LAST_BOARD: usize = 0x734550;
+    /// u8: the change the next `FN_PLAN_LOCAL_TICK` diffs came from input. The input handler
+    /// `sub_14000abf0` sets it with 0x734579 (`mov word [0x140734579], 0x101` at 0x14000c208) after
+    /// each key down (not a repeat), key up or mouse button event in co-op while no full-screen
+    /// overlay is up; the Ctrl+Z undo sets it too (0x1400f46ff). 0x734579 has the next coop tick run
+    /// the local tick at once (0x1403993ca, 0x1403993fa; otherwise once a second). The local tick
+    /// reads and clears it (0x1403a5a33). Set: a nonzero `FN_TOUCH_GUARD` answer (0x1403a5af1)
+    /// undoes the change: `sub_1403ffc80(LAST_BOARD, 1)` (0x1403a5b5f) loads the last board back
+    /// and sets `LOCAL_MONEY` to its `money =` line, then "coop.flash.not_yours" with `peer_name`,
+    /// and nothing is sent. Clear: the answer (0x1403a5d42) is only logged ("the board changed on
+    /// its own (no input) over %s's placement: sent as it is") and the change is committed and sent.
+    pub const PLAN_INPUT_EDIT: usize = 0x73457a;
     /// Safe zones `[]Zone` data pointer (stride 0x50: `+0` corners `[^][2]f32`, `+8` corner count).
     pub const ZONES: usize = 0x72a558;
     pub const ZONES_LEN: usize = 0x72a560; // i64, ZONES + 0x8

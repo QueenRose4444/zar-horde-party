@@ -354,8 +354,16 @@ unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const O
     };
     if r as u32 == 0 && modded && host {
         // B-DUP: the host's edit may not add an exact copy of a line someone else holds (vanilla
-        // snaps a new zone onto an existing one's corners). Vanilla undoes the change on a nonzero
-        // answer and flashes "coop.flash.not_yours" with `peer_name`; the mod's own notice follows.
+        // snaps a new zone onto an existing one's corners). The local tick calls this guard at two
+        // sites (`rva::PLAN_INPUT_EDIT`). For a change that came from input (0x1403a5af1) a nonzero
+        // answer makes vanilla undo it: it loads `LAST_BOARD` back with its `money =` line, so the
+        // host pays nothing, and flashes "coop.flash.not_yours" with `peer_name`; the mod's notice
+        // follows. A zone or wall the host draws is added inside the input handler (0x14000cdcd ->
+        // `sub_1403aedf0` -> the zone add `sub_14031f5c0`), so it takes this site (live 2026-12-07,
+        // steps 2a/2b: the host's money unchanged, no second copy). For a change with no input
+        // (0x1403a5d42) vanilla only logs the answer and commits the change, so the copy is not
+        // refused there, only logged; a host copy kept that way is the host's own line (a new copy
+        // never takes another player's, `OwnerBook::apply_change`).
         // Away players' lines count too, also under `absent_builds = host_controls`.
         let (old_s, new_s) = unsafe { (read_str(old), read_str(new)) };
         let own = unsafe { owned_lines() };
@@ -366,8 +374,15 @@ unsafe extern "C" fn detour_touch_guard(old: *const OdinSlice<u8>, new: *const O
                 .map(|(line, o)| (line, o, o.map_or_else(|| "another player".to_string(), |o| st.name_of(o))))
         };
         if let Some((line, o, who)) = hit {
+            if !plan_host::local_tick_from_input() {
+                mod_log!(
+                    "Touch guard: a board change with no input adds an exact copy of {who}'s {} (owner {o:?}): kept, vanilla commits a change with no input whatever this guard answers (B-DUP not applied).",
+                    plan::line_kind(&line)
+                );
+                return r;
+            }
             mod_log!(
-                "Touch guard: the host's edit adds an exact copy of {who}'s {} (owner {o:?}): undone (B-DUP).",
+                "Touch guard: the host's edit adds an exact copy of {who}'s {} (owner {o:?}): refused; vanilla loads the last board and its money back (B-DUP).",
                 plan::line_kind(&line)
             );
             unsafe { ui::begin_name_override(&who) };

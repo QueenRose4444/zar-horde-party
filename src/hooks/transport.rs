@@ -110,6 +110,9 @@ static IN_COOP_LEAVE: AtomicBool = AtomicBool::new(false);
 /// Messages for the local player, shown after this poll's messages were dispatched, so vanilla's
 /// own "X joined" for the same Hello does not overwrite them.
 static PENDING_TELLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Guest: messages held back while a Plan that refused one of this guest's edits waits to be
+/// applied, with when (`players::notices_to_show`).
+static HELD_TELLS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 /// Guest (T-73): notice received while still in `"JOINING..."` (before Hello connected). Re-shown
 /// right after `coop_leave` so a refusal like `"Lobby is full (4/4)"` survives vanilla's generic
 /// `"the other player left"` / `"connection lost"` flash even if `NOTICE` and `BYE` arrive on
@@ -1792,7 +1795,20 @@ unsafe extern "C" fn detour_link_recv(ctx: *mut c_void) {
         }
     }
 
-    let tells = std::mem::take(&mut *PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut tells = std::mem::take(&mut *PENDING_TELLS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !is_host && !vanilla {
+        // B-DUP finding 3: the host's notice for a refused edit comes with the Plan that refuses
+        // it; vanilla's "your last change was undone" line, written when it applies that Plan,
+        // would cover a notice shown now. Hold it until the Plan was applied.
+        let (waiting, refused) =
+            unsafe { (*game::ptr_at::<u8>(rva::COOP_EDITS_PENDING) != 0, *game::ptr_at::<u8>(rva::COOP_PLAN_REFUSED) != 0) };
+        let mut held = HELD_TELLS.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = tells.len();
+        tells = crate::players::notices_to_show(tells, &mut held, waiting, refused, now_ms());
+        if queued > 0 && waiting && refused {
+            mod_log!("Guest: {queued} notice(s) held until vanilla applies the Plan that refused an edit of ours.");
+        }
+    }
     for t in tells {
         unsafe { ui::tell_player(&t, ctx) };
     }
@@ -1943,6 +1959,8 @@ unsafe extern "C" fn detour_coop_leave(ctx: *mut c_void) {
         st.reset_session();
     }
     crate::hooks::planning::forget_carry_split();
+    // Notices held for a refusing Plan are about the session just left.
+    HELD_TELLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // F9: clear module-level save/planning statics (including ADJUST_SERIAL) so the next session starts clean.
     save_hooks::reset_session();
     plan_host::reset_session();

@@ -1174,6 +1174,9 @@ pub enum DupRefusal {
     /// It removes a copy of `line` that an earlier edit of the same batch tried to add and the host
     /// refused: the guest had not heard of the refusal yet, so the copy it removes is not its own.
     RemovesRefused { line: String },
+    /// `per_player` only: it removes, as its own (`- p `), a copy of `line` it does not hold; the
+    /// copy it would take is `owner`'s (None: not known). See `DupGuard::per_player`.
+    RemovesNotHeld { line: String, owner: Option<u8> },
 }
 
 /// B-DUP (live 2026-12-07): a guest's edit that adds an exact copy of a board line someone else
@@ -1191,12 +1194,38 @@ pub struct DupGuard<'a> {
     owners: &'a OwnerBook,
     copies: HashMap<String, Vec<Option<u8>>>,
     refused: Vec<String>,
+    per_player: bool,
 }
 
 impl<'a> DupGuard<'a> {
     /// `board`: the host's board lines (`board_lines_of_text(LAST_BOARD)`), `owned`: its owned list.
     pub fn new(board: &'a [String], owned: &'a [String], owners: &'a OwnerBook) -> Self {
-        Self { board, owned, owners, copies: HashMap::new(), refused: Vec::new() }
+        Self { board, owned, owners, copies: HashMap::new(), refused: Vec::new(), per_player: false }
+    }
+
+    /// B-DUP review finding 2: in `per_player` mode (`on`) a removal the sender sends as its own
+    /// (`- p `) of a line it holds no copy of is refused (`DupRefusal::RemovesNotHeld`). Each Plan
+    /// shows a guest its own copies and `GROUP` lines as `g ` and every other copy as `p `
+    /// (`guest_line_prefix`), and vanilla's guard on the guest refuses edits of `p ` lines, so such a
+    /// removal only comes from a stale view: a guest whose copy was refused in one batch and whose
+    /// refusing Plan had not reached it yet sold that copy in the next batch, and the host would
+    /// remove the only copy left, another player's, while the seller kept the refund. `shared` mode
+    /// is left as it was: there a guest may sell other guests' builds (`decide_edit`).
+    pub fn per_player(mut self, on: bool) -> Self {
+        self.per_player = on;
+        self
+    }
+
+    /// The first of `n` removals by `sender` of `line` (as its own) that would take a copy that is
+    /// neither the sender's nor a group copy: that copy's builder. None when the sender (or the
+    /// group) holds `n` copies, or the board holds no more copies of the line.
+    fn removal_not_held(&mut self, sender: u8, line: &str, n: usize) -> Option<Option<u8>> {
+        let v = self.copies_of(line);
+        let held = v.iter().filter(|o| **o == Some(sender) || **o == Some(GROUP)).count();
+        if n <= held {
+            return None;
+        }
+        v.iter().find(|o| **o != Some(sender) && **o != Some(GROUP)).copied()
     }
 
     fn copies_of(&mut self, line: &str) -> &mut Vec<Option<u8>> {
@@ -1219,6 +1248,19 @@ impl<'a> DupGuard<'a> {
             let key = canonical_p_line(r);
             if self.refused.contains(&key) && !self.copies_of(&key).contains(&Some(sender)) {
                 return Some(DupRefusal::RemovesRefused { line: key });
+            }
+        }
+        if self.per_player {
+            // Removals sent as the sender's own, counted per line (two `- p L` need two own copies).
+            let own: Vec<String> = info.removed.iter().filter(|r| r.starts_with("p ")).map(|r| canonical_p_line(r)).collect();
+            let mut seen: HashSet<&str> = HashSet::new();
+            for key in &own {
+                if !seen.insert(key.as_str()) {
+                    continue;
+                }
+                if let Some(owner) = self.removal_not_held(sender, key, count_of(&own, key)) {
+                    return Some(DupRefusal::RemovesNotHeld { line: key.clone(), owner });
+                }
             }
         }
         for a in info.added.iter().filter(|a| crate::players::is_board_line(a)) {
@@ -4489,6 +4531,68 @@ mod tests {
         let w = edit_info("+ p zone = 2 1.5 1.5 2.5 2.5\n");
         g.apply(1, &w);
         assert!(g.check(2, &w).is_some());
+    }
+
+    #[test]
+    fn bdup_review2_per_player_refuses_removing_a_copy_the_sender_does_not_hold() {
+        // Review finding 2: player 2's copy of player 1's L was refused in batch N; batch N+1 (a new
+        // guard) brings player 2's sale of that copy, sent before the refusing Plan reached it.
+        let mut b = OwnerBook::default();
+        b.set(L8, 1);
+        let owned = lines(&[L8]);
+        let board = lines(&[L8]);
+        let sell = edit_info(&format!("- {L8}\n"));
+        let mut g = DupGuard::new(&board, &owned, &b).per_player(true);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: Some(1) }));
+        // The builder's own sale, and the same sale in shared mode (a guest may sell another
+        // guest's build there: `decide_edit`), are not refused here.
+        assert_eq!(g.check(1, &sell), None);
+        assert_eq!(DupGuard::new(&board, &owned, &b).check(2, &sell), None);
+        // A removal of a line shown to the sender as its partner's (no `p `: an `owed` cut) is
+        // left to `decide_edit`.
+        assert_eq!(g.check(2, &edit_info(&format!("- {}\n", &L8[2..]))), None);
+        // The host's line, an away (parked) player's, a departed one's and one of unknown builder.
+        let host_line = "p zone = 2 13719.676 10811.434 14181.428 10811.434";
+        let hboard = lines(&[L8, host_line]);
+        let mut g = DupGuard::new(&hboard, &owned, &b).per_player(true);
+        assert_eq!(
+            g.check(2, &edit_info(&format!("- {host_line}\n"))),
+            Some(DupRefusal::RemovesNotHeld { line: host_line.to_string(), owner: Some(HOST) })
+        );
+        for owner in [parked_owner(3), ORPHAN] {
+            let mut p = OwnerBook::default();
+            p.set(L8, owner);
+            let mut g = DupGuard::new(&board, &owned, &p).per_player(true);
+            assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: Some(owner) }));
+        }
+        let empty = OwnerBook::default();
+        let mut g = DupGuard::new(&board, &owned, &empty).per_player(true);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: None }));
+        // A group line is every guest's (`g ` in each Plan): any guest may sell it.
+        let mut grp = OwnerBook::default();
+        grp.set(L8, GROUP);
+        let mut g = DupGuard::new(&board, &owned, &grp).per_player(true);
+        assert_eq!(g.check(2, &sell), None);
+        // Copies are counted: with [1, 2], player 2 may sell one copy, not two.
+        let mut two = OwnerBook::default();
+        two.add(L8, 1);
+        two.add(L8, 2);
+        let (owned2, board2) = (lines(&[L8, L8]), lines(&[L8, L8]));
+        let mut g = DupGuard::new(&board2, &owned2, &two).per_player(true);
+        assert_eq!(g.check(2, &sell), None);
+        let twice = edit_info(&format!("- {L8}\n- {L8}\n"));
+        assert_eq!(g.check(2, &twice), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: Some(1) }));
+        // After its own sale was accepted, a second sale in the same batch finds no copy of its own.
+        g.apply(2, &sell);
+        assert_eq!(g.check(2, &sell), Some(DupRefusal::RemovesNotHeld { line: L8.to_string(), owner: Some(1) }));
+        // A line it built earlier in the same batch is its own to sell.
+        let mut g = DupGuard::new(&board, &owned, &b).per_player(true);
+        let w = edit_info("+ p zone = 2 1.5 1.5 2.5 2.5\n");
+        assert_eq!(g.check(2, &w), None);
+        g.apply(2, &w);
+        assert_eq!(g.check(2, &edit_info("- p zone = 2 1.5 1.5 2.5 2.5\n")), None);
+        // A removal of a line the board does not hold is not B-DUP's to judge.
+        assert_eq!(g.check(2, &edit_info("- p zone = 2 9.5 9.5 8.5 8.5\n")), None);
     }
 
     #[test]

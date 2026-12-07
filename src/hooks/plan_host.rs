@@ -46,6 +46,10 @@ static ORIG_PARTNER_INDEX: AtomicUsize = AtomicUsize::new(0);
 /// Bypass the D-24 parked-line filter inside `detour_partner_index` while measuring unit values or
 /// drawing the stats panel's "Owned by ... (away)" row.
 static PARTNER_INDEX_RAW: AtomicBool = AtomicBool::new(false);
+/// `rva::PLAN_INPUT_EDIT` as the running `FN_PLAN_LOCAL_TICK` read it (recorded on entry, before the
+/// tick clears it): which of the tick's two `FN_TOUCH_GUARD` calls is running, the one whose nonzero
+/// answer undoes the change (input) or the one that only logs it (no input).
+static LOCAL_TICK_INPUT: AtomicBool = AtomicBool::new(false);
 /// Set whenever the set of parked builds, reassigned lines, or `absent_builds` changes so the next
 /// coop/local tick (or board resume) rebuilds vanilla's partner index with the updated view.
 static PARTNER_INDEX_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -684,10 +688,12 @@ type Frames<'a> = Option<(usize, &'a dyn Fn(usize) -> f32)>;
 /// MONEY_FRAME notes between its edits: each edit's money is moved into the host's count from the
 /// count the guest's money was for when it sent that edit (review finding 2).
 /// B-DUP: an edit that adds an exact copy of a line someone else owns on `board` (the host's board
-/// lines; `owned` = its owned list) is refused, with a notice for the sender (`plan::DupGuard`).
+/// lines; `owned` = its owned list) is refused, with a notice for the sender (`plan::DupGuard`); in
+/// `per_player` mode so is a removal, as the sender's own, of a line it holds no copy of (review
+/// finding 2: a refused copy sold in the next batch).
 fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Frames, board: &[String], owned: &[String]) -> PreBatch {
     let shared = shared(st);
-    let mut dups = plan::DupGuard::new(board, owned, &st.owners);
+    let mut dups = plan::DupGuard::new(board, owned, &st.owners).per_player(!shared);
     let present_guests = st.active_guests();
     let slot = &st.planners[sender as usize];
     let mut base = SaleBase { money: slot.sale_base, gtook: slot.seen_gtook, rtook: slot.seen_rtook };
@@ -734,7 +740,7 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
         out.edit_bases.push((m.a, base));
         let decision = match dups.check(sender, &info) {
             Some(why) => {
-                match &why {
+                let reason = match &why {
                     plan::DupRefusal::Copies { line, owner } => {
                         let who = owner.map_or_else(|| "another player".to_string(), |o| st.name_of(o));
                         mod_log!(
@@ -743,15 +749,28 @@ fn preprocess_batch(st: &ModState, sender: u8, edits: Vec<Vec<u8>>, frames: Fram
                             plan::line_kind(line)
                         );
                         out.notices.push(crate::players::duplicate_notice(&who, line));
+                        "it copies another player's build exactly (B-DUP)"
                     }
-                    plan::DupRefusal::RemovesRefused { line } => mod_log!(
-                        "Plan: edit #{} from player {sender} removes the {} copy the host refused earlier in this batch: refused (B-DUP).",
-                        m.a,
-                        plan::line_kind(line)
-                    ),
-                }
+                    plan::DupRefusal::RemovesRefused { line } => {
+                        mod_log!(
+                            "Plan: edit #{} from player {sender} removes the {} copy the host refused earlier in this batch: refused (B-DUP).",
+                            m.a,
+                            plan::line_kind(line)
+                        );
+                        "it removes a copy the host refused (B-DUP)"
+                    }
+                    plan::DupRefusal::RemovesNotHeld { line, owner } => {
+                        let who = owner.map_or_else(|| "another player".to_string(), |o| st.name_of(o));
+                        mod_log!(
+                            "Plan: edit #{} from player {sender} removes, as its own, a {} it holds no copy of; the copy left is {who}'s (owner {owner:?}): refused (B-DUP).",
+                            m.a,
+                            plan::line_kind(line)
+                        );
+                        "it removes a copy it does not hold (B-DUP)"
+                    }
+                };
                 dups.refuse(&why);
-                EditDecision::Refuse("it copies another player's build exactly (B-DUP)")
+                EditDecision::Refuse(reason)
             }
             None => plan::decide_edit(m.a, sender, &info, &text, &st.owners, base, shared, &present_guests),
         };
@@ -1620,10 +1639,25 @@ unsafe fn coop_away_bracket_close(b0: AwaySnap, ctx: *mut c_void) {
     unsafe { settle_away_credit("guest batch credit", &b0, &b1, -paid, units_same, &excluded) };
 }
 
+/// Whether the running local tick's change came from input (`LOCAL_TICK_INPUT`): then a nonzero
+/// touch-guard answer makes vanilla undo the change; otherwise vanilla commits it whatever the
+/// guard answers. Read by `players_ui::detour_touch_guard` (B-DUP review finding 1).
+pub(crate) fn local_tick_from_input() -> bool {
+    LOCAL_TICK_INPUT.load(Ordering::Relaxed)
+}
+
+/// `orig(force, ctx)` with `LOCAL_TICK_INPUT` set from `rva::PLAN_INPUT_EDIT` as the tick will read
+/// it (its first host-side read, 0x1403a5a33, runs before anything else can change it).
+unsafe fn run_local_tick(orig: FnLocalTick, force: u8, ctx: *mut c_void) {
+    let before = LOCAL_TICK_INPUT.swap(unsafe { rd::<u8>(rva::PLAN_INPUT_EDIT) } != 0, Ordering::Relaxed);
+    unsafe { orig(force, ctx) };
+    LOCAL_TICK_INPUT.store(before, Ordering::Relaxed);
+}
+
 unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
     let orig: FnLocalTick = unsafe { std::mem::transmute(ORIG_LOCAL_TICK.load(Ordering::Relaxed)) };
     if !is_host() || !in_coop() || state::vanilla_session() {
-        unsafe { orig(force, ctx) };
+        unsafe { run_local_tick(orig, force, ctx) };
         // The touch guard may have named another player's builds for this tick's flash.
         unsafe { crate::hooks::ui::end_name_override() };
         return;
@@ -1651,7 +1685,7 @@ unsafe extern "C" fn detour_local_tick(force: u8, ctx: *mut c_void) {
             true
         }
     };
-    unsafe { orig(force, ctx) };
+    unsafe { run_local_tick(orig, force, ctx) };
     unsafe { crate::hooks::ui::end_name_override() };
     if outer {
         let mut st = state::lock();
@@ -2187,5 +2221,24 @@ mod tests {
         let pre = preprocess_batch(&st, 1, vec![copy], None, &board, &owned);
         assert!(pre.mod_refused.is_empty() && pre.notices.is_empty());
         assert_eq!(pre.fed.len(), 1);
+    }
+
+    #[test]
+    fn bdup_review2_a_refused_copy_sold_in_the_next_batch_is_refused() {
+        // Player 2's copy of player 1's zone was refused in the batch before; its refusing Plan had
+        // not reached it, so it sells "its" copy: the only copy left is player 1's.
+        let zone = "p zone = 4 14504.617 9823.671 14759.729 9823.671 14759.729 9625.251 14504.617 9625.251 1 1 1 1";
+        let mut st = ModState::new(ModConfig::default(), PathBuf::from("."));
+        st.owners.set(zone, 1);
+        let board = vec![zone.to_string()];
+        let owned = board.clone();
+        let sell = edit(3, 1000.0, &format!("- {zone}\n"));
+        let pre = preprocess_batch(&st, 2, vec![sell.clone()], None, &board, &owned);
+        assert_eq!(pre.mod_refused, vec![3]);
+        assert!(pre.fed.is_empty() && pre.removes.is_empty() && pre.notices.is_empty());
+        // Player 1 selling its own zone is fed.
+        let pre = preprocess_batch(&st, 1, vec![sell], None, &board, &owned);
+        assert!(pre.mod_refused.is_empty());
+        assert_eq!(pre.removes, vec![zone.to_string()]);
     }
 }

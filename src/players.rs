@@ -853,6 +853,38 @@ pub fn duplicate_notice(who: &str, line: &str) -> String {
     format!("CO-OP: {}'s {what} is already there", short_name(who.trim(), 19))
 }
 
+/// How long a guest holds a notice back for a refusing Plan (`notices_to_show`) at most. Vanilla
+/// applies a waiting Plan within 3 s even with this guest's own edits still unanswered
+/// (3.0 at 0x14066c38c, compared at 0x14039943f).
+pub const NOTICE_HOLD_MAX_MS: u64 = 5_000;
+
+/// Guest (B-DUP finding 3): the notices to show now, in order. `pending` = the notices queued since
+/// the last poll; `held` = notices held back earlier, with when. While a Plan that refused one of
+/// this guest's edits waits to be applied (`plan_waiting`, `plan_refused`: `rva::COOP_EDITS_PENDING`,
+/// `rva::COOP_PLAN_REFUSED`), new notices are held: vanilla writes "coop.flash.plan_refused" when it
+/// applies that Plan, over anything shown before it (the host's B-DUP notice comes with the Plan
+/// that carries the refusal, live 2026-12-07). Held notices are shown once no such Plan waits, so
+/// after vanilla's line, or after `NOTICE_HOLD_MAX_MS`.
+pub fn notices_to_show(pending: Vec<String>, held: &mut Vec<(String, u64)>, plan_waiting: bool, plan_refused: bool, now: u64) -> Vec<String> {
+    let hold = plan_waiting && plan_refused;
+    let mut show = Vec::new();
+    let mut keep = Vec::new();
+    for (t, at) in held.drain(..) {
+        if !hold || now.saturating_sub(at) >= NOTICE_HOLD_MAX_MS {
+            show.push(t);
+        } else {
+            keep.push((t, at));
+        }
+    }
+    *held = keep;
+    if hold {
+        held.extend(pending.into_iter().map(|t| (t, now)));
+    } else {
+        show.extend(pending);
+    }
+    show
+}
+
 /// Notice sent to a joiner refused because the lobby is already at `max_players` (T-73).
 pub fn lobby_full_notice(occupied: usize, max_players: usize) -> String {
     format!("Lobby is full ({occupied}/{max_players})")
@@ -1149,6 +1181,19 @@ mod tests {
         assert_eq!(duplicate_notice("ZAR-P4 (away)", "zone = 2 1 1 2 1"), "CO-OP: ZAR-P4 (away)'s wall is already there");
         assert_eq!(duplicate_notice("Ryla", "g garrison = 1 2 3"), "CO-OP: Ryla's garrison is already there");
         assert!(duplicate_notice("A very long Steam persona name", "p garrison = 1 2 3").chars().count() <= 54);
+        // B-DUP finding 3: a notice that comes with a refusing Plan shows after vanilla applied it.
+        let n = |s: &str| vec![s.to_string()];
+        let mut held = Vec::new();
+        assert_eq!(notices_to_show(n("a"), &mut held, false, false, 100), n("a"), "no Plan waits: shown at once");
+        assert_eq!(notices_to_show(n("a"), &mut held, true, false, 100), n("a"), "a Plan that refused nothing");
+        assert!(notices_to_show(n("dup"), &mut held, true, true, 100).is_empty());
+        assert_eq!(held.len(), 1);
+        assert!(notices_to_show(Vec::new(), &mut held, true, true, 2_000).is_empty(), "still waiting");
+        assert_eq!(notices_to_show(n("b"), &mut held, false, true, 2_100), vec!["dup".to_string(), "b".to_string()]);
+        assert!(held.is_empty());
+        // A Plan that never gets applied does not hold a notice for ever.
+        assert!(notices_to_show(n("late"), &mut held, true, true, 10_000).is_empty());
+        assert_eq!(notices_to_show(Vec::new(), &mut held, true, true, 10_000 + NOTICE_HOLD_MAX_MS), n("late"));
         assert!(refused_no_mod_notice("A very long Steam persona name").chars().count() <= 54);
         assert_eq!(refused_no_mod_notice("Ryla"), "CO-OP: Ryla can't join: no More Players mod.");
         assert_eq!(lobby_full_notice(4, 4), "Lobby is full (4/4)");
